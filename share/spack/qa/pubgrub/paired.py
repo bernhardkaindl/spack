@@ -36,6 +36,7 @@ DEFAULT_CASES = tuple(CASES)
 CASES["wheel-bootstrap"] = ["py-wheel@0.48.0"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
+HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
 ENGINES = ("clingo", "pubgrub")
 
 
@@ -72,6 +73,8 @@ def trial(engine, case, duplicates):
         command.extend(("--size", str(HPC[case])))
         if case.startswith("serial-hdf5"):
             command.append("--conflict")
+        elif case.startswith("jupyter-"):
+            command.extend(("--jupyter", case.split("-")[1]))
     else:
         command.extend(("--roots", *CASES[case]))
     start = time.perf_counter()
@@ -142,6 +145,30 @@ def same_io_conflicts(clingo, pubgrub):
     return primary
 
 
+def same_jupyter_conflict(clingo, pubgrub):
+    if clingo["status"] != "unsat" or pubgrub["status"] != "unsat":
+        return False
+    if pubgrub.get("explanation_engine") != "pubgrub" or pubgrub["total_rounds"] < 2:
+        return False
+    diagnostic = clingo["diagnostic"]
+    reasons = pubgrub["reasons"]
+    for root in ("py-jupyterlab@4.6", "py-jsonschema~format-nongpl"):
+        if f"{root} requested explicitly" not in diagnostic:
+            return False
+        if f"root {clingo['roots'].index(root)}: {root}" not in reasons:
+            return False
+    for parent, requirement in (
+        ("py-jupyterlab", "py-jupyter-server@2.19:2"),
+        ("py-jupyter-server", "py-jupyter-events@0.11:"),
+        ("py-jupyter-events", "py-jsonschema@4.18:+format-nongpl"),
+    ):
+        if f"{parent} depends on {requirement}" not in diagnostic or not any(
+            r.startswith(f"{parent}@") and f"depends_on({requirement})" in r for r in reasons
+        ):
+            return False
+    return True
+
+
 def agreement(case, clingo, pubgrub):
     for status in ("timeout", "unsupported"):
         if status in (clingo["status"], pubgrub["status"]):
@@ -149,6 +176,10 @@ def agreement(case, clingo, pubgrub):
     for field in ("roots", "settings", "spack", "recipes", "python", "arch"):
         if clingo[field] != pubgrub[field]:
             return "different inputs"
+    if case == "jupyter-conflict":
+        if same_jupyter_conflict(clingo, pubgrub):
+            return "same conflict"
+        return "unexpected transitive conflict result"
     if case == "hpc-100" and clingo["settings"]["duplicates:strategy"] == "none":
         if clingo["status"] == pubgrub["status"] == "unsat":
             proof = pubgrub.get("build_conflict", {})
@@ -201,6 +232,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if args.duplicates != "minimal" and any(c.startswith("jupyter-") for c in args.case or ()):
+        parser.error("Jupyter cases require --duplicates minimal to avoid the build conflict")
     if os.environ.get("SPACK_ENV"):
         parser.error("deactivate the Spack environment before benchmarking")
     engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())

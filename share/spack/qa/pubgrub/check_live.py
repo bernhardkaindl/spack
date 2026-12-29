@@ -21,7 +21,8 @@ import spack.repo
 import spack.solver.asp as asp
 from spack.spec import Spec
 
-resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
+live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
+resolve = live["resolve"]
 
 
 def reference(roots, provider=None, *, duplicates="none"):
@@ -171,6 +172,30 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    def test_conditional_variant_choices_remain_independent(self):
+        metadata = live["Metadata"](["hdf5+cxx~shared~mpi cxxstd=17"], None, None)
+        key = metadata.domain(metadata.roots[0])
+        for version in ("1.12.2", "1.14.6"):
+            choices = set()
+            for node in metadata.domains[key]:
+                if str(node.version) != version:
+                    continue
+                variants = node.variants
+                mpi = variants["mpi"].value
+                self.assertEqual("subfiling" in variants, mpi and version == "1.14.6")
+                self.assertEqual("cxxstd" in variants, variants["cxx"].value)
+                std = variants["cxxstd"].value if "cxxstd" in variants else None
+                choices.add((mpi, variants["shared"].value, std))
+            self.assertEqual(
+                choices,
+                {
+                    (mpi, shared, std)
+                    for mpi in (False, True)
+                    for shared in (False, True)
+                    for std in (None, "11", "17")
+                },
+            )
+
     def compare_graph(self, roots, *, duplicates="none"):
         trial = resolve(roots, duplicates=duplicates)
         self.assertEqual(trial["status"], "sat", trial)
@@ -222,6 +247,22 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertIn("depends_on(hdf5+mpi) when +mpi", str(trial["reasons"]))
         with self.assertRaisesRegex(asp.UnsatisfiableSpecError, "netcdf-c depends on hdf5"):
             reference(roots)
+
+    def test_transitive_jupyter_conflict(self):
+        roots = ["py-jupyterlab@4.6", "py-jsonschema~format-nongpl"]
+        trial = resolve(roots, duplicates="minimal")
+        self.assertEqual(trial["status"], "unsat", trial.get("diagnostic"))
+        self.assertEqual(trial["explanation_engine"], "pubgrub")
+        self.assertFalse(trial["direct_conflicts"])
+        for i, root in enumerate(roots):
+            self.assertIn(f"root {i}: {root}", trial["reasons"])
+        self.assertTrue(
+            any(
+                reason.startswith("py-jupyter-events@")
+                and "depends_on(py-jsonschema@4.18:+format-nongpl)" in reason
+                for reason in trial["reasons"]
+            )
+        )
 
     def test_extended_io_sharing(self):
         roots = "hdf5+mpi netcdf-c+mpi netcdf-fortran parallel-netcdf h5bench openpmd-api"

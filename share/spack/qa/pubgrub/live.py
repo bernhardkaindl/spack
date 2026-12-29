@@ -504,10 +504,12 @@ class RecipeDomains:
         # Re-evaluate conditions after assigning defaults, with later definitions winning.
         for _ in range(len(pkg.variants) + 2):
             values = {}
+            active = {}
             for when, definitions in self.definitions[pkg.fullname]:
                 if not node.satisfies(when, deps=False):
                     continue
                 for name, variant, default in definitions:
+                    active[name] = variant
                     values[name] = (
                         variant.make_variant(*choices[name]) if name in choices else default
                     )
@@ -515,7 +517,7 @@ class RecipeDomains:
                 name in node.variants and node.variants[name].values == value.values
                 for name, value in values.items()
             ):
-                return
+                return dict(node.variants), active
             node.variants.clear()
             for value in values.values():
                 concrete = value.copy()
@@ -578,14 +580,29 @@ class RecipeDomains:
             combinations *= 1 + len(options)
         if combinations * len(versions) > LIMIT:
             raise Unsupported(f"{key}: variant and version budget exceeded")
+        # Only choices mentioned by a definition's guard can affect the fixed point.
+        controlling = {
+            name for when, _ in self.definitions[key] for name in when.variants if name in axes
+        }
         domain: List[Spec] = []
         costs = []
         for rank, version in enumerate(versions):
             seen: set = set()
+            templates = {}
             for values in itertools.product(*([None, *options] for options in axes.values())):
                 choices = {k: v for k, v in zip(axes, values) if v is not None}
                 node = fresh_node(pkg, version)
-                self.variants(pkg, node, choices)
+                controls = tuple((k, v) for k, v in choices.items() if k in controlling)
+                if controls not in templates:
+                    templates[controls] = self.variants(pkg, node, dict(controls))
+                template, active = templates[controls]
+                # Candidate values are read-only until reconstruction copies the selected spec.
+                node.variants.update(template)
+                for name, choice in choices.items():
+                    if name not in controlling and name in active:
+                        value = active[name].make_variant(*choice)
+                        value.concrete = True
+                        node.variants.set(value)
                 signature = tuple((k, v.values) for k, v in node.variants.items())
                 if signature in seen:
                     continue
@@ -750,6 +767,7 @@ class Metadata:
         self.externals = {}
         self.packages = {}
         self.domains = {}
+        self.domain_keys = {}
         self.new_domains = {}
         self.proxies = []
         self.rules = {}
@@ -769,6 +787,10 @@ class Metadata:
         local(request)
         if not request.name:
             raise Unsupported(f"unnamed request: {request}")
+        # Version ranges filter the resulting domain, not the provider lookup.
+        simple = not (request.namespace or request.variants or request.architecture)
+        if simple and request.name in self.domain_keys:
+            return self.domain_keys[request.name]
         if request.name == "mpi":
             if request.variants or request.architecture or request.namespace:
                 raise Unsupported(f"only MPI version constraints are supported: {request}")
@@ -802,6 +824,7 @@ class Metadata:
             spack.repo.freeze_provided_virtuals(self.domains[key], repo=self.repo)
             if not any(s.satisfies(request.name) for s in self.domains[key]):
                 raise Unsupported(f"no configured {provider} provides {request.name}")
+            self.domain_keys[request.name] = key
             return key
         if any(e.spec.name == request.name for e in self.c_edges):
             raise Unsupported(f"cannot constrain fixed toolchain separately: {request}")
@@ -844,6 +867,8 @@ class Metadata:
             if not pkg.has_variant(name):
                 raise Unsupported(f"{key}: unknown variant {name}")
             pkg.variant_definitions(name)[0][1].validate_or_raise(request.variants[name], pkg.name)
+        if simple:
+            self.domain_keys[request.name] = key
         return key
 
     def reject_deprecated(self, key):
@@ -919,6 +944,7 @@ class Metadata:
                         self.rejected[key, index] = message or f"{label(spec)} requires {options}"
                         return []
         rules = []
+        parent = label(spec)
         guards = self.recipes.guards.get((pkg.fullname, index), {}) if self.recipes else {}
         for when, deps in pkg.dependencies.items():
             if not any(d.depflag & ~dt.TEST for d in deps.values()):
@@ -933,7 +959,7 @@ class Metadata:
             for dep in deps.values():
                 flags = dep.depflag & ~dt.TEST
                 if flags:
-                    origin = f"{label(spec)} depends_on({dep.spec})"
+                    origin = f"{parent} depends_on({dep.spec})"
                     if str(when):
                         origin += f" when {when}"
                     rules.append(Rule(dep.spec, flags, origin))
@@ -961,7 +987,7 @@ class Metadata:
         if compiled:
             if any(r.flags != dt.BUILD for r in languages):
                 raise Unsupported(f"{key}: expected build-only compiler dependencies")
-            origin = f"{label(spec)} built with GCC"
+            origin = f"{parent} built with GCC"
             rules.extend(
                 [
                     Rule(Spec("compiler-wrapper"), dt.BUILD, f"{origin} needs compiler-wrapper"),
@@ -1538,7 +1564,9 @@ def exchange_snapshots(metadata, *, engine):
                 # rule origins using PubGrub's existing derivation reporter.
                 proof = result
                 if engine != "pubgrub":
+                    replay = time.perf_counter()
                     proof = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
+                    metadata.worker_s["replay_s"] = time.perf_counter() - replay
                     if proof["status"] != "unsat":
                         raise RuntimeError("PubGrub did not confirm the MaxSAT conflict")
                     metadata.ipc_bytes += proof["request_bytes"] + proof["response_bytes"]

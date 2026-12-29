@@ -1,8 +1,9 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [P2.1](#p21-build-conflicts-and-graph-deltas) matches the 100-root
-HPC graph with `minimal` duplicates and detects the serial-HDF5 and single-slot
-build conflicts. This is a bounded QA experiment, not full policy parity.
+**Status: [P2.2](#p22-variant-evaluation-and-a-transitive-conflict) matches
+the 100-root HPC graph with `minimal` duplicates and a 101-root JupyterLab
+control, and verifies a transitive conflict after search. This is a bounded
+QA experiment, not full policy parity.
 Only clingo is currently available through Spack.**
 The live experiment targets one unified environment with a shared toolchain.
 The [default-switch performance plan](#performance-plan-for-the-default-solver)
@@ -1907,11 +1908,87 @@ python3 "$qa/paired.py" --maxsat-only --pairs 2 --duplicates minimal \
     --case hpc-10 --case hpc-30 --case hpc-100 --case serial-hdf5-100 > p21-minimal.jsonl
 ```
 
-**Next: P2.2.** Profile the repeated recipe and guard evaluations across
-domain restarts. Reduce them without dropping legal choices. Add a real
-conflict discovered only after expanding transitive dependencies, with
-a satisfiable control. Compare the proof and end-to-end wait with clingo;
-neither early failure above exercises that path.
+### P2.2: variant evaluation and a transitive conflict
+
+**Metadata.** Profiling the 100-root solve identified repeated fixed-point
+evaluation of conditional variant definitions. The
+[adapter](../../../../share/spack/qa/pubgrub/live.py) now shares a template
+within one release for combinations that agree on every choice mentioned by
+a variant definition's guard. Apply other requested values only to active
+definitions. Candidate values are read-only; reconstruction copies the
+selected spec. Rebuilding a domain also rebuilds its templates. Cache simple
+package and provider lookups only within a search, still applying each
+version constraint separately. Format the parent label once per expansion.
+
+The fixed-point call count fell from 15,473 to 6,746 in separate `cProfile`
+runs. Full evaluation of the requested combinations produced the same
+ordered release/variant choices in probes of Boost (1,448), HDF5 (552) and
+Trilinos (304). Across the three HPC prefixes both trials retained P2.1's
+domain sizes, expansion sequence, selected IDs, objective vectors and DAGs.
+Hash assignment, including canonical recipe hashing, still accounts for much
+of reconstruction. The prototype does not skip this work or graph validation.
+
+**Late conflict.** The [benchmark](../../../../share/spack/qa/pubgrub/baseline.py)
+pins the existing JupyterLab root to `py-jupyterlab@4.6` and adds a 101st
+root, `py-jsonschema+format-nongpl` for the control or
+`py-jsonschema~format-nongpl` for the conflict. The latter contradicts
+this chain of recipe requirements:
+
+```text
+py-jupyterlab@4.6
+  -> py-jupyter-server@2.19:2
+     -> py-jupyter-events@0.11:
+        -> py-jsonschema@4.18:+format-nongpl
+```
+
+Unlike the earlier failures, this one requires graph expansion. Both trials
+needed 28 MaxSAT rounds across 11 restarts. The final search expanded 474
+candidates in four rounds. The last round proved the hard constraints
+inconsistent in one SAT call. This measures late discovery, not an expensive
+final SAT refutation. PubGrub independently replayed the conflicting graph
+in 0.037 s (median `worker_s.replay_s`, including transport). The
+[checker](../../../../share/spack/qa/pubgrub/paired.py) requires both root
+origins and all three dependencies in both explanations, not identical
+diagnostic text or a minimal proof. The positive control selected the same
+395 nodes and 3,102 typed edges as HPC 100.
+
+#### P2.2 paired results
+
+Spack `3cb68d7baf76` plus these changes, recipes `9bf2c8fb3753`, same
+platform and versions as P2.1. Two reversed-order fresh-process pairs each,
+`unify: true`, `duplicates: minimal`, reuse and answer cache off. Medians
+in seconds, excluding profiling. All 12 pairs passed the checks.
+
+| Workload | clingo process | MaxSAT process | clingo API | MaxSAT API | Checked result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| M4 | 11.036 | 0.839 | 10.466 | 0.324 | 9 nodes, 29 edges |
+| HPC 10 | 22.757 | 2.805 | 22.134 | 2.232 | 101 nodes, 758 edges |
+| HPC 30 | 23.661 | 6.475 | 23.038 | 5.943 | 164 nodes, 1,243 edges |
+| HPC 100 | 33.807 | 14.946 | 33.117 | 14.376 | 395 nodes, 3,102 edges |
+| JupyterLab 101, control | 30.587 | 14.477 | 29.898 | 13.941 | 395 nodes, 3,102 edges |
+| JupyterLab 101, conflict | 33.600 | 8.695 | 32.870 | 8.172 | Both roots and transitive chain |
+
+HPC 100 took 14.608–15.283 s versus 32.478–35.135 s for clingo. Median
+metadata expansion was 5.131 s (P2.1: 7.949 s), reconstruction and checks
+2.216 s (2.440 s), and worker and transport 6.832 s (7.130 s). Compare
+engines within rows; timings across checkpoints also reflect host variation.
+The new conflict took 8.652–8.738 s versus 33.441–33.758 s. Metadata cost
+4.385 s and worker and transport 3.561 s, including 1.456 s optimizing.
+
+After the P2 build and tests:
+
+```bash
+python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
+    --case jupyter-conflict --case jupyter-control --case hpc-100 \
+    --case hpc-30 --case hpc-10 --case m4 > p22-paired.jsonl
+```
+
+**Next: P3.1, exact reuse.** Start with a frozen local inventory and
+`reuse: false`, `true` and `dependencies`. Check eligibility, immutable
+dependency closures and the chosen hashes against clingo before scaling
+up. Include multiple installed builds of one release, an incompatible
+dependency and a fresh-build escape. Measure inventory preparation as well
+as solve and reconstruction time.
 
 This is not a completeness proof. The demand-driven axes do not enumerate
 all multivalue unions or every alternative that might escape a transitive

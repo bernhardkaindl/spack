@@ -147,8 +147,14 @@ def main():
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--size", type=int, choices=(10, 30, 100), default=100)
     inputs.add_argument("--roots", nargs="+", help="explicit unified workload instead of a prefix")
-    parser.add_argument(
+    twins = parser.add_mutually_exclusive_group()
+    twins.add_argument(
         "--conflict", action="store_true", help="request serial HDF5 with MPI NetCDF"
+    )
+    twins.add_argument(
+        "--jupyter",
+        choices=("control", "conflict"),
+        help="pin JupyterLab 4.6 and add a compatible or incompatible JSON Schema root",
     )
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
@@ -158,6 +164,12 @@ def main():
     roots = args.roots or ROOTS[: args.size]
     if args.conflict:
         roots[0] = "hdf5~mpi"
+    if args.jupyter:
+        if args.roots or args.size != 100:
+            parser.error("--jupyter requires the 100-root prefix")
+        roots[roots.index("py-jupyterlab")] = "py-jupyterlab@4.6"
+        flag = "+" if args.jupyter == "control" else "~"
+        roots.append(f"py-jsonschema{flag}format-nongpl")
     if args.timeout < 0:
         parser.error("--timeout must be non-negative")
     settings = {
