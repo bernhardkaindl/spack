@@ -261,6 +261,7 @@ class IOProfile:
     features = {
         "hdf5": ("mpi", "hl", "shared"),
         "netcdf-c": ("mpi",),
+        "openpmd-api": ("hdf5",),
         "zstd": ("programs",),
         "zlib-ng": ("new_strategies",),
     }
@@ -278,16 +279,18 @@ class IOProfile:
     def __init__(self, roots):
         self.guards = {}
         self.cmake = None
-        # H5bench requires Python at build and run time, so PRRTE can share it too.
-        self.allow_python = "h5bench" in roots
+        # H5bench and openPMD's MGARD dependency need Python, so PRRTE can share it too.
+        self.allow_python = bool(roots.intersection({"h5bench", "openpmd-api"}))
 
     def versions(self, pkg):
         ordered = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)
         versions = [
-            v for v in ordered
-            if not v.isdevelop() and (
+            v
+            for v in ordered
+            if not v.isdevelop()
+            and (
                 not pkg.needs_commit(v)
-                or spack.version.is_git_commit_sha(pkg.versions[v].get("commit", ""))
+                or spack.version.is_git_commit_sha(pkg.versions[v].get("commit") or "")
             )
         ]
         if pkg.name in self.releases:
@@ -347,7 +350,7 @@ class IOProfile:
                 if any(e.spec.name not in ("hdf5", "netcdf-c") for e in edges):
                     raise Unsupported(f"{pkg.fullname}: dependency guard {when}")
                 guards.append(when)
-        count = len(versions) * 2**len(guards)
+        count = len(versions) * 2 ** len(guards)
         for values in axes.values():
             count *= len(values)
         if count > LIMIT:
@@ -385,9 +388,11 @@ class IOProfile:
         if not guards:
             return
         # The NetCDF-Fortran predicates all pass through its required NetCDF-C child.
-        child = "netcdf-c" if any(
-            e.spec.name == "netcdf-c" for w in guards for e in w.edges_to_dependencies()
-        ) else "hdf5"
+        child = (
+            "netcdf-c"
+            if any(e.spec.name == "netcdf-c" for w in guards for e in w.edges_to_dependencies())
+            else "hdf5"
+        )
         for i, rule in enumerate(rules):
             if rule.spec.name == child:
                 rules[i] = rule._replace(guards=tuple(guards.items()))
@@ -674,8 +679,8 @@ class Metadata:
         return list(dict.fromkeys(origins))
 
     def direct_root_conflicts(self):
-        """Find additional direct contradictions without expanding another dependency graph."""
-        conflicts = []
+        """Separate forced root conflicts from rules avoidable by changing a default."""
+        forced, conditional = [], []
         for i, root in enumerate(self.roots):
             key = f"builtin.{root.name}"
             if key not in self.packages:
@@ -684,18 +689,20 @@ class Metadata:
             if not candidates:
                 continue
             for when, deps in self.packages[key].dependencies.items():
-                # Only report a rule if this root alone forces it throughout its domain.
-                if when.edges_to_dependencies() or not all(s.satisfies(when) for s in candidates):
+                if when.edges_to_dependencies() or not candidates[0].satisfies(when):
                     continue
                 for j, other in enumerate(self.roots):
                     dep = deps.get(other.name)
                     if i == j or dep is None or not dep.depflag & ~dt.TEST:
                         continue
                     if not other.intersects(dep.spec):
+                        conflicts = (
+                            forced if all(s.satisfies(when) for s in candidates) else conditional
+                        )
                         conflicts.append(
                             {"root": i, "against": j, "requires": str(dep.spec), "when": str(when)}
                         )
-        return conflicts
+        return forced, conditional
 
     def reconstruct(self, selected):
         nodes, visiting, reasons = {}, set(), []
@@ -807,7 +814,9 @@ def resolve(roots, providers=None, toolchain=None):
         else:
             result["reasons"] = metadata.explain(result["causes"])
             if metadata.io:
-                result["direct_conflicts"] = metadata.direct_root_conflicts()
+                forced, conditional = metadata.direct_root_conflicts()
+                result["direct_conflicts"] = forced
+                result["conditional_conflicts"] = conditional
         result["phase_s"] = {
             "setup": ready - start,
             "expand": metadata.expansion_s,

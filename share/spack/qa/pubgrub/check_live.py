@@ -148,17 +148,89 @@ class BuiltinRecipes(unittest.TestCase):
         with self.assertRaisesRegex(asp.UnsatisfiableSpecError, "netcdf-c depends on hdf5"):
             reference(roots)
 
+    def test_extended_io_sharing(self):
+        roots = "hdf5+mpi netcdf-c+mpi netcdf-fortran parallel-netcdf h5bench openpmd-api"
+        trial = self.compare_graph(roots.split())
+        hdf5, netcdf, fortran, parallel, bench, openpmd = trial["roots"]
+
+        def children(root, virtual=None):
+            return {
+                child
+                for child, _, virtuals in trial["nodes"][root]["edges"]
+                if virtual is None or virtual in virtuals
+            }
+
+        self.assertIn(netcdf, children(fortran))
+        for root in (netcdf, bench, openpmd):
+            self.assertIn(hdf5, children(root))
+        mpi = children(hdf5, "mpi")
+        self.assertEqual(len(mpi), 1)
+        for root in (netcdf, parallel, bench, openpmd):
+            self.assertEqual(children(root, "mpi"), mpi)
+        runtime = children(fortran, "fortran-rt")
+        self.assertEqual(len(runtime), 1)
+        for root in (fortran, parallel, bench):
+            self.assertEqual(children(root, "libgfortran"), runtime)
+        release = Spec(trial["nodes"][bench]["spec"])
+        recipe = spack.repo.PATH.get_pkg_class("h5bench")
+        self.assertTrue(
+            any(
+                version in release.versions and f"commit={attrs['commit']}" in release
+                for version, attrs in recipe.versions.items()
+                if attrs.get("commit")
+            )
+        )
+
+    def test_independent_serial_hdf5_causes(self):
+        extra = ["netcdf-fortran", "parallel-netcdf", "h5bench", "openpmd-api"]
+        for netcdf, expected in (("netcdf-c+mpi", {1, 4}), ("netcdf-c~mpi", {4})):
+            with self.subTest(netcdf=netcdf):
+                trial = resolve(["hdf5~mpi", netcdf, *extra])
+                self.assertEqual(trial["status"], "unsat", trial)
+                causes = trial["direct_conflicts"]
+                self.assertEqual({c["root"] for c in causes}, expected)
+                conditional = trial["conditional_conflicts"]
+                self.assertEqual([c["root"] for c in conditional], [5])
+                for cause in causes + conditional:
+                    self.assertEqual(cause["against"], 0)
+                    self.assertTrue(Spec(cause["requires"]).satisfies("hdf5+mpi"))
+        control = resolve(["hdf5~mpi", "netcdf-c~mpi", *extra[:2]])
+        self.assertEqual(control["status"], "sat", control)
+        for root in ("h5bench", "openpmd-api+hdf5+mpi"):
+            with self.subTest(root=root):
+                trial = resolve(["hdf5~mpi", root])
+                self.assertEqual(trial["status"], "unsat", trial)
+                self.assertIn(f"root 1: {root}", trial["reasons"])
+                self.assertTrue(
+                    any("depends_on(hdf5" in r and "+mpi)" in r for r in trial["reasons"])
+                )
+
+    def test_openpmd_can_disable_hdf5(self):
+        trial = self.compare_graph(["hdf5~mpi", "openpmd-api"])
+        openpmd = trial["nodes"][trial["roots"][1]]
+        self.assertIn("~hdf5", openpmd["spec"])
+        self.assertNotIn(trial["roots"][0], {child for child, _, _ in openpmd["edges"]})
+
     def test_hdf5_guard_on_netcdf_mpi_edge(self):
         # Without an explicit NetCDF MPI request, only static parallel HDF5 adds this edge.
         for shared in ("+shared", "~shared"):
             with self.subTest(shared=shared):
-                trial = resolve([f"hdf5+mpi{shared}", "netcdf-c~mpi"])
+                trial = resolve([f"hdf5+mpi{shared}", "netcdf-c~mpi", "netcdf-fortran"])
                 self.assertEqual(trial["status"], "sat", trial)
                 edges = trial["nodes"][trial["roots"][1]]["edges"]
                 self.assertEqual(any("mpi" in v for _, _, v in edges), shared == "~shared")
+                # The Fortran rule also needs static NetCDF-C, not just static parallel HDF5.
+                edges = trial["nodes"][trial["roots"][2]]["edges"]
+                self.assertFalse(any("mpi" in v for _, _, v in edges))
 
     def test_io_profile_limits(self):
-        for root in ("hdf5@1.12", "hdf5+java", "netcdf-c@main"):
+        for root in (
+            "hdf5@1.12",
+            "hdf5+java",
+            "netcdf-c@main",
+            "netcdf-c~shared",
+            "h5bench@develop",
+        ):
             with self.subTest(root=root):
                 self.assertEqual(resolve([root])["status"], "unsupported")
         serial = resolve(["hdf5~mpi"])

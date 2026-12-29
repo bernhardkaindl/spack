@@ -1,6 +1,6 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [HDF5 and NetCDF benchmark](#parallel-io-benchmark) of the bounded
+**Status: [Six-root parallel I/O benchmark](#extended-parallel-io) of the bounded
 [live metadata prototype](#stage-3-live-metadata), not a backend selection.**
 The experiment targets one unified environment with a shared toolchain.
 Use Python for Spack semantics and a small Rust process for PubGrub. Keep
@@ -230,6 +230,9 @@ production backend interface is needed.
    counts only if inherited build, compiler and runtime rules are supported. Record the
    first unsupported rule otherwise. Follow with the first two HPC roots, HDF5 and
    NetCDF, and require the serial-HDF5 twin to fail for the specific MPI constraint.
+   Add NetCDF-Fortran, Parallel-NetCDF, H5bench and openPMD-api one at a time.
+   Check shared providers on success and distinguish independent requirements for
+   parallel HDF5 from additional paths to the same requirement on failure.
 4. **Add exact reuse.** Replay a local store and offline mirror. Test two hashes at the
    same version, incompatible transitive hashes, a fresh fallback, excluded builds and
    dependencies-only reuse. Check that the selected reusable DAG is byte-for-byte
@@ -414,7 +417,8 @@ JSON includes domain sizes, expansions, elapsed wall time and one of:
   edge reasons. The adapter freezes virtuals, injects patches, assigns hashes and checks
   the roots and active requirements. This is diagnostic output, not an installable lockfile.
 - `unsat`: a PubGrub derivation over IDs and `reasons` mapped to root requests, providers
-  and recipe rules. This verdict applies only to the specified finite model.
+  and recipe rules. The I/O profile also reports `direct_conflicts` from a separate
+  check of the root recipes. This verdict applies only to the specified finite model.
 - `unsupported`: the first unmodeled construct and any rules already inspected, not a
   negative solver verdict. Protocol or unexpected metadata errors fail the command.
 
@@ -590,16 +594,21 @@ python3 "$qa/paired.py" --case parallel-io --case serial-hdf5 --pairs 10 > paire
 
 **Scope of the comparison.** Both workers receive the same roots and benchmark
 settings. Only PubGrub uses the restricted `parallel-io` profile. It activates for
-builtin HDF5 or NetCDF-C roots, optionally with `mpi`, `openmpi` or `zlib-ng` pins.
+any nonempty subset of the six builtin I/O roots below, optionally with `mpi`,
+`openmpi` or `zlib-ng` pins.
 The adapter does not read a clingo solution or a dependency snapshot. It builds
 domains from the live recipes as follows:
 
-- Omit development and commit-only versions. Search `hdf5@1.14:`, `netcdf-c@4.9.3:`,
-  `openmpi@5` and released PRRTE versions in recipe preference order. Other source
-  dependencies use only their preferred release. Python bootstrap dependencies are
-  excluded: PRRTE 4.1.0 requires Python, so the solver tries 4.0.0 next.
+- Omit development versions and Git releases without a recipe-pinned commit SHA.
+  Preserve the commit variant for pinned releases such as H5bench 1.4. Search
+  `hdf5@1.14:`, `netcdf-c@4.9.3:`, `openmpi@5` and releases of PRRTE, c-blosc2,
+  mpdecimal and ZFP in recipe preference order. Other source dependencies use
+  only their preferred eligible release. Admit Python when H5bench is a root:
+  H5bench requires it at build and run time. Otherwise PRRTE 4.1.0's Python
+  dependency rules it out and the solver tries 4.0.0 next.
 - Vary HDF5 `mpi`, `hl` and `shared`, NetCDF `mpi`, Zstd `programs` and zlib-ng
-  `new_strategies`. Other variants use active recipe defaults, including multi-valued
+  `new_strategies`, plus toml11 `cxx_std` (openPMD-api needs C++17). Other
+  variants use active recipe defaults, including multi-valued
   defaults. Re-evaluate conditional definitions until stable, taking later matching
   definitions first in precedence. The CMake-dependent `ipo` definition uses the
   fixed CMake release. Recheck active definitions, conflicts and dependency predicates
@@ -610,14 +619,21 @@ domains from the live recipes as follows:
   as C and C++. The GCC runtime callback supplies the required Fortran ABI. Both
   `fortran-rt` and `libgfortran` annotate the same version-matched runtime edge.
 
-**Dependency-dependent rules.** NetCDF always needs `hdf5@1.8.9:+hl`. Its `+mpi`
+**Dependency-dependent rules.** NetCDF-C always needs `hdf5@1.8.9:+hl`. Its `+mpi`
 variant additionally requires `hdf5+mpi`. A separate `when="^hdf5+mpi~shared"` rule
 adds MPI even for `netcdf-c~mpi`. Each NetCDF candidate splits into two IDs for the
 truth of this condition. Each ID restricts the existing HDF5 dependency to matching
 or nonmatching configurations, respectively. This lets PubGrub decide before HDF5
 is selected without guessing the final graph. Provider predicates on `zlib-api`
 use the fixed provider; for instance, HDF5 1.14.3 requires `zlib-ng~new_strategies`.
-This does not implement arbitrary conditions on transitive dependencies.
+
+NetCDF-Fortran has three MPI rules conditioned on static NetCDF-C. One also
+tests for static parallel HDF5. The adapter checks that part against the guard
+already encoded in the NetCDF-C candidate, without adding a spurious direct
+HDF5 edge. It checks the predicates again on the reconstructed DAG. The profile
+fixes NetCDF-C to its shared default, so those Fortran MPI edges stay inactive;
+an explicit `netcdf-c~shared` is `unsupported`, not `unsat`. This does not
+implement arbitrary conditions on transitive dependencies.
 
 #### Parallel I/O results
 
@@ -651,3 +667,39 @@ searching the same domains. Only 37 of the 54 hashes also occur in the archived
 395-node graph. The two-root conflict reproduces one cause of the 43.74 s failure;
 it does **not** measure the full 100-root workload, its other conflict paths or the
 cost of supporting the full policy model.
+
+#### Extended parallel I/O
+
+Start with the two roots above and append `netcdf-fortran`, `parallel-netcdf`,
+`h5bench` and `openpmd-api` in that order. The suffix is the total root count.
+Each serial twin changes only `hdf5+mpi` to `hdf5~mpi`. These are subsets of
+the 100-root workload, not prefixes. To repeat the eight additional cases:
+
+```bash
+python3 "$qa/paired.py" --pairs 10 \
+    --case parallel-io-3 --case serial-hdf5-3 \
+    --case parallel-io-4 --case serial-hdf5-4 \
+    --case parallel-io-5 --case serial-hdf5-5 \
+    --case parallel-io-6 --case serial-hdf5-6 > paired-extended-io.jsonl
+```
+
+**What actually conflicts?** NetCDF-Fortran consumes NetCDF-C and Parallel-NetCDF
+needs MPI, but neither independently requires parallel HDF5. With `netcdf-c~mpi`,
+the four-root serial control succeeds. Three direct requirements conflict with
+serial HDF5 in the six-root profile:
+
+| Consumer | Required HDF5 | Condition |
+| --- | --- | --- |
+| NetCDF-C | `hdf5+mpi` | Explicit `+mpi` |
+| H5bench | `hdf5@1.12.0:1,develop-1.12:+mpi` | Unconditional |
+| openPMD-api | `hdf5@1.8.13:+mpi` | `+hdf5+mpi`, fixed recipe defaults here |
+
+PubGrub only needs one contradiction to stop. After an `unsat` verdict, the
+Python adapter checks direct requirements between explicit roots. It reports a
+rule only if its local condition holds for every candidate allowed by the
+requesting root and its dependency cannot intersect the other root. This scan
+is timed, does not expand another graph and cannot turn `unsupported` into
+`unsat`. It is not a list of all PubGrub proofs or a minimal conflict set.
+The runner checks the primary derivation and requires every expected direct
+rule, including its condition, to appear in clingo's diagnostic. Separate
+controls isolate H5bench and openPMD-api against serial HDF5.
