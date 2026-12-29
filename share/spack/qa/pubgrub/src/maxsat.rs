@@ -1,0 +1,304 @@
+// Copyright Spack Project Developers. See COPYRIGHT file for details.
+//
+// SPDX-License-Identifier: (Apache-2.0 OR MIT)
+
+//! Incremental, core-guided optimization of the same offline DAGs as PubGrub.
+
+use super::{peak_rss_kib, Fixture};
+use cadical::Solver;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read, Write};
+use std::time::Instant;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    fixture: Fixture,
+    objectives: Vec<Vec<(String, u32, u64)>>,
+    first_limit: Option<u64>,
+    #[serde(default)]
+    shrink: bool,
+    #[serde(default)]
+    cardinality: bool,
+}
+
+#[derive(Default)]
+struct Optimizer {
+    sat: Solver,
+    variables: i32,
+    solves: usize,
+    cores: usize,
+    largest_core: usize,
+    probes: usize,
+    removed: usize,
+    levels: Vec<Value>,
+}
+
+type Domains<'a> = BTreeMap<&'a str, BTreeMap<u32, i32>>;
+
+impl Optimizer {
+    fn variable(&mut self) -> i32 {
+        self.variables += 1;
+        self.variables
+    }
+
+    fn encode<'a>(&mut self, fixture: &'a Fixture) -> Domains<'a> {
+        let mut domains = Domains::new();
+        let mut parents: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+        for (name, candidates) in &fixture.packages {
+            let mut domain = BTreeMap::new();
+            for candidate in candidates {
+                let lit = self.variable();
+                for &other in domain.values() {
+                    self.sat.add_clause([-other, -lit]);
+                }
+                domain.insert(candidate.id, lit);
+            }
+            domains.insert(name, domain);
+        }
+        self.sat.add_clause([domains["root"][&0]]);
+        for (name, candidates) in &fixture.packages {
+            for candidate in candidates {
+                let parent = domains[name.as_str()][&candidate.id];
+                for (child, allowed) in &candidate.requires {
+                    let domain = &domains[child.as_str()];
+                    self.sat.add_clause(
+                        std::iter::once(-parent)
+                            .chain(allowed.iter().filter_map(|id| domain.get(id).copied())),
+                    );
+                    parents.entry(child).or_default().push(parent);
+                }
+            }
+        }
+        // The fixture is acyclic: support by a selected parent implies reachability.
+        // A forward implication alone would allow disconnected, unpriced candidates.
+        for (&name, domain) in &domains {
+            if name != "root" {
+                let support = parents.entry(name).or_default();
+                for &lit in domain.values() {
+                    self.sat
+                        .add_clause(std::iter::once(-lit).chain(support.iter().copied()));
+                }
+            }
+        }
+        domains
+    }
+
+    fn relax(&mut self, core: &[i32], weight: u64, penalties: &mut Vec<(i32, u64)>) {
+        // The core must pay at least once. After charging that minimum, charge
+        // each true literal following the first true one, i.e. exactly count-1.
+        self.sat.add_clause(core.iter().copied());
+        let mut prefix = core[0];
+        for (i, &lit) in core.iter().enumerate().skip(1) {
+            let extra = self.variable();
+            self.sat.add_clause([-prefix, -lit, extra]);
+            self.sat.add_clause([-extra, prefix]);
+            self.sat.add_clause([-extra, lit]);
+            penalties.push((extra, weight));
+            if i + 1 < core.len() {
+                let next = self.variable();
+                self.sat.add_clause([-prefix, next]);
+                self.sat.add_clause([-lit, next]);
+                self.sat.add_clause([-next, prefix, lit]);
+                prefix = next;
+            }
+        }
+    }
+
+    fn shrink(&mut self, core: &mut Vec<usize>, penalties: &[(i32, u64)]) -> Result<(), String> {
+        // Only a proof allows deletion. A probe that runs out of conflicts
+        // leaves the previously proven core valid.
+        let original = core.len();
+        let mut position = 0;
+        for _ in 0..8 {
+            if position >= core.len() || core.len() <= 2 {
+                break;
+            }
+            self.sat
+                .set_limit("conflicts", 64)
+                .map_err(|e| e.to_string())?;
+            self.probes += 1;
+            let skip = core[position];
+            let trial = core
+                .iter()
+                .filter(|&&i| i != skip)
+                .map(|&i| -penalties[i].0);
+            if self.sat.solve_with(trial) == Some(false) {
+                core.retain(|&i| i != skip && self.sat.failed(-penalties[i].0));
+                position = 0;
+            } else {
+                position += 1;
+            }
+        }
+        self.removed += original - core.len();
+        Ok(())
+    }
+
+    // Unary totalizer: if at least k inputs hold, output[k-1] must hold.
+    // Only upper bounds are queried, so the reverse implications are unnecessary.
+    fn totalizer(&mut self, inputs: &[i32]) -> Vec<i32> {
+        if inputs.len() == 1 {
+            return inputs.to_vec();
+        }
+        let (left, right) = inputs.split_at(inputs.len() / 2);
+        let left = self.totalizer(left);
+        let right = self.totalizer(right);
+        let out: Vec<_> = inputs.iter().map(|_| self.variable()).collect();
+        for pair in out.windows(2) {
+            self.sat.add_clause([-pair[1], pair[0]]);
+        }
+        for side in [&left, &right] {
+            for (i, &lit) in side.iter().enumerate() {
+                self.sat.add_clause([-lit, out[i]]);
+            }
+        }
+        for (i, &a) in left.iter().enumerate() {
+            for (j, &b) in right.iter().enumerate() {
+                self.sat.add_clause([-a, -b, out[i + j + 1]]);
+            }
+        }
+        out
+    }
+
+    fn optimize(&mut self, input: &Request, domains: &Domains) -> Result<Value, String> {
+        let mut costs = Vec::new();
+        for (level, prices) in input.objectives.iter().enumerate() {
+            let start = Instant::now();
+            let calls = self.solves;
+            let probes = self.probes;
+            let cores = self.cores;
+            let mut next = BTreeMap::new();
+            let mut penalties = Vec::new();
+            for (name, id, weight) in prices {
+                let lit = domains
+                    .get(name.as_str())
+                    .and_then(|domain| domain.get(id))
+                    .ok_or_else(|| format!("unknown cost candidate: {name} {id}"))?;
+                if *weight > 0 {
+                    penalties.push((*lit, *weight));
+                }
+            }
+            let mut lower = 0u64;
+            let failure = loop {
+                self.solves += 1;
+                let assumptions = penalties.iter().map(|&(lit, _)| -lit);
+                if self
+                    .sat
+                    .solve_with(assumptions)
+                    .ok_or("interrupted SAT solve")?
+                {
+                    // Fix only the optimum, not this model's choices among ties.
+                    if level + 1 < input.objectives.len() {
+                        for &(lit, _) in &penalties {
+                            self.sat.add_clause([-lit]);
+                        }
+                    }
+                    costs.push(lower);
+                    break None;
+                }
+                let mut failed: Vec<_> = (0..penalties.len())
+                    .filter(|&i| self.sat.failed(-penalties[i].0))
+                    .collect();
+                if input.shrink {
+                    self.shrink(&mut failed, &penalties)?;
+                }
+                let Some(weight) = failed.iter().map(|&i| penalties[i].1).min() else {
+                    break Some(json!({"status": "unsat", "reason": "hard"}));
+                };
+                self.cores += 1;
+                self.largest_core = self.largest_core.max(failed.len());
+                lower = lower.checked_add(weight).ok_or("objective overflow")?;
+                if level == 0 && input.first_limit.is_some_and(|cap| lower > cap) {
+                    break Some(json!({"status": "unsat", "reason": "cap", "lower": lower}));
+                }
+                let mut core = Vec::with_capacity(failed.len());
+                for i in failed {
+                    let (lit, cost) = &mut penalties[i];
+                    core.push(*lit);
+                    *cost -= weight;
+                    if *cost == 0 {
+                        if let Some(bound) = next.remove(lit) {
+                            penalties.push(bound);
+                        }
+                    }
+                }
+                penalties.retain(|&(_, cost)| cost > 0);
+                if input.cardinality && core.len() > 1 {
+                    self.sat.add_clause(core.iter().copied());
+                    let bounds = self.totalizer(&core);
+                    // One violation is already paid. Activate the next bound
+                    // only when the current bound's full weight is exhausted.
+                    penalties.push((bounds[1], weight));
+                    for pair in bounds[1..].windows(2) {
+                        next.insert(pair[0], (pair[1], weight));
+                    }
+                } else {
+                    self.relax(&core, weight, &mut penalties);
+                }
+            };
+            self.levels.push(json!({
+                "seconds": start.elapsed().as_secs_f64(),
+                "calls": self.solves - calls,
+                "shrink_probes": self.probes - probes,
+                "cores": self.cores - cores,
+            }));
+            if let Some(result) = failure {
+                return Ok(result);
+            }
+        }
+        let mut selected = BTreeMap::new();
+        for (&name, domain) in domains {
+            for (&id, &lit) in domain {
+                if self.sat.value(lit) == Some(true) {
+                    selected.insert(name, id);
+                }
+            }
+        }
+        Ok(json!({"status": "optimal", "selected": selected, "cost": costs}))
+    }
+}
+
+fn solve(bytes: &[u8]) -> Result<Value, Box<dyn std::error::Error>> {
+    let request: Request = serde_json::from_slice(bytes)?;
+    request.fixture.validate()?;
+    if request.objectives.is_empty() {
+        return Err("expected at least one objective".into());
+    }
+    let start = Instant::now();
+    let mut optimizer = Optimizer::default();
+    let domains = optimizer.encode(&request.fixture);
+    let setup = start.elapsed();
+    let mut result = optimizer.optimize(&request, &domains)?;
+    result["optimize_s"] = json!((start.elapsed() - setup).as_secs_f64());
+    result["encode_s"] = json!(setup.as_secs_f64());
+    result["sat_calls"] = json!(optimizer.solves);
+    result["shrink_probes"] = json!(optimizer.probes);
+    result["removed"] = json!(optimizer.removed);
+    result["levels"] = Value::Array(optimizer.levels);
+    result["cores"] = json!(optimizer.cores);
+    result["largest_core"] = json!(optimizer.largest_core);
+    result["variables"] = json!(optimizer.variables);
+    result["solver"] = json!(optimizer.sat.signature());
+    result["peak_rss_kib"] = json!(peak_rss_kib()?);
+    Ok(result)
+}
+
+pub(super) fn run(stream: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = io::stdin().lock();
+    let mut bytes = Vec::new();
+    if stream {
+        let mut output = io::stdout().lock();
+        while input.read_until(b'\n', &mut bytes)? != 0 {
+            // Reuse the process, never clauses learned from another problem.
+            writeln!(output, "{}", solve(&bytes)?)?;
+            output.flush()?;
+            bytes.clear();
+        }
+    } else {
+        input.read_to_end(&mut bytes)?;
+        println!("{}", solve(&bytes)?);
+    }
+    Ok(())
+}

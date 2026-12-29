@@ -64,6 +64,7 @@ def measure(roots):
     spack.concretize.ensure_compilers_in_configuration()
     solver = asp.Solver(context=context)
     solver.driver = driver
+    record: dict
     try:
         result = solver.solve(specs)
         concrete = result.specs
@@ -112,14 +113,14 @@ def measure(roots):
     return record
 
 
-def measure_pubgrub(roots):
+def measure_live(roots, engine):
     resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
     cpu = time.process_time()
     spack.concretize.ensure_compilers_in_configuration()
     ready = time.perf_counter()
-    record = resolve(roots)
+    record = resolve(roots, engine=engine)
     record["wall_s"] = time.perf_counter() - start
     record["cpu_s"] = time.process_time() - cpu
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -139,7 +140,9 @@ def measure_pubgrub(roots):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("clingo", "pubgrub"), default="clingo")
+    parser.add_argument(
+        "--engine", choices=("clingo", "pubgrub", "maxsat", "maxsat-cold"), default="clingo"
+    )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--size", type=int, choices=(10, 30, 100), default=100)
     inputs.add_argument("--roots", nargs="+", help="explicit unified workload instead of a prefix")
@@ -149,8 +152,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
     args = parser.parse_args()
-    if args.engine == "pubgrub" and args.duplicates != "none":
-        parser.error("the PubGrub experiment requires --duplicates none")
+    if args.engine != "clingo" and args.duplicates != "none":
+        parser.error("live experiments require --duplicates none")
     if args.roots and args.conflict:
         parser.error("--conflict applies only to the baseline prefixes")
     roots = args.roots or ROOTS[: args.size]
@@ -169,7 +172,7 @@ def main():
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(sys.stderr):
         for path, value in settings.items():
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
-        record = measure(roots) if args.engine == "clingo" else measure_pubgrub(roots)
+        record = measure(roots) if args.engine == "clingo" else measure_live(roots, args.engine)
     repo = spack.context.default().repo.repo_for_pkg("hdf5")
     record.update(
         engine=args.engine,

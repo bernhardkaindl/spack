@@ -6,12 +6,18 @@ use pubgrub::{
     resolve, DefaultStringReporter, Dependencies, DependencyConstraints, DependencyProvider,
     DerivationTree, External, PackageResolutionStatistics, PubGrubError, Ranges, Reporter,
 };
+use serde::ser::{SerializeMap, Serializer};
 use serde::Deserialize;
 use serde_json::json;
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::Bound::Included;
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "maxsat")]
+mod maxsat;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,12 +143,22 @@ impl DependencyProvider for Provider {
     type V = u32;
     type VS = Ranges<u32>;
     type M = String;
-    type Priority = String;
+    type Priority = (Option<Reverse<usize>>, String);
     type Err = io::Error;
 
-    fn prioritize(&self, name: &String, _: &Self::VS, _: &PackageResolutionStatistics) -> String {
-        // Fixed order for reproducible backtracking experiments (b before a).
-        name.clone()
+    fn prioritize(
+        &self,
+        name: &String,
+        _: &Self::VS,
+        _: &PackageResolutionStatistics,
+    ) -> Self::Priority {
+        // All objective keys are mandatory from the root. Decide them in priority
+        // order before any ordinary key, including after a backjump.
+        let objective = self
+            .fixture
+            .as_ref()
+            .and_then(|_| name.strip_prefix("@objective:")?.parse().ok().map(Reverse));
+        (objective, name.clone())
     }
 
     fn choose_version(&self, name: &String, allowed: &Self::VS) -> io::Result<Option<u32>> {
@@ -197,14 +213,41 @@ impl DependencyProvider for Provider {
     }
 }
 
+fn peak_rss_kib() -> Result<u64, Box<dyn std::error::Error>> {
+    // Linux wait4 can include a forked Python parent's pre-exec peak.
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_whitespace().next())
+        .ok_or("missing VmHWM")?;
+    Ok(peak.parse()?)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mode = std::env::args().nth(1);
+    if matches!(mode.as_deref(), Some("--maxsat" | "--maxsat-stream")) {
+        #[cfg(feature = "maxsat")]
+        return maxsat::run(mode.as_deref() == Some("--maxsat-stream"));
+        #[cfg(not(feature = "maxsat"))]
+        return Err("rebuild the QA worker with --features maxsat".into());
+    }
+    let start = Instant::now();
+    let mut read = Duration::ZERO;
+    let mut parse = Duration::ZERO;
+    let mut validate = Duration::ZERO;
     let mut domains = BTreeMap::new();
-    let fixture = if std::env::args().nth(1).as_deref() == Some("--live") {
+    let fixture = if mode.as_deref() == Some("--live") {
         domains.insert("root".to_string(), vec![0]);
         None
     } else {
-        let input: Fixture = serde_json::from_reader(io::stdin().lock())?;
+        let mut bytes = Vec::new();
+        io::stdin().lock().read_to_end(&mut bytes)?;
+        read = start.elapsed();
+        let input: Fixture = serde_json::from_slice(&bytes)?;
+        parse = start.elapsed() - read;
         input.validate()?;
+        validate = start.elapsed() - read - parse;
         for (name, candidates) in &input.packages {
             domains.insert(name.clone(), candidates.iter().map(|c| c.id).collect());
         }
@@ -215,23 +258,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         domains: RefCell::new(domains),
         expanded: RefCell::default(),
     };
-    let mut result = match resolve(&input, "root".to_string(), 0u32) {
+    let setup = start.elapsed() - read - parse - validate;
+    let start = Instant::now();
+    let answer = resolve(&input, "root".to_string(), 0u32);
+    let search = start.elapsed();
+    let mut report = Duration::ZERO;
+    let mut causes = Duration::ZERO;
+    let mut result = match answer {
         Ok(solution) => json!({"status": "sat", "selected": solution}),
         Err(PubGrubError::NoSolution(tree)) => {
-            json!({"status": "unsat", "diagnostic": DefaultStringReporter::report(&tree), "causes": input.causes(&tree)})
+            let start = Instant::now();
+            let diagnostic = DefaultStringReporter::report(&tree);
+            report = start.elapsed();
+            let start = Instant::now();
+            let leaves = input.causes(&tree);
+            causes = start.elapsed();
+            json!({"status": "unsat", "diagnostic": diagnostic, "causes": leaves})
         }
         Err(error) => return Err(error.into()),
     };
     result["expanded"] = json!(input.expanded.into_inner());
-    // Linux wait4 reports a forked Python parent's high-water mark even after exec.
-    if std::env::args().nth(1).as_deref() == Some("--measure") {
-        let status = std::fs::read_to_string("/proc/self/status")?;
-        let peak = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmHWM:"))
-            .and_then(|value| value.split_whitespace().next())
-            .ok_or("missing VmHWM")?;
-        result["peak_rss_kib"] = json!(peak.parse::<u64>()?);
+    if mode.as_deref() == Some("--measure") {
+        let build = start.elapsed() - search - report - causes;
+        result["read_s"] = json!(read.as_secs_f64());
+        result["parse_s"] = json!(parse.as_secs_f64());
+        result["validate_s"] = json!(validate.as_secs_f64());
+        result["setup_s"] = json!(setup.as_secs_f64());
+        result["search_s"] = json!(search.as_secs_f64());
+        result["report_s"] = json!(report.as_secs_f64());
+        result["causes_s"] = json!(causes.as_secs_f64());
+        result["result_s"] = json!(build.as_secs_f64());
+        result["peak_rss_kib"] = json!(peak_rss_kib()?);
+
+        // Append the timing to the same JSON object without serializing the answer twice.
+        let start = Instant::now();
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let mut fields = serializer.serialize_map(None)?;
+        for (name, value) in result.as_object().unwrap() {
+            fields.serialize_entry(name, value)?;
+        }
+        fields.serialize_entry("serialize_s", &start.elapsed().as_secs_f64())?;
+        fields.end()?;
+        bytes.push(b'\n');
+        io::stdout().lock().write_all(&bytes)?;
+        return Ok(());
     }
     if input.fixture.is_none() {
         result["protocol"] = json!(1);

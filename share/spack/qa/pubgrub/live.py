@@ -5,12 +5,14 @@
 """Resolve a bounded, recipe-only problem with the live PubGrub QA provider."""
 
 import argparse
+import contextlib
 import itertools
 import json
 import pathlib
+import runpy
 import subprocess
 import time
-from typing import NamedTuple
+from typing import Dict, List, NamedTuple, Sequence, Tuple
 
 import spack.compilers.config
 import spack.compilers.libraries as libraries
@@ -336,7 +338,7 @@ class IOProfile:
         if pkg.splice_specs or pkg.provided_together:
             raise Unsupported(f"{pkg.fullname}: splices or grouped provides")
         versions = self.versions(pkg)
-        axes = {}
+        axes: Dict[str, Sequence] = {}
         for name in self.features.get(pkg.name, ()):
             default = pkg.variant_definitions(name)[0][1].default
             axes[name] = (default, not default)
@@ -355,7 +357,7 @@ class IOProfile:
             count *= len(values)
         if count > LIMIT:
             raise Unsupported(f"{pkg.fullname}: I/O candidate budget exceeded")
-        domain = []
+        domain: List[Spec] = []
         for version in versions:
             for bits in itertools.product(*axes.values(), *[(False, True)] * len(guards)):
                 node = fresh_node(pkg, version)
@@ -646,6 +648,7 @@ class Metadata:
                 if self.io and key == "root" and not any(s.satisfies(rule.spec) for s in domain):
                     raise Unsupported(f"outside I/O release or variant policy: {rule.spec}")
                 if rule.guards:
+                    assert self.io is not None
                     requires[child] = {
                         i for i in requires[child] if self.io.matches(domain[i], i, rule.guards)
                     }
@@ -680,7 +683,8 @@ class Metadata:
 
     def direct_root_conflicts(self):
         """Separate forced root conflicts from rules avoidable by changing a default."""
-        forced, conditional = [], []
+        forced: List[dict] = []
+        conditional: List[dict] = []
         for i, root in enumerate(self.roots):
             key = f"builtin.{root.name}"
             if key not in self.packages:
@@ -705,7 +709,8 @@ class Metadata:
         return forced, conditional
 
     def reconstruct(self, selected):
-        nodes, visiting, reasons = {}, set(), []
+        nodes: Dict[str, Spec] = {}
+        visiting, reasons = set(), []
 
         def visit(request):
             key = self.domain(request)
@@ -766,6 +771,7 @@ def exchange(metadata):
     with subprocess.Popen(
         [BINARY, "--live"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as proc:
+        assert proc.stdout is not None and proc.stdin is not None
         try:
             for number, line in enumerate(proc.stdout, 1):
                 metadata.ipc_bytes += len(line.encode())
@@ -790,13 +796,88 @@ def exchange(metadata):
                 proc.terminate()
 
 
-def resolve(roots, providers=None, toolchain=None):
+def exchange_maxsat(metadata, *, persistent):
+    """Optimize a lower bound, then reveal the selected candidates' missing edges."""
+    encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
+    packages: Dict[str, List[dict]] = {"root": [{"id": 0}]}
+    prices: Dict[Tuple[str, int], int] = {}
+    pending = [("root", 0)]
+    rounds: List[dict] = []
+    session = encoding["maxsat_worker"]() if persistent else contextlib.nullcontext()
+    with session as worker:
+        while pending:
+            start = time.perf_counter()
+            for key, index in pending:
+                reply = metadata.expand(key, index)
+                for child, ids in reply["domains"].items():
+                    packages[child] = [{"id": i} for i in ids]
+                    # The proxy refers to an already priced real provider.
+                    if child != MPI:
+                        prices.update({(child, i): i for i in ids if i})
+                requires = reply["requires"]
+                if reply["unavailable"] is not None:
+                    packages.setdefault("@rejected", [])
+                    requires = [("@rejected", [])]
+                packages[key][index]["requires"] = requires
+            metadata.expansion_s += time.perf_counter() - start
+
+            # New domains may have new parents. Rebuild support clauses and
+            # objective bounds; only the process survives between rounds.
+            result = encoding["maxsat"](packages, [prices], worker=worker)
+            metadata.ipc_bytes += result["request_bytes"] + result["response_bytes"]
+            if rounds and result["status"] == "optimal" and result["cost"] < rounds[-1]["cost"]:
+                raise RuntimeError("relaxed optimum decreased after adding dependencies")
+            rounds.append(
+                {
+                    "expanded": len(pending),
+                    "cost": result.get("cost"),
+                    "sat_calls": result["sat_calls"],
+                    "optimize_s": result["optimize_s"],
+                    "peak_rss_kib": result["peak_rss_kib"],
+                }
+            )
+            if result["status"] == "unsat":
+                # Independently verify the relaxed contradiction and recover
+                # rule origins using PubGrub's existing derivation reporter.
+                proof = encoding["solve"](packages, measure=True)
+                if proof["status"] != "unsat":
+                    raise RuntimeError("PubGrub did not confirm the MaxSAT conflict")
+                metadata.ipc_bytes += proof["request_bytes"] + proof["response_bytes"]
+                return {
+                    "status": "unsat",
+                    "diagnostic": proof["diagnostic"],
+                    "causes": proof["causes"],
+                    "expanded": metadata.requests,
+                    "rounds": rounds,
+                    "explanation_engine": "pubgrub",
+                }
+            selected = result["selected"]
+            pending = [
+                (key, index)
+                for key, index in selected.items()
+                if "requires" not in packages[key][index]
+            ]
+    return {
+        "status": "sat",
+        "selected": selected,
+        "expanded": metadata.requests,
+        "rounds": rounds,
+        "rank_cost": result["cost"][0],
+    }
+
+
+def resolve(roots, providers=None, toolchain=None, *, engine="pubgrub"):
     start = time.perf_counter()
     metadata = None
     try:
         metadata = Metadata(roots, providers, toolchain)
         ready = time.perf_counter()
-        result = exchange(metadata)
+        if engine == "pubgrub":
+            result = exchange(metadata)
+        elif engine in ("maxsat", "maxsat-cold"):
+            result = exchange_maxsat(metadata, persistent=engine == "maxsat")
+        else:
+            raise ValueError(f"unknown live engine: {engine}")
         solved = time.perf_counter()
         if result["status"] == "sat":
             specs, result["reasons"] = metadata.reconstruct(result["selected"])
@@ -842,6 +923,9 @@ def resolve(roots, providers=None, toolchain=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", nargs="+")
+    parser.add_argument(
+        "--engine", choices=("pubgrub", "maxsat", "maxsat-cold"), default="pubgrub"
+    )
     parser.add_argument("--mpi-provider", action="append", help="ordered MPI provider pool")
     parser.add_argument(
         "--c-toolchain", type=pathlib.Path, help="mock mpich2 JSON, GCC closure only"
@@ -851,7 +935,7 @@ def main():
     if args.c_toolchain:
         with args.c_toolchain.open() as stream:
             toolchain = Spec.from_json(stream)
-    result = resolve(args.roots, args.mpi_provider, toolchain)
+    result = resolve(args.roots, args.mpi_provider, toolchain, engine=args.engine)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

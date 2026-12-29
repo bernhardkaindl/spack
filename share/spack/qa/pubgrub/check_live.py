@@ -5,8 +5,10 @@
 """Run with `spack -m python` for mock parity, `spack python` for builtin Linux/GCC parity."""
 
 import contextlib
+import functools
 import pathlib
 import runpy
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -54,7 +56,11 @@ class MockRecipes(unittest.TestCase):
         self.assertFalse(result["reasons"])
 
     def test_local_conflict_retries_or_explains(self):
-        self.compare(["unsat-provider"])
+        success = self.compare(["unsat-provider"])
+        if "rounds" in success:
+            self.assertEqual(success["rounds"][0]["cost"], (0,))
+            self.assertEqual(success["rank_cost"], 1)
+            self.assertEqual(len(success["expanded"]), len(set(success["expanded"])))
         trial = resolve(["unsat-provider+foo"])
         self.assertEqual(trial["status"], "unsat")
         self.assertIn("conflicts(+foo)", str(trial["reasons"]))
@@ -252,5 +258,8 @@ class BuiltinRecipes(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if "--maxsat" in sys.argv:
+        sys.argv.remove("--maxsat")
+        resolve = functools.partial(resolve, engine="maxsat")
     mock = spack.repo.PATH.repo_for_pkg("hdf5").namespace == "builtin_mock"
     unittest.main(defaultTest="MockRecipes" if mock else "BuiltinRecipes")

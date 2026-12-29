@@ -8,8 +8,12 @@ import itertools
 import json
 import subprocess
 import unittest
+from typing import Dict, List, Optional, Set
+from unittest.mock import patch
 
 from encoding import BINARY, bounded, guard, minimize, solve
+
+Packages = Dict[str, List[dict]]
 
 
 def solutions(packages):
@@ -44,29 +48,33 @@ class TestFiniteDomains(unittest.TestCase):
             self.assertEqual(result["status"], "unsat")
         return result
 
-    def compare_optimum(self, packages, objectives):
-        result = minimize(packages, objectives)
-        valid = list(solutions(packages))
-        if not valid:
-            self.assertEqual(result["status"], "unsat")
-            return result
-
+    def compare_optimum(self, packages, objectives, *, first_limit=None):
         def score(selection):
             return tuple(
                 sum(cost for (key, value), cost in prices.items() if selection.get(key) == value)
                 for prices in objectives
             )
 
-        self.assertEqual(result["status"], "optimal")
-        self.assertIn(result["selected"], valid)
-        self.assertEqual(score(result["selected"]), min(map(score, valid)))
-        self.assertEqual(result["cost"], score(result["selected"]))
+        valid = [
+            s for s in solutions(packages) if first_limit is None or score(s)[0] <= first_limit
+        ]
+        for ordered in (False, True):
+            result = minimize(packages, objectives, first_limit=first_limit, ordered=ordered)
+            if not valid:
+                self.assertEqual(result["status"], "unsat")
+                continue
+            self.assertEqual(result["status"], "optimal")
+            self.assertIn(result["selected"], valid)
+            self.assertEqual(score(result["selected"]), min(map(score, valid)))
+            self.assertEqual(result["cost"], score(result["selected"]))
+            if ordered:
+                self.assertEqual(result["solves"], 1)
         return result
 
     def test_factored_guard_and_provider(self):
         # Static parallel HDF5 needs MPI. The first two branches partition the
         # false case without making an otherwise absent provider reachable.
-        packages = {
+        packages: Packages = {
             "root": [{"id": 0, "requires": []}],
             "mpi": [{"id": 0}, {"id": 1}],
             "shared": [{"id": 0}, {"id": 1}],
@@ -85,7 +93,7 @@ class TestFiniteDomains(unittest.TestCase):
                     ("a", [pin]),
                     ("guard", [0, 1, 2]),
                 ]
-                expected = {None}
+                expected: Set[Optional[int]] = {None}
                 if mpi and not shared:
                     expected = {2} if pin == 1 else {1, 2}
                 self.assertEqual({s.get("provider") for s in solutions(packages)}, expected)
@@ -109,7 +117,7 @@ class TestFiniteDomains(unittest.TestCase):
 
     def test_large_conjunction(self):
         features = [f"flag{i}" for i in range(20)]
-        packages = {name: [{"id": 0}, {"id": 1}] for name in features}
+        packages: Packages = {name: [{"id": 0}, {"id": 1}] for name in features}
         packages["payload"] = [{"id": 1}]
         choices = guard(packages, [(name, [1]) for name in features], [("payload", [1])])
         packages["guard"] = choices
@@ -190,8 +198,43 @@ class TestFiniteDomains(unittest.TestCase):
                 graph["root"][0]["requires"][0] = ("app", [i])
                 self.assertEqual(solve(graph)["status"] == "sat", i in expected)
 
-    def test_conflict_and_backtrack(self):
+    def test_ordered_backtracking_with_cap_and_sparse_priorities(self):
         packages = {
+            "root": [{"id": 0, "requires": [("z", [0, 1])]}],
+            "z": [{"id": 0}, {"id": 1, "requires": [("optional", [1])]}],
+            "optional": [{"id": 1}],
+        }
+        # The first candidate is cheaper at level 10 but loses at level 2.
+        objectives = [
+            {("z", 0): 2, ("optional", 1): 2},
+            {},
+            {("z", 0): 3},
+            *[{} for _ in range(7)],
+            {("optional", 1): 1},
+        ]
+        self.compare_optimum(packages, objectives, first_limit=1)
+        result = self.compare_optimum(packages, objectives, first_limit=2)
+        self.assertEqual(result["selected"]["z"], 1)
+
+    def test_weighted_expansion_limit_is_not_unsat(self):
+        packages = {
+            "root": [{"id": 0, "requires": [("a", [1]), ("b", [1])]}],
+            "a": [{"id": 1}],
+            "b": [{"id": 1}],
+        }
+        prices = {("a", 1): 1, ("b", 1): 2}
+        # Two choices then four, or only four in total when capped at one.
+        with patch("encoding.MAX_BUDGET_CHOICES", 6):
+            self.assertEqual(minimize(packages, [prices], ordered=True)["cost"], (3,))
+            with self.assertRaisesRegex(ValueError, "offline budget exceeds"):
+                minimize(packages, [prices, prices], ordered=True)
+        with patch("encoding.MAX_BUDGET_CHOICES", 4):
+            with self.assertRaisesRegex(ValueError, "offline budget exceeds"):
+                minimize(packages, [prices], ordered=True)
+            self.assertEqual(minimize(packages, [prices], first_limit=1)["status"], "unsat")
+
+    def test_conflict_and_backtrack(self):
+        packages: Packages = {
             "root": [{"id": 0, "requires": [("a", [2]), ("b", [2])]}],
             "a": [{"id": 2, "requires": [("c", [1])]}],
             "b": [

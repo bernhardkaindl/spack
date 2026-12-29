@@ -4,27 +4,119 @@
 
 """Compile factored conditions and cost bounds for the offline PubGrub solver."""
 
+import bisect
 import collections
+import contextlib
 import json
 import pathlib
 import subprocess
 import time
+from typing import Dict, List, Optional, Tuple
 
 BINARY = pathlib.Path(__file__).parent / "target" / "release" / "spack-pubgrub-poc"
+MAX_BUDGET_CHOICES = 32_768
 
 
 def solve(packages, *, measure=False):
+    return _worker({"packages": packages}, "--measure" if measure else None)
+
+
+@contextlib.contextmanager
+def maxsat_worker():
+    """Use one line per problem; the native worker creates a fresh solver for each."""
+    with subprocess.Popen(
+        [str(BINARY), "--maxsat-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as proc:
+        try:
+            yield proc
+            assert proc.stdin is not None
+            proc.stdin.close()
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def maxsat(
+    packages,
+    objectives,
+    *,
+    first_limit=None,
+    trace=None,
+    shrink=False,
+    cardinality=False,
+    worker=None,
+):
+    """Send the original candidates and prices, not PubGrub's budget chains."""
+    request = {
+        "fixture": {"packages": packages},
+        "objectives": [
+            [(name, value, cost) for (name, value), cost in prices.items()]
+            for prices in objectives
+        ],
+        "first_limit": first_limit,
+        "shrink": shrink,
+        "cardinality": cardinality,
+    }
+    result = _worker(request, "--maxsat", worker)
+    if trace is not None:
+        trace.append({k: v for k, v in result.items() if k != "selected"})
+    if result["status"] == "unsat":
+        return result
+    if result["status"] != "optimal":
+        raise RuntimeError(f"unexpected MaxSAT response: {result}")
+    selected = result["selected"]
+    cost = tuple(sum(prices.get(item, 0) for item in selected.items()) for prices in objectives)
+    if cost != tuple(result["cost"]) or (first_limit is not None and cost[0] > first_limit):
+        raise RuntimeError(f"MaxSAT objective disagrees with the selected candidates: {result}")
+    result["cost"] = cost
+    return result
+
+
+def _worker(payload, mode, worker=None):
     command = [str(BINARY)]
-    if measure:
-        command.append("--measure")
-    return json.loads(
-        subprocess.check_output(command, input=json.dumps({"packages": packages}), text=True)
-    )
+    if mode:
+        command.append(mode)
+    start = time.perf_counter()
+    request = json.dumps(payload, separators=(",", ":")).encode()
+    encoded = time.perf_counter()
+    if worker is not None:
+        launched = encoded
+        worker.stdin.write(request + b"\n")
+        worker.stdin.flush()
+        response = worker.stdout.readline()
+        if not response:
+            raise RuntimeError("MaxSAT worker exited without an answer")
+    else:
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            launched = time.perf_counter()
+            try:
+                response, _ = proc.communicate(request)
+            except BaseException:
+                # A caller's deadline must not leave the search running.
+                proc.kill()
+                raise
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, command, output=response)
+    received = time.perf_counter()
+    result = json.loads(response)
+    if mode:
+        result.update(
+            loads_s=time.perf_counter() - received,
+            dumps_s=encoded - start,
+            launch_s=launched - encoded,
+            communicate_s=received - launched,
+            request_bytes=len(request) + int(worker is not None),
+            response_bytes=len(response),
+        )
+    return result
 
 
 def guard(packages, predicates, requires, *, otherwise=()):
     """Encode a conjunction on already-required keys, partitioned by first false predicate."""
-    choices, prefix = [], []
+    choices: List[dict] = []
+    prefix: List[Tuple[str, List[int]]] = []
     for name, allowed in predicates:
         other = [c["id"] for c in packages[name] if c["id"] not in allowed]
         choices.append({"id": len(choices), "requires": [*prefix, (name, other), *otherwise]})
@@ -33,17 +125,23 @@ def guard(packages, predicates, requires, *, otherwise=()):
     return choices
 
 
-def bounded(packages, objectives, limits):
-    """Compile one additive upper bound per priority into a chain of budget choices."""
-    # Two slots may share the input domain but need independent payment edges.
-    graph = {
-        name: [{**c, "requires": list(c.get("requires", []))} for c in domain]
-        for name, domain in packages.items()
+def bounded(packages, objectives, limits, *, totals=None):
+    """Compile additive caps, optionally exposing reachable costs as ordered root choices."""
+    # Only the root and charged domains acquire new edges. Copy by key: two
+    # slots can share their input domain but need independent payment edges.
+    charged = {
+        name for prices in objectives[: len(limits)] for (name, _), v in prices.items() if v
     }
+    graph = dict(packages)
+    for name in charged | {"root"}:
+        graph[name] = [{**c, "requires": list(c.get("requires", []))} for c in packages[name]]
+    choices = 0
     for level, limit in enumerate(limits):
         prices = objectives[level]
-        pending = {limit: [graph["root"][0]]}
+        pending = {0: [graph["root"][0]]}
         for name, domain in packages.items():
+            if name not in charged:
+                continue
             costs = [prices.get((name, c["id"]), 0) for c in domain]
             if not any(costs):
                 continue
@@ -53,38 +151,57 @@ def bounded(packages, objectives, limits):
             step = f"@budget:{level}:{name}"
             payment = f"@payment:{level}:{name}"
             amounts = sorted({0, *costs})
+            # Distinct weights can double the number of reachable sums at each step.
+            # Count transitions before allocating them, including all earlier priorities.
+            if limit is None:
+                choices += len(pending) * len(amounts)
+            else:
+                choices += sum(bisect.bisect_right(amounts, limit - spent) for spent in pending)
+            if choices > MAX_BUDGET_CHOICES:
+                raise ValueError(f"offline budget exceeds {MAX_BUDGET_CHOICES} choices")
             ids = {amount: i for i, amount in enumerate(amounts)}
             graph[payment] = [{"id": i} for i in ids.values()]
             for candidate, cost in zip(graph[name], costs):
                 candidate["requires"].append((payment, [ids[cost]]))
 
-            # Merge prefixes with the same remaining budget, not whole assignments.
+            # Merge prefixes with the same spend, not whole assignments.
             graph[step] = []
             following = collections.defaultdict(list)
-            for remaining, parents in pending.items():
+            for spent, parents in pending.items():
                 allowed = []
                 for i, amount in enumerate(amounts):
-                    if amount > remaining:
+                    if limit is not None and spent + amount > limit:
                         break
                     choice = {"id": len(graph[step]), "requires": [(payment, [i])]}
                     graph[step].append(choice)
                     allowed.append(choice["id"])
-                    following[remaining - amount].append(choice)
+                    following[spent + amount].append(choice)
                 for parent in parents:
                     parent["requires"].append((step, allowed))
             pending = following
+        if totals is not None and len(pending) > 1:
+            # IDs are ranks, not potentially large integer costs. Every final
+            # transition must agree with the root's chosen total.
+            key = f"@objective:{level}"
+            totals[level] = sorted(pending)
+            graph[key] = [{"id": i} for i in range(len(pending))]
+            graph["root"][0]["requires"].append((key, list(range(len(pending)))))
+            for i, cost in enumerate(totals[level]):
+                for parent in pending[cost]:
+                    parent["requires"].append((key, [i]))
     return graph
 
 
-def minimize(packages, objectives, *, first_limit=None, trace=None):
+def minimize(packages, objectives, *, first_limit=None, trace=None, ordered=False):
     """Minimize in priority order, optionally capping the first objective from the start."""
     if first_limit is not None and (
         not objectives or type(first_limit) is not int or first_limit < 0
     ):
         raise ValueError("a cost cap requires a first objective and a nonnegative integer")
-    if any(name.startswith(("@budget:", "@payment:")) for name in packages):
+    if any(name.startswith(("@budget:", "@payment:", "@objective:")) for name in packages):
         raise ValueError("reserved budget key in fixture")
-    keys = {(name, c["id"]) for name, domain in packages.items() for c in domain}
+    priced = {name for prices in objectives for name, _ in prices}
+    keys = {(name, c["id"]) for name in priced for c in packages.get(name, ())}
     for prices in objectives:
         for key, cost in prices.items():
             if key not in keys or type(cost) is not int or cost < 0:
@@ -95,9 +212,13 @@ def minimize(packages, objectives, *, first_limit=None, trace=None):
             sum(prices.get(item, 0) for item in selected.items()) for prices in objectives
         )
 
+    totals: Dict[int, List[int]] = {}
+
     def attempt(limits):
         started = time.perf_counter()
-        graph = bounded(packages, objectives, limits) if limits else packages
+        graph = packages
+        if limits:
+            graph = bounded(packages, objectives, limits, totals=totals if ordered else None)
         encoded = time.perf_counter()
         result = solve(graph, measure=trace is not None)
         if trace is not None:
@@ -107,6 +228,7 @@ def minimize(packages, objectives, *, first_limit=None, trace=None):
                     "status": result["status"],
                     "encode_s": encoded - started,
                     "worker_s": time.perf_counter() - encoded,
+                    **{k: v for k, v in result.items() if k.endswith(("_s", "_bytes"))},
                     "peak_rss_kib": result["peak_rss_kib"],
                     "candidates": sum(map(len, graph.values())),
                     "budget_choices": sum(
@@ -117,13 +239,21 @@ def minimize(packages, objectives, *, first_limit=None, trace=None):
             )
         return result
 
-    result = attempt(() if first_limit is None else (first_limit,))
+    limits: Tuple[Optional[int], ...] = () if first_limit is None else (first_limit,)
+    if ordered:
+        limits += (None,) * (len(objectives) - len(limits))
+    result = attempt(limits)
     if result["status"] == "unsat":
         return result
     best = {k: v for k, v in result["selected"].items() if k in packages}
     costs = score(best)
     if first_limit is not None and costs[0] > first_limit:
         raise RuntimeError("PubGrub result violates the initial cost cap")
+    if ordered:
+        for level, values in totals.items():
+            if values[result["selected"][f"@objective:{level}"]] != costs[level]:
+                raise RuntimeError("PubGrub objective does not match the selected costs")
+        return {"status": "optimal", "selected": best, "cost": costs, "solves": 1}
     solves = 1
     for level in range(len(objectives)):
         lower = 0

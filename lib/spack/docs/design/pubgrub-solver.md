@@ -1,10 +1,13 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [P0 solver interface and P1 offline feasibility trials](#p0-and-p1-implementation).
-The latest live comparison is the [six-root parallel I/O benchmark](#extended-parallel-io);
-only clingo is currently available through Spack.**
-The experiment targets one unified environment with a shared toolchain.
-Use Python for Spack semantics and a small Rust process for PubGrub. Keep
+**Status: P0 interface in place; [P1 lazy MaxSAT](#p1-lazy-maxsat-on-real-recipes)
+matches the tested tools and parallel I/O graphs and conflicts under a bounded
+policy. Proceed to P2 metadata coverage, not a production switch. Only
+clingo is currently available through Spack.**
+The live experiment targets one unified environment with a shared toolchain.
+The [default-switch performance plan](#performance-plan-for-the-default-solver)
+covers all three unification modes.
+Use Python for Spack semantics and a small Rust process for PubGrub or MaxSAT. Keep
 clingo as the production solver and comparison baseline.
 
 The experiment is feasible because, for a bounded set of configurations, a PubGrub
@@ -267,14 +270,13 @@ timeouts and peak memory including the Rust child. Treat these as exploratory ti
   answers and their costs separately. Count `unsupported` and timeouts in coverage,
   never as unsatisfiable or fast successes.
 
-**Proposed gate, not a measured result:** proceed to a broader trial if correctness passes,
-at least one real multi-root workload is supported, and median end-to-end time falls by
-at least 25% on the large-mirror workload at equal indexing and no extra fresh builds,
-without a regression above 10% on the small workload. If only synthetic cases fit, the
-result establishes encoding feasibility, not a speedup for Spack. If candidate growth or
-solution quality dominates, keep clingo and evaluate the index and edge explanations on
-their own. A production proposal would still need duplicate and runtime semantics,
-optimization policy, bootstrap/distribution support and substantially wider parity tests.
+**Decision rule:** require equal policy quality, no user-visible slowdown in
+any case and substantial reductions for expensive successes **and** failures.
+Use the [per-workflow gates](#performance-plan-for-the-default-solver), not an
+average improvement or a percentage allowance for regressions on small solves.
+Synthetic results establish encoding feasibility, not a speedup for Spack.
+If the solver falls short, keep clingo and evaluate improvements to indexing
+and explanations independently.
 
 ## Initial experiment
 
@@ -524,7 +526,8 @@ roots, `duplicates: none`, no reuse and no answer cache. The clingo search limit
 compiler checks through the DAG or diagnostic, including Rust process startup, IPC and
 Python reconstruction for PubGrub. It excludes the Spack launcher, imports and final
 JSON serialization. `process_wall_s` also includes those costs, metadata reporting and
-process teardown. `rust_and_ipc` subtracts time inside Python expansion callbacks from
+process teardown. The runner prints the process median and range first, then the API
+median and range. `rust_and_ipc` subtracts time inside Python expansion callbacks from
 elapsed exchange time; it is **not** a measurement of Rust search alone.
 
 #### Results and limits
@@ -938,18 +941,109 @@ If an experimental setting remains clingo-only, document it as a parity gap;
 do not claim full parity or change the default without a separate compatibility
 decision.
 
-**Performance and rollout.** Use two alternating pairs per case for exploratory
-comparisons. Repeat the [100-root baseline](#large-solve-baseline-clingo-only)
-with the original settings, including `minimal` success, serial-HDF5 failure
-and `none` deprecation, then test shipped defaults and frozen large mirrors.
-Measure through the final DAG or explanation, including discovery, bootstrap,
-cache and peak memory. Report unsupported cases, timeouts and solution quality.
-Apply the [existing performance gate](#measurements-and-decision-criteria);
-also require no regression on expensive failures. Two samples are a screening
-tool, not release evidence: review CI and opt-in workload results across hosts.
-Only then change the shipped default and missing-key behavior together. Keep
-`solver: clingo` as an explicit rollback, preserve existing lockfiles and
-revert the default if correctness or operational regressions appear.
+**Rollout.** Only after both the acceptance suite and the performance plan
+below pass, change the shipped default and missing-key behavior together.
+Keep `solver: clingo` as an explicit rollback, preserve existing lockfiles
+and revert the default if correctness or operational regressions appear.
+
+### Performance plan for the default solver
+
+**Gate each workflow separately.** First require the same verdict, validated
+graph and optimal policy vector or a comparably actionable failure. Compare
+seconds from invocation to the usable result, including startup, bootstrap,
+configuration, discovery, solving, post-processing and output or lockfile.
+Synthetic fixtures diagnose correctness and scaling risks. They need not
+win every timing comparison; the release gate applies to real workflows.
+Also record in-process API latency. No case may be slower at user-visible
+precision. Report unrounded deltas as well: two subsecond commands are not
+automatically equivalent. Investigate reproducible slowdowns even if both
+times round to the same second. A cache hit, a failed solve or `unify: false`
+cannot be offset by wins elsewhere.
+
+For planning, **target at least 2x faster on workloads taking 10 s or more**,
+including diagnosis. This is a proposed engineering target, not an observed
+speedup or an exemption for shorter waits. The [100-root measurements](#large-solve-baseline-clingo-only)
+illustrate why changing search alone is insufficient:
+
+| Original joint API workload | clingo (s) | Median time outside primary search (s) | Half-time target (s) |
+| --- | ---: | ---: | ---: |
+| `minimal`, success | 35.85 | 19.13 | 17.93 |
+| `minimal`, serial HDF5 conflict | 43.74 | 26.82 | 21.87 |
+
+Subtract search from wall **within each original trial**, then take the
+median. Even zero-cost search leaves more than the target. Reduce setup,
+grounding or its replacement, and the roughly nine seconds spent explaining
+the conflict. These historical API measurements exclude startup; rerun the
+current clingo version alongside the candidate, including any shared speedups.
+
+**Build the comparison around real dispatch.** The current
+[baseline](../../../../share/spack/qa/pubgrub/baseline.py) forces joint solves
+with reuse and answer caching disabled. Keep that control, but add paired
+CLI, [spec-pair](../../spack/concretize.py) and [environment](../../spack/environment/environment.py)
+runs. Changing a YAML value and still calling `Solver.solve` would not test
+unification. Start with the [shipped configuration](../../../../etc/spack/defaults/base/concretizer.yaml)
+unchanged: joint solve, reuse on, `minimal` duplicates with per-name limits,
+host-compatible microarchitectures, compiler mixing, default variant completion
+and answer cache on. Compare each alternative against clingo **with that
+same effective configuration**, not against a different mode.
+
+| Workload | Required controls and checks |
+| --- | --- |
+| Fast paths | Empty and unchanged environments, already concrete inputs, hash lookup, `m4`, small invalid requests and immediate conflicts. No solver startup for no-work paths. Record first use, fresh process and warm API separately. |
+| `unify: true` | Tools, two through six I/O roots, 10/30/100-root HPC prefixes. Replay the `minimal` success, serial-HDF5 conflict and `none` deprecation with the original overrides, then with defaults. Include a difficult **single** root. |
+| `unify: false` | Same roots, one worker and normal configured parallelism. Check input order and independent DAGs. Two conflicting roots can succeed separately; include an intrinsically impossible root too. Time the whole request including pool setup, transfer and shutdown, not summed root durations. |
+| `unify: when_possible` | Fully compatible inputs, conflicting subsets requiring several rounds, retained roots and an individually impossible remainder. Check coverage at each round, reuse across rounds, progress and final failure. Time all rounds. |
+| Reuse and cache | Empty, local, frozen mirror and included-environment inventories; 1,000 and 10,000 unrelated or competing records, transitive pins, source filters, `dependencies` and reuse off. Separate cold index, warm index, answer-cache disabled, miss, hit, invalidation and pruning. |
+| Policy interactions | Cover every [schema setting](#what-the-configuration-requires) alone and in combinations: duplicate limits with guards and tests, variants with provider and package requirements, targets with compiler mixing, OS compatibility with externals, splices with reuse, static analysis and timeout policy with caching. |
+| Environment edits | Add, remove or change one root, keep or force existing roots, change a group override, recipe, compiler or available hash. Check lockfile stability, no stale hits, no partial writes on failure, and successful downstream installation. |
+
+Run success and failure controls in every applicable mode. Freeze inputs,
+inventory, cache state, hardware allocation and deadlines. Use **two pairs**
+per exploratory case, reversing engine order and restoring equivalent starting
+state. Archive both samples, phase timings, costs and causes. Mark unsupported,
+incorrect, limited, interrupted or timed-out comparisons incomplete; never
+count them as speedups. Test requested timeout behavior separately. Require
+repeated evidence across CI hosts and representative opt-in environments
+before release. Two samples cannot establish parity, and unmeasured paths
+remain gaps.
+
+**Memory:** keep large HPC requests below 8 GB and aim for no more than
+clingo on each case. Measure the peak of the entire request including
+concurrent workers, e.g. with a fresh Linux cgroup per run and its
+`memory.peak` counter. Record the accounting method and worker count.
+Separate process high-water marks are not simultaneous usage. A per-process
+address-space limit cannot enforce the tree budget. Internal workers count;
+concurrent independent Spack invocations are outside this benchmark.
+
+**Engineering order and stop conditions:**
+
+1. **P1, optimization.** Test a general optimizer on the
+   [narrow and wide reuse problems](#p1-multiple-cached-builds) before a
+   broad port. Keep preprocessing only where its assumptions hold and its
+   cost is bounded. A table limit needs an exact alternative, not a higher
+   limit or a weaker answer.
+2. **P2, front end and failure path.** Profile recipe evaluation and graph
+   reconstruction separately. Cache immutable metadata with conservative
+   invalidation, batch lazy requests and use compact IDs. Measure a persistent
+   worker or binding against the pipe including startup. Retain rule origins
+   during solving; construct and minimize explanations only on failure. Test
+   early contradictions and conflicts discovered after substantial search.
+3. **P2–P3, default policy and inventory.** Enable optimization and `minimal`
+   duplicates on real small graphs first. Add the remaining default policies
+   together with exact reuse. Index candidates by name and hash; resolve
+   closures on demand without hiding better alternatives. Charge index
+   creation and refresh to cold trials. Compare both engines with the same
+   index access. Advance to the HPC twins only after replay and scoring pass.
+4. **P3, orchestration.** For separate solves prepare shared read-only
+   indexes before the pool, avoid repeated discovery and bound worker memory
+   without changing root isolation. Respect configured jobs and serial
+   platforms. In rounds, retain only facts valid under the new assumptions;
+   invalidate decisions tied to skipped roots or changed reuse candidates.
+5. **P4–P5, startup and rollout.** Ship a compatible prebuilt worker,
+   avoid loading either engine on concrete fast paths, and check backend-
+   specific answer caches before expensive expansion where safe. Re-run the
+   full matrix as features land. Block the switch on any open parity,
+   latency or memory regression; do not silently retry with clingo.
 
 ### P0 and P1 implementation
 
@@ -987,10 +1081,617 @@ uses the existing Rust executable without changing its protocol. Run the
   penalty; the optimum is `(1, 3)`. Reversing priorities reverses the choice.
   A failed tighter bound rules out that cost, not the original problem.
 
-These checks establish feasibility for small acyclic fixtures, not global
-optimization of live Spack recipes. Each bound starts a fresh Rust process,
-and the number of reachable budget states can grow with the numerical bound.
-Next, compare combined guards, slots and reuse against small clingo problems
-with the same named criteria. Measure state growth and repeated work before
-moving the encoding into live solves. General descendant absence, automatic
-slot placement and Spack's full objective remain open.
+### P1 differential and scaling results
+
+**Decision: keep the explicit budget chains offline.** The encodings agreed
+on the tested problems, but proving the optimum scaled poorly. This is an
+experiment with two finite models, not a comparison of the full Spack
+concretizers or a rerun of the 100-root HPC baseline.
+
+The [differential runner](../../../../share/spack/qa/pubgrub/compare_p1.py)
+compiles one problem independently into ASP and PubGrub fixtures. Each client
+can reuse a cached build only with its recorded library hash (two synthetic
+IDs), or rebuild against the unified library. Reuse omits the build edge.
+Slot zero already has tool version 1. A fresh build needs version 2 or newer
+if all flags are enabled and the library is static, otherwise version 1.
+Clients may share a compatible slot. Minimize fresh build cost, then the
+number of **used** extra slots, then the penalty for a non-static library.
+
+Clingo uses Spack's default control and native prioritized minimization; an
+interrupted or unexhausted search is not an optimum. The original PubGrub control uses a guard
+per fresh client, explicit slot choices and successive bounds. Replay both
+plans, including absent edges, tool versions and costs. Compare verdicts
+and objective vectors, not arbitrary choices among tied optima. Up to four
+clients, independently enumerate every library and reuse/slot assignment;
+eligible tool versions within a slot are interchangeable for scoring.
+All 11 small checks passed. For cached hashes `(1, 1, 2)`, minimizing builds
+first gives one rebuild and one extra slot; minimizing duplicates first
+gives two rebuilds and no extra slot. A rebuild cap of one succeeds and
+zero fails.
+
+Reproduce on Linux from the checkout root:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+bin/spack python "$qa/compare_p1.py" --check
+bin/spack python "$qa/compare_p1.py" --strategy binary > p1-scaling.jsonl
+bin/spack python "$qa/compare_p1.py" --strategy binary --sizes 64 100 >> p1-scaling.jsonl
+```
+
+**Measurements.** Linux x86-64, AMD EPYC 7763, Python 3.12.3, clingo 5.5.0,
+PubGrub 0.3.0 release build. Each cell is **clingo / PubGrub** median wall
+milliseconds over two pairs with reversed engine order. Time in a fresh
+forked host includes model construction, solving, diagnostics and decoding,
+not interpreter startup, clingo bootstrap, replay or JSONL export. Clingo
+runs in-process. Each PubGrub attempt includes JSON I/O and a new executable.
+RSS is measured separately for the host and Rust. All 52 pairs across 26
+cases agreed. Two observations are a scaling screen, not a precise ratio.
+
+Alternate the two cached hashes, with one enabled flag, two slots and two
+versions. The optimum is `(N/2, 0, 1)` for these even sizes. The slot
+conflict pins the static library and removes the second slot. The cap
+conflict keeps both library choices but permits only `N/2 - 1` rebuilds.
+The final columns describe the successful PubGrub run: total solver calls
+and the largest number of budget alternatives in **one** call.
+
+| Clients | Optimum (ms) | Slot conflict (ms) | Cap conflict (ms) | Calls | Peak budget choices |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1.83 / 6.97 | 1.50 / 2.43 | 2.06 / 2.82 | 4 | 7 |
+| 4 | 2.97 / 11.28 | 1.85 / 3.58 | 2.07 / 3.62 | 4 | 18 |
+| 8 | 2.49 / 13.58 | 1.58 / 2.55 | 2.24 / 5.20 | 5 | 58 |
+| 16 | 2.78 / 31.40 | 2.06 / 3.66 | 3.99 / 9.51 | 6 | 210 |
+| 32 | 2.66 / 145.52 | 2.00 / 3.95 | 4.15 / 49.67 | 7 | 802 |
+| 64 | 5.43 / 898.10 | 2.77 / 5.51 | 9.29 / 251.28 | 8 | 3,138 |
+| 100 | 6.24 / 3,055.07 | 3.78 / 6.93 | 5.42 / 842.39 | 8 | 7,602 |
+
+Changing one dimension of the eight-client problem:
+
+| Change | Optimum (ms) | Calls | Peak budget choices |
+| --- | ---: | ---: | ---: |
+| 16 enabled flags | 2.53 / 33.33 | 5 | 58 |
+| 8 slots | 3.82 / 17.94 | 5 | 64 |
+| 16 versions per slot | 2.23 / 17.90 | 5 | 58 |
+| Fresh builds only | 2.02 / 10.39 | 3 | 47 |
+| Fresh build weights 1 through 8 | 2.42 / 18.31 | 5 | 140 |
+
+At 100 clients the first feasible PubGrub call took 6.91 ms. The five
+failed rebuild bounds (25, 38, 44, 47, 49) consumed 2.71 s, **89%** of
+total wall time, including transport and conflict reporting. Constructing
+all budget graphs in Python took 97 ms. The largest graph had 8,715
+candidates, 7,602 of them budget choices. Host peak RSS reached 51 MiB
+for clingo and 78 MiB for the Python adapter; the largest Rust worker
+reported 99 MiB (`--measure` reads Linux `VmHWM` before writing its
+answer). These peaks need not coincide. The slot conflict expanded just
+10 candidates at every size; it is not representative of global failure.
+
+### P1: factoring rebuild costs and optimizing in one search
+
+The follow-up compares three PubGrub strategies against the same native
+clingo model. `binary` is the original successive-bound control. `factored`
+changes only how rebuilds are priced and which dominated plans are removed.
+`ordered` (the QA runner default) also replaces successive searches with
+one ordered search. No live solver or production default changes.
+
+**Rebuild lower bound.** For each allowed library hash `h`, sum the weights
+of clients whose cached build requires a different hash. The minimum over
+hashes is a lower bound, not necessarily attainable. A first-priority
+rebuild cap below it fails in Python with the per-hash costs and no Rust
+call. Otherwise subtract the floor from the rebuild prices and, only when
+applicable, the cap. Restore it at the original priority in the answer.
+
+Here all clients are mandatory, there is exactly one unified library, and
+reusing a matching build only removes a tool requirement. It cannot increase
+any cost. Thus an optimum exists that reuses **every** match; the remaining
+rebuild cost can be charged once to the library choice instead of once per
+client. This preserves the optimum, not every feasible plan. It is unsafe
+to apply this reduction blindly to optional clients, multiple library slots,
+or real cached DAGs with additional pins.
+
+**Single search.** PubGrub 0.3.0 starts a new state per `resolve` call. Rather
+than restarting, the [encoder](../../../../share/spack/qa/pubgrub/encoding.py)
+builds the payment chains once. A chain groups prefixes by accumulated cost
+and drops transitions over a hard cap. Each final transition binds a mandatory
+root key `@objective:<level>` to the rank of its total in ascending order.
+Constant-zero levels need no key. The
+[provider](../../../../share/spack/qa/pubgrub/src/main.rs) always prioritizes
+these keys in numeric policy order before any package decision, including
+after backtracking. For a fixed higher-priority prefix it tries the cheapest
+remaining total first. A lower total must therefore be excluded before a
+higher one wins. Learned incompatibilities stay in the same search. Check
+the selected totals against the actual package charges, excluding synthetic
+keys. This depends on mandatory keys and strict decision order; preferring
+cheap package versions alone would not guarantee optimality.
+
+Run after the release build above. `--strategy all` shares one clingo
+reference per round and reverses the complete order in round two.
+
+```bash
+bin/spack python "$qa/compare_p1.py" --check
+bin/spack python "$qa/compare_p1.py" --strategy all > p1-ordered.jsonl
+bin/spack python "$qa/compare_p1.py" --strategy all --sizes 64 100 >> p1-ordered.jsonl
+```
+
+All 16 directed cases agreed with exhaustive enumeration. All four methods
+agreed on verdicts and costs in 64 rounds across 32 cases. The new `blocked`
+case gives the static library a majority of cache hits but only one tool
+slot. At 100 clients, the 49-rebuild floor passes the cap of 49, but the
+static choice cannot build the mismatches and the shared choice costs 51.
+This tests an actual failed search, not just the arithmetic rejection.
+
+| Synthetic case | clingo (ms) | Binary (ms) | Factored (ms) | Ordered (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 8 clients, optimum | 1.85 | 15.00 | 7.43 | 3.84 |
+| 32 clients, optimum | 3.09 | 140.89 | 13.66 | 5.07 |
+| 64 clients, optimum | 4.51 | 902.23 | 16.31 | 7.77 |
+| 100 clients, optimum | 5.39 | 2,906.64 | 41.65 | 26.69 |
+| 100, slot conflict | 4.51 | 6.13 | 7.83 | 8.39 |
+| 100, cap below floor | 7.02 | 861.90 | 0.12 | 0.07 |
+| 100, blocked at floor | 4.13 | 139.16 | 7.85 | 9.55 |
+
+These are two-round wall medians from the same follow-up run. For the
+100-client optimum, solving went from eight calls to three to one. Peak
+budget choices fell from 7,602 to four with the ordered strategy; peak Rust
+RSS fell from 93.6 to 3.4 MiB. Most of the speedup came from factoring,
+not just avoiding worker restarts. The ordered strategy still took about
+five times clingo's wall time and added overhead on the simple slot failure.
+
+The new Rust phase timers separate `resolve` (including derivation
+construction), diagnostic formatting and cause extraction. Across the
+eight binary calls those took 1,569, 144 and 183 ms respectively. For
+the ordered optimum search took 2.35 ms with no diagnostic; the full
+worker time including JSON, process startup and fixture handling was
+23.28 ms. The phase timers do not cover that entire interval.
+
+### P1: conditional clients and transitive reuse
+
+**A matching library is no longer sufficient.** The
+[offline comparison](../../../../share/spack/qa/pubgrub/compare_p1.py)
+can activate a client only when the solver selects a particular library.
+An inactive client is absent: no action, charge, build tool or cached
+closure. A reused client pins its library and can also pin an exact adapter
+whose recorded edge pins a shared runtime. Fresh builds do not inherit those
+cached edges. A root can independently pin the runtime. The model uses
+synthetic hash IDs, not installed Spack specs or a real mirror.
+
+For example, two clients both match the static library but their adapters
+require runtimes 7 and 8. If rebuilding them costs 1 and 3 respectively,
+reuse the second and rebuild the first. A root pin to runtime 7 reverses
+the choice. A pin to 9 forces both to rebuild. Disabling the second client
+instead permits zero rebuilds and leaves only the first adapter reachable.
+
+**Why factoring still works here.** Consider each allowed library together
+with a possible shared runtime hash (only the root pin if supplied). Count
+only active clients, and charge a rebuild for each incompatible library or
+runtime pin, once per client. For this fixed pair, reusing every matching
+closure cannot introduce a new conflict or increase another cost. As before,
+the minimum across pairs is a lower bound; the build slots can still rule
+it out. The runtime constrains the chosen pair **only if reachable**. A
+possible hash in the cost model must not pull a runtime into the answer.
+The binary control and clingo instead choose each action directly. Replay
+checks the exact active clients, adapter set, runtime (including absence),
+tools and costs independently of the optimized projection.
+
+**Size limit.** Before allocating each payment step the
+[encoder](../../../../share/spack/qa/pubgrub/encoding.py) counts transitions
+that fit the cap. More than 32,768 cumulative choices across priorities in
+one graph raises an explicit error, **not** an unsatisfiability verdict.
+Fourteen independent power-of-two weights produced 32,766 choices; the
+fifteenth was rejected before allocating that step. This QA limit bounds
+the prefix-sum expansion, not total solver memory.
+
+Reproduce from the checkout root on Linux:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+python3 "$qa/check_fixtures.py"
+bin/spack python "$qa/compare_p1.py" --check
+bin/spack python "$qa/compare_p1.py" --reuse --strategy all --sizes 4 8 16 32 64 100 > p1-reuse.jsonl
+bin/spack python "$qa/compare_p1.py" --sizes 100 >> p1-reuse.jsonl
+```
+
+All 28 directed cases agreed with exhaustive search. The reuse ladder has
+two unconditional clients per four, one static-only and one shared-only.
+At 100 clients the optimum selects static, reuses 50 clients through two
+adapters sharing runtime 7, rebuilds 25, and omits 25. A cap of 24 fails
+before Rust runs in both factored strategies. With a cap of 25 and one
+tool slot the static choice is blocked and shared would cost 50, so this
+second failure requires search.
+
+| Conditional clients | clingo (ms) | Binary (ms) | Factored (ms) | Ordered (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 4, optimum | 2.54 | 9.83 | 6.17 | 3.78 |
+| 8, optimum | 2.39 | 10.94 | 6.00 | 4.95 |
+| 16, optimum | 3.02 | 23.65 | 6.90 | 4.60 |
+| 32, optimum | 3.87 | 79.84 | 10.14 | 7.15 |
+| 64, optimum | 5.95 | 784.81 | 13.20 | 8.83 |
+| 100, optimum | 6.02 | 3,897.25 | 19.53 | 13.35 |
+| 100, cap below floor | 11.27 | 1,580.87 | 0.36 | 0.33 |
+| 100, blocked at floor | 8.60 | 138.24 | 10.61 | 9.21 |
+
+**Where the time went.** These are two reversed-order wall medians after
+copying only the root and priced domains when building a budget graph.
+Previously, even untouched domains were copied. Python GC callbacks recorded
+12.81 ms of the 28.09 ms ordered reuse optimum and 17.45 ms of the 28.11 ms
+blocked case at 100 clients. Neither triggered a collection after the change;
+GC stayed enabled. The original 100-client mixed control went from 26.28 to
+9.03 ms (clingo 5.93 ms in the latter run). The 36 reuse rounds and eight
+original control rounds retained identical plans, verdicts, costs and expansion
+counts before and after. Collection timing depends on the host and inherited
+heap; these two samples are not a stable speedup estimate.
+
+For the final 13.35 ms reuse optimum, Rust search took 4.44 ms. Python
+request encoding and answer decoding took 1.72 and 0.27 ms, Rust parsing
+and serialization 1.00 and 0.03 ms, fixture validation 0.83 ms, and Python
+process launch 0.86 ms. The trace also records bytes, input read, domain
+setup, result construction, reporting and cause extraction. `communicate_s`
+includes Rust work and waiting for exit; `worker_s` includes Python JSON
+handling. GC can overlap either. Do not add these inclusive timers together.
+
+### P1: multiple cached builds
+
+**Decision: keep factor elimination as a bounded optimization, not the
+general solver.** It proves a difficult synthetic rebuild cap quickly when
+each build pins few shared dependencies. Increasing the number of overlapping
+pins reverses the result. This is a **Python optimizer plus PubGrub plan
+reconstruction**, not a standalone PubGrub speedup or a solution to the
+real 100-root HPC conflict.
+
+The [reuse comparison](../../../../share/spack/qa/pubgrub/compare_reuse.py)
+gives each mandatory client a choice of cached builds or an unrestricted
+rebuild. Each build specifies a flattened set of exact transitive hash
+pins. Choose one hash per shared dependency. Minimize total rebuild weight,
+then the sum of dependency hash ranks. The capped twin allows one unit
+less than clingo's optimum rebuild cost, when that cost is positive.
+Clingo chooses each build and hash directly with native minimization.
+The other controls are ordered budget chains (`explicit`), complete shared
+assignments (`profiles`, at most 10,000), PubGrub conflicts with a Python
+minimum hitting set (`cores`) and branch and bound per connected component
+(`decompose`).
+
+**How `eliminate` works.** For fixed hashes, a client must rebuild if and
+only if no cached alternative matches, assuming we prefer reuse on ties.
+A match imposes no other constraints in this model. Group clients by the
+union of dependencies mentioned by their alternatives; never charge the
+alternatives as separate clients. Tabulate the forced rebuild weight for
+each local assignment. The sum of independent table minima is a lower
+bound: two minima may disagree on a shared hash.
+
+Eliminate the dependency with the fewest neighbours. Combine all tables
+containing it, minimize over its hash for each assignment of the remaining
+neighbours, and retain that smaller table and the minimizing hash. Charge
+the hash rank once at elimination. Multiplying rebuild weights by
+`1 + dependencies * (hashes - 1)` makes one unit outweigh every possible
+rank penalty. Stop if the updated lower bound exceeds the cap. Otherwise
+recover the optimal assignment in reverse order and ask PubGrub **once** to
+select compatible build IDs. Replay every pin, rebuild and cost. Reject
+an expansion before it would exceed 100,000 cumulative input and elimination
+rows. This is a work limit, not a memory guarantee or an `unsat` verdict.
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+bin/spack python "$qa/compare_reuse.py" --check 128
+bin/spack python "$qa/compare_reuse.py" --engines clingo eliminate --timeout 120 > p1-elimination.jsonl
+bin/spack python "$qa/compare_reuse.py" --width --engines clingo eliminate --timeout 120 > p1-width.jsonl
+```
+
+All six methods agreed with exhaustive enumeration on 128 seeded small
+instances and directed cases covering different pin sets, a client without
+cached builds, an unpinned build, incompatible local minima, a disconnected
+component and caps at and below the optimum. Both initially wide tables and
+wide intermediate joins were checked for `limit`.
+
+**Scaling.** Each client has three alternatives, each dependency three
+hashes. Clients pin one dependency (independent) or two neighbours on a
+ring (coupled). Cells are **clingo / hybrid** wall medians in milliseconds
+from two reversed-order pairs. Timings include construction from the same
+in-memory instance, optimization, any Rust process and plan decoding; they
+exclude interpreter startup, clingo bootstrap, Spack metadata and real
+diagnostics. All 38 pairs across 19 cases completed with matching verdicts
+and costs. No cap exists for the zero-rebuild optimum.
+
+| Clients x dependencies | Independent optimum | Independent cap | Coupled optimum | Coupled cap |
+| --- | ---: | ---: | ---: | ---: |
+| 8 x 2 | 3.04 / 2.56 | — | 2.91 / 3.13 | 2.42 / 0.20 |
+| 32 x 4 | 4.27 / 3.48 | 4.73 / 0.29 | 4.83 / 4.34 | 8.66 / 0.84 |
+| 100 x 4 | 9.02 / 5.12 | 16.66 / 0.67 | 22.84 / 7.22 | 113.25 / 1.68 |
+| 100 x 8 | 9.56 / 5.95 | 36.32 / 0.56 | 24.60 / 7.69 | 2,888.42 / 1.85 |
+| 100 x 16 | 10.79 / 7.12 | 151.56 / 0.67 | 13.14 / 7.22 | 47,959.52 / 2.37 |
+
+At 100 x 16 coupled, the initial floor was 41, the cap 43 and the optimum
+44 rebuilds with rank sum 12. The failure required tightening the bound
+to 44, not merely comparing the initial floor. Python proved this in 495
+rows with **no Rust call** (2.45 and 2.29 ms; clingo 49.89 and 46.03 s).
+The optimum used 534 rows instead of enumerating all `3^16` assignments.
+Of the 7.22 ms hybrid time, 2.54 ms went to optimization and 4.41 ms to
+materialization, including 0.45 ms in Rust search. Across this ladder the
+largest sums of host and reported worker high-water marks were 80.2 MiB
+for clingo and 49.2 MiB for the hybrid. These are not simultaneous process
+tree peaks and do not establish the HPC memory gate.
+
+**Width control.** Hold clients and dependencies at 16 each. Increase only
+the window of consecutive pins per build. Time units and order as above.
+
+| Pins | Rows for optimum | Optimum (ms) | Cap conflict (ms) |
+| ---: | ---: | ---: | ---: |
+| 2 | 534 | 5.45 / 4.30 | 6.02 / 1.62 |
+| 3 | 3,468 | 5.17 / 11.42 | 4.88 / 8.18 |
+| 4 | 24,258 | 5.13 / 74.33 | 4.62 / 61.20 |
+| 5 | 102,303 requested | 10.60 / limit | 6.53 / limit |
+
+The first 12 pairs agreed; the four five-pin pairs were incomplete. Even
+though each five-pin input table has just 243 entries, joining neighbours
+exceeds the budget. Do not route by client count alone. Estimate intermediate
+width before pricing tables, and use an exact general solver when the
+estimated work is too high. Even narrow graphs need a different proof if
+rebuilding introduces tool requirements, activates dependencies, changes
+another priority or permits different duplicate slots.
+
+### P1: incremental MaxSAT
+
+**First offline comparison.** The native optimizer completed every
+width case, including those rejected by factor elimination, and was faster
+than clingo on all 12 width conflicts. On the 64-client, five-pin **success**
+it took 1.06 s versus clingo's 0.61 s. Across the 52 timed cases it was
+faster on 21 of 27 failures but only 12 of 25 successes. These are
+synthetic comparisons, not a new result for the 100-root HPC environment.
+
+**Architecture.** The optional [Rust optimizer](../../../../share/spack/qa/pubgrub/src/maxsat.rs)
+uses the MIT-licensed `cadical` 0.1.16 binding, which builds and statically
+links bundled CaDiCaL 1.9.5 (MIT) with a C++ compiler. The default QA build
+does not link it. This is an alternative to PubGrub, not a PubGrub extension.
+Python still owns recipe evaluation. Rust consumes finite candidates and
+prices, not a repository. The [live follow-up](#p1-lazy-maxsat-on-real-recipes)
+builds these inputs lazily in Python. Neither production dispatch nor the
+configuration changes.
+
+One Boolean represents each candidate. Assert the root, at most one
+candidate per key, and a clause per dependency requiring an allowed child
+when its parent is selected. Each non-root candidate also needs a selected
+parent. On a validated acyclic fixture this rules out disconnected choices
+and preserves absence. Guard and slot fixtures use the same candidates as
+PubGrub, without its budget chains. Clingo retains its independent encoding.
+
+For each priority assume all positive-cost literals false. On a conflict,
+CaDiCaL returns a subset of failed assumptions (a core). At least one must
+pay. Add the smallest weight to the lower bound and subtract it from each
+member. If `k` members are true, the residual problem must still charge
+`k - 1` copies of that weight. A chain of prefix ORs identifies every true
+member after the first and adds those penalties. Stop when the first
+lower bound exceeds its cap. A conflict without failed assumptions proves
+hard infeasibility; an interrupted search proves neither. When all remaining
+penalties can be zero, fix them to zero and optimize the next priority,
+preserving all tied optima. One solver instance retains clauses and learned
+state across these calls, not across requests.
+
+**Validation.** All methods agreed with enumeration on the 128 seeded and
+directed reuse inputs, including a weighted core with three simultaneous
+penalties. Both raw and preprocessed MaxSAT passed the 28 guarded fixtures.
+The 104 timed pairs used identical inputs with reversed order in the second
+pair per case. Clingo and direct MaxSAT finished and agreed on every verdict
+and cost; every completed control agreed too. Check reusable build IDs, all
+pins and the full cost vector, not just the rebuild count. Report timeouts
+and expansion limits as incomplete, never as solver victories.
+
+**Width.** Each cell is **optimum / cap conflict**, median wall milliseconds
+including Python fixture construction, any worker startup, transport and
+answer decoding. All rows use 16 shared dependencies. `T` means a timeout
+in at least one pair; `limit` means the table budget was exceeded.
+
+| Clients | Pins | clingo | PubGrub explicit | PubGrub cores | Elimination + PubGrub | Native MaxSAT |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 2 | 3.76 / 4.60 | T / 313.16 | 225.86 / 154.95 | 5.60 / 2.03 | 4.32 / 4.42 |
+| 16 | 3 | 4.83 / 5.62 | T / 445.23 | 1,679.87 / 933.90 | 10.27 / 7.16 | 4.07 / 4.45 |
+| 16 | 4 | 5.95 / 6.08 | T / T | T / T | 67.27 / 64.59 | 7.66 / 4.39 |
+| 16 | 5 | 10.02 / 8.37 | T / T | T / T | limit / limit | 7.79 / 4.09 |
+| 32 | 2 | 7.03 / 18.16 | — | — | 5.81 / 2.18 | 5.31 / 5.35 |
+| 32 | 3 | 9.32 / 34.86 | — | — | 13.70 / 7.97 | 6.40 / 5.52 |
+| 32 | 4 | 19.41 / 38.27 | — | — | 73.91 / 66.89 | 30.69 / 10.10 |
+| 32 | 5 | 48.16 / 44.88 | — | — | limit / limit | 17.61 / 8.90 |
+| 64 | 2 | 8.44 / 809.56 | — | — | 6.49 / 1.93 | 6.93 / 6.01 |
+| 64 | 3 | 69.27 / 6,714.89 | — | — | 27.07 / 9.58 | 81.15 / 44.45 |
+| 64 | 4 | 1,076.72 / 5,119.49 | — | — | 82.10 / 71.18 | 1,140.49 / 441.67 |
+| 64 | 5 | 607.28 / 1,846.22 | — | — | limit / limit | 1,060.36 / 415.28 |
+
+The 16-client run used a three-second deadline for each of seven engines.
+`profiles` exceeded its assignment limit throughout; `decompose` timed out
+in both five-pin cases. Dashes indicate controls not run at higher density.
+The 32- and 64-client runs used ten seconds per engine. For 64 clients and
+five pins, direct MaxSAT spent 1,053 ms of 1,060 ms optimizing. It used 71
+SAT calls, 69 cores (largest 43) and 1,518 variables. The capped twin stopped
+after 56 cores (largest 15). Reducing process overhead alone cannot close
+the success gap.
+
+**Scaling and preprocessing controls.** The original 19-case reuse ladder
+used a 120-second deadline. At 100 clients and 16 dependencies with two pins,
+the optimum took 14.38 ms for clingo, 9.52 ms for elimination and 10.81 ms
+for direct MaxSAT. The impossible cap took **52,524.47 / 2.32 / 8.29 ms**
+respectively. MaxSAT proved the lower bound of 44 in 44 calls. This is a
+rebuild-budget proof, not a Spack diagnostic. Across both reuse ladders the
+largest separate host-plus-worker high-water estimates were 80.5 MiB for
+clingo and 55.5 MiB for MaxSAT (worker alone up to 9.1 MiB). These are not
+simultaneous peaks or evidence of a hard learned-memory bound.
+
+The conditional reuse comparison used 8, 32 and 100 clients. At 100:
+
+| Guarded workload (ms) | clingo | Ordered PubGrub | Direct MaxSAT | Factored MaxSAT |
+| --- | ---: | ---: | ---: | ---: |
+| Optimum | 10.15 | 16.28 | 14.28 | 11.04 |
+| Cap below floor | 9.84 | 0.38 | 12.42 | 0.46 |
+| Slot conflict at floor | 7.50 | 11.16 | 9.22 | 11.97 |
+
+Factoring uses the same conditional library/runtime reduction as ordered
+PubGrub. Both reject the below-floor cap in Python without starting Rust.
+Direct MaxSAT spent just 1.35 ms optimizing the guarded optimum; here the
+candidate representation and process boundary matter more than search.
+
+Reproduce from the checkout root on Linux:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+bin/spack python "$qa/compare_p1.py" --check --maxsat
+bin/spack python "$qa/compare_reuse.py" --check 128 --engines clingo maxsat
+bin/spack python "$qa/compare_reuse.py" --width --timeout 3 \
+    --engines clingo explicit profiles cores decompose eliminate maxsat > p1-maxsat-width.jsonl
+for n in 32 64; do
+    bin/spack python "$qa/compare_reuse.py" --width "$n" --timeout 10 \
+        --engines clingo eliminate maxsat > "p1-maxsat-width$n.jsonl"
+done
+bin/spack python "$qa/compare_reuse.py" --timeout 120 \
+    --engines clingo eliminate maxsat > p1-maxsat-scaling.jsonl
+bin/spack python "$qa/compare_p1.py" --reuse --sizes 8 32 100 --maxsat > p1-maxsat-guards.jsonl
+```
+
+### P1: shrinking cores and relaxing cardinality bounds
+
+The [reuse runner](../../../../share/spack/qa/pubgrub/compare_reuse.py) can
+change two things independently without changing the candidate graph:
+
+- `trimmed` tries removing one assumption at a time from a failed core.
+  Allow at most eight probes per core and 64 SAT conflicts per probe.
+  Replace a core only with a proven failing subset. A satisfiable or
+  interrupted probe does not justify removing anything.
+- `totalizer` replaces the prefix chain by a balanced unary counter for
+  each nontrivial core. After paying for the first violation, assume at
+  most one. When the full weight of that bound is consumed, activate the
+  next looser bound. The monotone outputs imply all looser bounds while
+  a tighter one is active. Counters persist across optimization calls on
+  the same fixture. `combined` shrinks before building each counter.
+
+All four variants agreed with clingo and enumeration on 256 seeded small
+instances and the directed weighted cases. All completed the 64-client,
+16-dependency comparison with identical costs or valid cap proofs. Cells
+are **optimum / cap conflict** in ms, two reversed-order pairs, 20 s per
+engine. `Prefix` is the original `maxsat` control.
+
+| Pins | clingo | Prefix | Shrink only | Totalizer only | Combined |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 11.93 / 871.12 | 8.90 / 6.09 | 7.66 / 6.19 | 7.47 / 7.03 | 8.86 / 6.23 |
+| 3 | 64.92 / 7,065.36 | 81.12 / 41.87 | 13.91 / 12.25 | 38.66 / 16.90 | 16.75 / 11.40 |
+| 4 | 1,124.00 / 5,240.87 | 1,220.63 / 475.44 | 45.80 / 22.51 | 275.60 / 130.50 | 65.18 / 38.35 |
+| 5 | 635.58 / 1,922.27 | 1,101.07 / 415.61 | 85.94 / 38.20 | 269.60 / 171.91 | 40.25 / 20.52 |
+
+At five pins, both prefix and combined needed 69 cores. Combined used 214
+additional probes, removed 138 core members and reduced the largest core
+from 43 to 7. Variables fell from 1,518 to 577. Rebuild optimization went
+from 504 to 18 ms and rank optimization from 589 to 16 ms, including
+probes. Shrinking alone was better at four pins. Do not tune a production
+dispatcher to these ring sizes. The largest host-plus-worker high-water
+estimates were 70.9 MiB for clingo and 52.6 MiB for combined, not a hard
+limit on learned state or a simultaneous process-tree measurement.
+
+**Process reuse.** `--maxsat-stream` reads one JSON request per line.
+Only the process survives: every request gets a new CaDiCaL instance.
+The guarded `--persistent` trial runs all strategies in one interpreter
+without forking open pipes. The shared worker starts outside the timed
+calls. All 28 differential fixtures passed, including conflicting and
+successful requests in the same process. All nine timed cases improved
+over launching a new worker per request, but not all beat clingo. For
+example, the eight-client optimum took 5.12 ms cold and 1.09 ms warm
+(clingo 1.69 ms); at 100 clients it took 10.80 and 9.98 ms (clingo 5.99 ms).
+The live comparison below includes worker startup and teardown.
+
+### P1: lazy MaxSAT on real recipes
+
+**Use real graphs to choose the next work.** The [live adapter](../../../../share/spack/qa/pubgrub/live.py)
+now offers a bounded MaxSAT comparison alongside the original PubGrub
+provider. This is not production Spack policy: it uses the bounded
+[tools](#first-paired-benchmark) and [parallel I/O](#parallel-io-benchmark)
+profiles, one GCC toolchain, joint roots, `duplicates: none`, reuse off and
+answer cache off.
+It minimizes the sum of selected candidate indices, not clingo's complete
+policy vector. Domain order includes recipe preferences, default variants
+and guard ordering; the MPI proxy is not charged again. This experiment
+uses the prefix optimizer to isolate worker reuse from the separate core
+experiments above.
+
+**Why lazy expansion is sound here.** Each discovered key gets its complete
+bounded domain and fixed nonnegative prices. Initially only the root has
+known edges. Solve with unexpanded candidates as leaves, expand every
+selected unknown candidate using Python metadata, and repeat. A full
+solution projects to a relaxed solution by stopping at those leaves and
+dropping unreachable nodes. Its cost cannot increase under projection.
+Thus each optimum is a lower bound, and a fully expanded optimum is feasible
+at that bound. Check that the bound never decreases, then reconstruct and
+validate the DAG. Rebuild support clauses and costs each round: a new
+parent can make a previously absent key reachable. No optimum or learned
+clause from a smaller snapshot is imposed on a later one. This argument
+does not permit adding cheaper candidates to an existing domain, negative
+rewards or arbitrary global policy rules without further proof.
+
+If the relaxation is impossible, replay the same snapshot through PubGrub
+to confirm the contradiction and recover rule origins. Disagreement is an
+error, not a fallback. The time includes this explanation. Unsupported
+metadata remains distinct from a conflict.
+
+**Results.** Same recipe revision `9bf2c8fb3753`, Spack `f6e4707194be`
+plus the QA changes, Linux/GCC. Two fresh-process trials per engine per
+case, reversed order. Values are median seconds **from process launch to
+exit** for the [benchmark command](../../../../share/spack/qa/pubgrub/baseline.py),
+including imports, checks, reconstruction or diagnosis and JSON export;
+not `spack install` or a default environment concretization. Cold MaxSAT
+starts a worker per refinement, persistent MaxSAT one per request. The
+I/O rows follow the [same sequence of added roots](#extended-parallel-io).
+
+| Real roots | clingo | PubGrub | Cold MaxSAT | Persistent MaxSAT | Rounds | Agreement |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `m4+sigsegv` | 10.908 | 0.824 | 0.798 | 0.784 | 4 | 9 nodes |
+| 10 tools | 10.157 | 0.906 | 0.896 | 0.907 | 4 | 19 nodes |
+| 20 tools | 10.195 | 0.927 | 0.988 | 0.963 | 4 | 29 nodes |
+| 20 tools + libiconv and GCC | 11.093 | 0.833 | 0.858 | 0.844 | 4 | Compiler conflict |
+| Parallel HDF5 + NetCDF-C | 11.743 | 1.233 | 1.316 | 1.270 | 19 | 54 nodes |
+| Serial HDF5 + MPI NetCDF-C | 11.547 | 0.866 | 0.910 | 0.892 | 7 | MPI conflict |
+| Three parallel I/O roots | 10.729 | 1.329 | 1.393 | 1.397 | 19 | 55 nodes |
+| Three roots, serial HDF5 | 11.780 | 0.924 | 0.980 | 0.968 | 7 | MPI conflict |
+| Four parallel I/O roots | 10.846 | 1.340 | 1.433 | 1.410 | 19 | 56 nodes |
+| Four roots, serial HDF5 | 11.847 | 0.995 | 0.959 | 0.925 | 7 | MPI conflict |
+| Five parallel I/O roots | 10.937 | 1.430 | 1.524 | 1.480 | 18 | 65 nodes |
+| Five roots, serial HDF5 | 12.144 | 0.998 | 0.924 | 0.885 | 2 | MPI conflict |
+| Six parallel I/O roots | 16.710 | 1.594 | 1.705 | 1.602 | 18 | 94 nodes |
+| Six roots, serial HDF5 | 18.836 | 0.949 | 0.916 | 0.899 | 2 | MPI conflict |
+
+Across 112 process runs the ordered root hashes and every typed,
+virtual-labelled edge matched on success. Failure checks identified the
+libiconv compiler conflict or the serial root, a forcing consumer and
+direct versus conditional requirements. Both MaxSAT modes expanded the
+same candidates and returned the same rank costs.
+
+Persistent MaxSAT had a lower process median than clingo on all 14 cases,
+than cold MaxSAT on 12 and than PubGrub on only four. The two lazy engines
+share a much narrower policy than clingo. These results support on-demand
+metadata, not a general speed advantage for either search algorithm. Two
+samples cannot reliably distinguish small differences.
+
+For the 94-node graph the persistent in-process call took 1.110 s:
+0.164 s compiler checks, 0.406 s metadata expansion, 0.487 s reconstruction
+and validation, and 0.053 s worker and transport. Only **0.005 s** was
+native optimization inside that last interval. The 18 snapshots moved
+about 437 kB. A faster SAT kernel alone will have little impact here.
+
+Reproduce the follow-up on Linux from the checkout root:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+bin/spack python "$qa/compare_reuse.py" --check 256 --engines clingo maxsat trimmed totalizer combined
+bin/spack python "$qa/compare_reuse.py" --width 64 --timeout 20 \
+    --engines clingo maxsat trimmed totalizer combined > p1-ablation-width64.jsonl
+bin/spack python "$qa/compare_p1.py" --check --maxsat --persistent
+bin/spack python "$qa/compare_p1.py" --reuse --sizes 8 32 100 --persistent > p1-persistent-guards.jsonl
+bin/spack -m python "$qa/check_live.py" --maxsat
+python3 "$qa/paired.py" --maxsat --pairs 2 > p1-lazy-real.jsonl
+```
+
+**Next: P2, remove root-name profiles.** The 100-root probes with
+`--engine maxsat --duplicates none --size 100`, with and without
+`--conflict`, both returned `unsupported` at
+`builtin.hdf5: expected declared release versions`. The mixed roots no
+longer select the I/O profile. Generalize release selection, conditional
+variants and dependency guards without discarding legal choices. Then
+support `minimal` duplicate slots and the two-version `py-wheel` case.
+Keep measuring graph construction and validation on each larger real
+workload. Neither the 100-root success nor its 43.74 s conflict has a
+comparable MaxSAT timing yet.

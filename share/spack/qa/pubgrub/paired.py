@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import sys
 import time
+from typing import Dict, List, Tuple
 
 QA = pathlib.Path(__file__).resolve().parent
 SPACK = QA.parents[3] / "bin" / "spack"
@@ -79,7 +80,7 @@ def trial(engine, roots):
                     proc.kill()
                     proc.communicate()
                     return {"status": "timeout", "diagnostic": "180 s worker limit"}
-                if engine == "pubgrub":
+                if engine != "clingo":
                     peak = max(peak, rust_rss(proc.pid))
         if proc.returncode:
             raise RuntimeError(f"{engine} worker failed: {stderr}")
@@ -164,28 +165,48 @@ def main():
         "--pairs", type=int, default=2, help="pairs per case (default: %(default)s)"
     )
     parser.add_argument("--case", action="append", choices=CASES)
+    parser.add_argument(
+        "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
+    )
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     if os.environ.get("SPACK_ENV"):
         parser.error("deactivate the Spack environment before benchmarking")
+    engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())
     for case in args.case or CASES:
-        times = {engine: [] for engine in ENGINES}
+        times: Dict[str, List[Tuple[float, float]]] = {engine: [] for engine in engines}
         for i in range(args.pairs):
-            order = ENGINES if i % 2 == 0 else ENGINES[::-1]
+            order = engines if i % 2 == 0 else engines[::-1]
             results = {engine: trial(engine, CASES[case]) for engine in order}
-            check = agreement(case, **results)
+            checks = {
+                name: agreement(case, results["clingo"], results[name]) for name in engines[1:]
+            }
+            if (
+                args.maxsat
+                and checks["maxsat"] == checks["maxsat-cold"] == "same DAG"
+                and results["maxsat"]["rank_cost"] != results["maxsat-cold"]["rank_cost"]
+            ):
+                checks["maxsat"] = "different rank cost"
+            check = next(
+                (v for v in checks.values() if v not in ("same DAG", "same conflict")),
+                checks["pubgrub"],
+            )
             row = dict(case=case, pair=i + 1, order=order, agreement=check, **results)
+            if args.maxsat:
+                row["checks"] = checks
             print(json.dumps(row, sort_keys=True), flush=True)
             if check not in ("same DAG", "same conflict"):
-                sys.exit(f"{case} pair {i + 1}: {check}; not comparable")
-            for engine in ENGINES:
-                times[engine].append(results[engine]["wall_s"])
+                sys.exit(f"{case} pair {i + 1}: {checks}; not comparable")
+            for engine, result in results.items():
+                times[engine].append((result["process_wall_s"], result["wall_s"]))
         print(case, check, file=sys.stderr)
         for engine, samples in times.items():
+            process, api = zip(*samples)
             print(
-                f"  {engine}: {statistics.median(samples):.3f} s median "
-                f"({min(samples):.3f}–{max(samples):.3f})",
+                f"  {engine}: {statistics.median(process):.3f} s process median "
+                f"({min(process):.3f}–{max(process):.3f}), "
+                f"{statistics.median(api):.3f} s API median ({min(api):.3f}–{max(api):.3f})",
                 file=sys.stderr,
             )
 
