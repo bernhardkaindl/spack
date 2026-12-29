@@ -1,6 +1,6 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [initial clingo measurements](#initial-experiment) and a bounded
+**Status: [HDF5 and NetCDF benchmark](#parallel-io-benchmark) of the bounded
 [live metadata prototype](#stage-3-live-metadata), not a backend selection.**
 The experiment targets one unified environment with a shared toolchain.
 Use Python for Spack semantics and a small Rust process for PubGrub. Keep
@@ -115,7 +115,7 @@ factoring variant choices into linked keys on small exhaustive cases before expa
 scope. Independent feature keys without constraints tying them to the selected version
 and conditional edges would be unsound.
 
-Defer general multi-valued and propagated variants, dependency-dependent conditions such as
+Defer general multi-valued and propagated variants, arbitrary dependency conditions such as
 `when="^mpi@3:"`, arbitrary transitive input constraints, general requirements and
 preferences, compiler mixing, target search, splicing, develop/git specs, duplicate
 build contexts and `unify: when_possible`. A parent-only lookup cannot safely evaluate a
@@ -228,7 +228,8 @@ production backend interface is needed.
    `hdf5+mpi` and `hdf5~mpi`. Check a real recipe such as `m4` with `+sigsegv` and
    `~sigsegv` as a scope probe: the `libsigsegv` edge should toggle, but a full solve
    counts only if inherited build, compiler and runtime rules are supported. Record the
-   first unsupported rule otherwise.
+   first unsupported rule otherwise. Follow with the first two HPC roots, HDF5 and
+   NetCDF, and require the serial-HDF5 twin to fail for the specific MPI constraint.
 4. **Add exact reuse.** Replay a local store and offline mirror. Test two hashes at the
    same version, incompatible transitive hashes, a fresh fallback, excluded builds and
    dependencies-only reuse. Check that the selected reusable DAG is byte-for-byte
@@ -305,8 +306,8 @@ wall median. RSS is the maximum across trials, in MiB.
   not to the successful `minimal` case. Keep the latter as a coverage target.
 
 These runs do not establish PubGrub performance. There was no populated local mirror
-index for a frozen replay. Neither mirror cost nor the ten-pair comparison gate above
-has been evaluated.
+index for a frozen replay. The [first paired benchmark](#first-paired-benchmark) below
+covers smaller workloads, not this 100-root graph or the large-mirror decision gate.
 
 ### Reproducing the clingo baseline
 
@@ -396,7 +397,7 @@ spack python "$qa/live.py" 'm4~sigsegv'
 
 The first command using `-m` solves three mock roots without requesting MPI metadata.
 The second shares one provider between two consumers. The third is unsatisfiable **in
-this provider pool**: the pinned version provides MPI 2.2, not 3.1. The default pool is
+this provider pool**: the pinned version provides MPI 2.2, not 3.1. The mock pool is
 just the mock `multi-provider-mpi`. Repeat `--mpi-provider NAME` to specify another
 ordered pool. It is a hard restriction; unrestricted Spack may choose another provider.
 For example, `--mpi-provider mpich2 --mpi-provider multi-provider-mpi mpi@3.1` constructs
@@ -417,7 +418,7 @@ JSON includes domain sizes, expansions, elapsed wall time and one of:
 - `unsupported`: the first unmodeled construct and any rules already inspected, not a
   negative solver verdict. Protocol or unexpected metadata errors fail the command.
 
-**Scope.** The adapter uses host architecture, release versions ordered by recipe
+**General profile.** The adapter uses host architecture, release versions ordered by recipe
 preference, unconditional finite Boolean and single-valued variants, local conditions,
 build/link/run dependencies and a shared MPI virtual. The only multi-valued case is
 `libs` with `shared`, `static` or both. It does not apply general site or environment
@@ -447,7 +448,8 @@ without configured default flags, targeting one shared glibc. Missing coverage r
 - The compiler and detected glibc are concrete external leaves. The wrapper, runtime,
   `gmake`, `diffutils`, `libiconv` and optional `libsigsegv` expand through real recipes.
   The `iconv` provider is restricted to `libiconv`; `libc` is restricted to glibc.
-  Fortran, other compiler families, mixed toolchains and cross compilation are not modeled.
+  Only the [parallel I/O profile](#parallel-io-benchmark) supports GCC Fortran. Other
+  compiler families, mixed toolchains and cross compilation are not modeled.
 
 **Fixed mock C fixture.** On the tested Linux/GCC host, capture a mock C toolchain once using
 clingo. The live solve uses only the fixed compiler, wrapper, runtime and libc closure
@@ -480,5 +482,172 @@ including every reachable hash, dependency type and virtual annotation:
 | `m4@1.4.21~sigsegv` | 8 | 23 | 9 | `4pdkal5` |
 
 Both used GCC 13.3.0 and glibc 2.39. Disabling `sigsegv` avoided constructing its
-package domain. These are correctness checks on the baseline host, not evidence of a
-speedup or of coverage of the 100-root workloads.
+package domain. These are correctness checks on the baseline host.
+
+### First paired benchmark
+
+The [paired runner](../../../../share/spack/qa/pubgrub/paired.py) starts with `m4+sigsegv`,
+then adds real packages that share the same compiler and build tools. `tools10` adds
+GSL, Zip, Unzip, gzip, libffi, pkgconf, sed, grep and which. `tools20` adds patch, ed,
+gawk, patchelf, tree, libmd, libcap, libaio, gperf and xxhash. These are **not** prefixes
+of the HPC workload. They increase breadth and sharing, not necessarily search difficulty.
+The conflict case adds `libiconv@1.14` and `gcc@5:` to `tools20`. This exercises a real
+compiler-dependent conflict but does not require resolving the whole graph to reject it.
+
+Run from the checkout root on Linux, outside a Spack environment, with the configured
+GCC/glibc toolchain described above:
+
+```bash
+. share/spack/setup-env.sh
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+python3 "$qa/paired.py" --case m4 --case tools10 --case tools20 --case conflict > paired.jsonl
+```
+
+Use `--case m4 --pairs 1` for a smoke test. Each JSON line contains the two full worker
+records, their execution order and the agreement check. The runner alternates which
+engine runs first and never runs two solves concurrently. It stops after recording any
+mismatch, unsupported case or timeout. Successful pairs must agree on ordered root
+hashes and the complete map of node hashes to typed, virtual-annotated edges. Negative
+pairs must identify the same recipe conflict, not merely both return `unsat`.
+
+Both engines run in fresh `spack python` processes, with warm filesystem caches, unified
+roots, `duplicates: none`, no reuse and no answer cache. The clingo search limit is
+120 s; each worker has a separate 180 s wall limit. `wall_s` includes root parsing and
+compiler checks through the DAG or diagnostic, including Rust process startup, IPC and
+Python reconstruction for PubGrub. It excludes the Spack launcher, imports and final
+JSON serialization. `process_wall_s` also includes those costs, metadata reporting and
+process teardown. `rust_and_ipc` subtracts time inside Python expansion callbacks from
+elapsed exchange time; it is **not** a measurement of Rust search alone.
+
+#### Results and limits
+
+Ten alternating pairs per case, 80 serial solves on the baseline host. Spack
+`030a8f3cc414` with this instrumentation, `spack-packages` `9bf2c8fb3753`, Python 3.12.3,
+clingo 5.5.0, PubGrub 0.3.0 in release mode, GCC 13.3.0 and glibc 2.39. All 30 success
+pairs matched exactly and reproduced the same graph on every run. All ten negative
+pairs reported the `libiconv@1.14` conflict with `%gcc@5:`. No paired solve timed out.
+
+API times are median seconds (min–max). Ratios divide the unrounded clingo median by
+the PubGrub median. The final two columns list clingo / PubGrub respectively.
+
+| Workload | Nodes / edges | clingo API | PubGrub API | Ratio | Whole process (s) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M4 | 9 / 29 | 9.258 (9.111–9.771) | 0.320 (0.301–0.352) | 29.0× | 9.831 / 0.852 | 902 / 56 |
+| 10 roots | 19 / 81 | 9.349 (9.025–9.522) | 0.378 (0.369–0.409) | 24.7× | 9.896 / 0.895 | 895 / 56 |
+| 20 roots | 29 / 132 | 9.257 (9.135–9.411) | 0.420 (0.404–0.448) | 22.0× | 9.811 / 0.953 | 897 / 57 |
+| 22 roots, conflict | — | 10.195 (9.928–10.395) | 0.310 (0.296–0.327) | 32.9× | 10.761 / 0.831 | 931 / 57 |
+
+RSS is the maximum over trials of Python's high-water mark plus, for PubGrub, the
+Rust child's maximum RSS sampled every 20 ms via Linux procfs. This estimates combined
+memory: peaks need not coincide, shared pages can count twice and short peaks can be missed.
+
+**What accounts for the difference?** These are two implementations with different
+scope, not equivalent search algorithms operating on an identical encoded problem.
+Clingo considered 844–849 possible package names, generated about 14 MB of ASP and
+spent about 2.6 s in setup and 3.0 s grounding even for M4. For the 20-root case,
+primary search took 2.29 s. In the negative case, diagnosis added about 0.64 s.
+
+PubGrub expanded 10, 20, 30 and 16 candidates respectively (including the synthetic
+root). The three successful solves needed just one expansion per selected package.
+For 20 roots the adapter registered 398 candidate IDs across 29 domains. It spent
+0.177 s checking compilers, 0.134 s expanding metadata, 0.104 s reconstructing and
+reporting, and 0.004 s in the remaining Rust/IPC interval (13,494 bytes exchanged).
+The conflict was exposed before the remaining packages needed expansion. These results
+favor on-demand expansion on these inputs; they do not measure difficult backtracking,
+full policy optimization, binary reuse or large mirrors.
+
+**Distance to the HPC baseline.** Of the 29 nodes in `tools20`, 22 had identical hashes
+in the archived 395-node graph. That does not make `tools20` a scaled copy of the HPC
+problem. The original 10-, 30- and 100-root prefixes and 100-root conflict all returned
+`unsupported` at HDF5's development versions. To reproduce a coverage check:
+
+```bash
+spack python "$qa/baseline.py" --engine pubgrub --duplicates none --size 100
+```
+
+Before adding the I/O profile, only GSL among the original 100 roots resolved when
+probed individually. The first blockers for the other 99 were requirements, extensions,
+splices or grouped provides (50), release-version restrictions (37), unsupported
+variants (11) and a non-local constraint
+(1). These counts are not independent; removing the first blocker may expose another.
+No rejected workload is included in the timing table.
+
+### Parallel I/O benchmark
+
+The first two roots of the HPC workload exercise a shared MPI provider and the
+requirement that parallel NetCDF use parallel HDF5. Use the same Linux setup and
+release binary as above, with a configured GCC providing C, C++ and Fortran:
+
+```bash
+. share/spack/setup-env.sh
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+spack python "$qa/live.py" 'hdf5+mpi' 'netcdf-c+mpi'
+spack python "$qa/live.py" 'hdf5~mpi' 'netcdf-c+mpi'
+python3 "$qa/paired.py" --case parallel-io --case serial-hdf5 --pairs 10 > paired-io.jsonl
+```
+
+**Scope of the comparison.** Both workers receive the same roots and benchmark
+settings. Only PubGrub uses the restricted `parallel-io` profile. It activates for
+builtin HDF5 or NetCDF-C roots, optionally with `mpi`, `openmpi` or `zlib-ng` pins.
+The adapter does not read a clingo solution or a dependency snapshot. It builds
+domains from the live recipes as follows:
+
+- Omit development and commit-only versions. Search `hdf5@1.14:`, `netcdf-c@4.9.3:`,
+  `openmpi@5` and released PRRTE versions in recipe preference order. Other source
+  dependencies use only their preferred release. Python bootstrap dependencies are
+  excluded: PRRTE 4.1.0 requires Python, so the solver tries 4.0.0 next.
+- Vary HDF5 `mpi`, `hl` and `shared`, NetCDF `mpi`, Zstd `programs` and zlib-ng
+  `new_strategies`. Other variants use active recipe defaults, including multi-valued
+  defaults. Re-evaluate conditional definitions until stable, taking later matching
+  definitions first in precedence. The CMake-dependent `ipo` definition uses the
+  fixed CMake release. Recheck active definitions, conflicts and dependency predicates
+  on the reconstructed graph. Unsupported active requirements or extensions, failed
+  post-checks and individual root pins outside the profile are not solver conflicts.
+- Use a shared Open MPI provider, `zlib-ng` for `zlib-api`, `libaec` for `szip` and
+  `pkgconf` for `pkgconfig`. Open MPI's Fortran build edge filters the same GCC domain
+  as C and C++. The GCC runtime callback supplies the required Fortran ABI. Both
+  `fortran-rt` and `libgfortran` annotate the same version-matched runtime edge.
+
+**Dependency-dependent rules.** NetCDF always needs `hdf5@1.8.9:+hl`. Its `+mpi`
+variant additionally requires `hdf5+mpi`. A separate `when="^hdf5+mpi~shared"` rule
+adds MPI even for `netcdf-c~mpi`. Each NetCDF candidate splits into two IDs for the
+truth of this condition. Each ID restricts the existing HDF5 dependency to matching
+or nonmatching configurations, respectively. This lets PubGrub decide before HDF5
+is selected without guessing the final graph. Provider predicates on `zlib-api`
+use the fixed provider; for instance, HDF5 1.14.3 requires `zlib-ng~new_strategies`.
+This does not implement arbitrary conditions on transitive dependencies.
+
+#### Parallel I/O results
+
+Ten alternating pairs per case on the same host and revisions as the first paired
+benchmark. All 40 solves completed. API times are median seconds (min–max); the last
+two columns give clingo / PubGrub, with the same timing and RSS definitions as above.
+
+| Roots | clingo API | PubGrub API | Ratio | Whole process (s) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `hdf5+mpi netcdf-c+mpi` | 11.024 (10.377–11.468) | 0.829 (0.788–0.912) | 13.3× | 11.607 / 1.382 | 897 / 64 |
+| `hdf5~mpi netcdf-c+mpi` | 10.951 (10.232–11.342) | 0.354 (0.334–0.379) | 30.9× | 11.493 / 0.863 | 932 / 57 |
+
+**Successful solve.** All ten pairs matched both ordered root hashes, all 54 node
+hashes and all 374 typed edges, including virtual annotations. HDF5 1.14.6 and
+NetCDF-C 4.10.1 shared Open MPI 5.0.11. PubGrub registered 205 IDs across 55 domains
+including the MPI proxy. There were 58 expansion requests including the synthetic
+root, with two candidates tried for each of PRRTE and Zstd. The adapter spent 0.186 s
+checking compilers, 0.313 s expanding metadata and 0.323 s reconstructing and checking
+the graph. Rust plus IPC accounted for 0.008 s (23,007 bytes exchanged). Clingo
+considered 849 possible packages, spending 2.721 s in setup, 3.288 s grounding and
+3.196 s in primary search.
+
+**Conflict.** All ten pairs identified the same cause: `netcdf-c+mpi` activates
+`depends_on("hdf5+mpi")`, contradicting the explicit `hdf5~mpi` root. PubGrub needed
+only seven expansions: the synthetic root and both guard branches for each of three
+NetCDF releases. It did not need to expand HDF5 or Open MPI. Clingo spent 3.452 s in
+primary search and approximately 0.665 s on diagnosis.
+
+These ratios compare the bounded prototype to the production solver, not two engines
+searching the same domains. Only 37 of the 54 hashes also occur in the archived
+395-node graph. The two-root conflict reproduces one cause of the 43.74 s failure;
+it does **not** measure the full 100-root workload, its other conflict paths or the
+cost of supporting the full policy model.

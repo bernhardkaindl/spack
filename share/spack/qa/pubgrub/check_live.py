@@ -96,6 +96,24 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    def compare_graph(self, roots):
+        trial = resolve(roots)
+        self.assertEqual(trial["status"], "sat", trial)
+        expected = reference(roots)
+        self.assertEqual(trial["roots"], [s.dag_hash() for s in expected])
+        self.assertEqual(
+            {h: node["edges"] for h, node in trial["nodes"].items()},
+            {
+                s.dag_hash(): sorted(
+                    (e.spec.dag_hash(), dt.flag_to_tuple(e.depflag), e.virtuals)
+                    for e in s.edges_to_dependencies()
+                )
+                for root in expected
+                for s in root.traverse()
+            },
+        )
+        return trial
+
     def test_release_leaf(self):
         roots = ["ca-certificates-mozilla"]
         trial = resolve(roots)
@@ -105,21 +123,48 @@ class BuiltinRecipes(unittest.TestCase):
     def test_m4_graph(self):
         for root in ("m4+sigsegv", "m4~sigsegv"):
             with self.subTest(root=root):
-                trial = resolve([root])
-                self.assertEqual(trial["status"], "sat", trial)
+                trial = self.compare_graph([root])
                 self.assertEqual("builtin.libsigsegv" in trial["domains"], root == "m4+sigsegv")
-                expected = reference([root])[0]
-                self.assertEqual(trial["roots"], [expected.dag_hash()])
-                self.assertEqual(
-                    {h: node["edges"] for h, node in trial["nodes"].items()},
-                    {
-                        s.dag_hash(): sorted(
-                            (e.spec.dag_hash(), dt.flag_to_tuple(e.depflag), e.virtuals)
-                            for e in s.edges_to_dependencies()
-                        )
-                        for s in expected.traverse()
-                    },
-                )
+
+    def test_parallel_io(self):
+        trial = self.compare_graph(["hdf5+mpi", "netcdf-c+mpi"])
+        mpi = [
+            child
+            for root in trial["roots"]
+            for child, _, virtuals in trial["nodes"][root]["edges"]
+            if "mpi" in virtuals
+        ]
+        self.assertEqual(len(mpi), 2)
+        self.assertEqual(mpi[0], mpi[1])
+        self.assertTrue(trial["nodes"][mpi[0]]["spec"].startswith("openmpi@"))
+
+    def test_serial_hdf5_conflict(self):
+        roots = ["hdf5~mpi", "netcdf-c+mpi"]
+        trial = resolve(roots)
+        self.assertEqual(trial["status"], "unsat", trial)
+        for i, root in enumerate(roots):
+            self.assertIn(f"root {i}: {root}", trial["reasons"])
+        self.assertIn("depends_on(hdf5+mpi) when +mpi", str(trial["reasons"]))
+        with self.assertRaisesRegex(asp.UnsatisfiableSpecError, "netcdf-c depends on hdf5"):
+            reference(roots)
+
+    def test_hdf5_guard_on_netcdf_mpi_edge(self):
+        # Without an explicit NetCDF MPI request, only static parallel HDF5 adds this edge.
+        for shared in ("+shared", "~shared"):
+            with self.subTest(shared=shared):
+                trial = resolve([f"hdf5+mpi{shared}", "netcdf-c~mpi"])
+                self.assertEqual(trial["status"], "sat", trial)
+                edges = trial["nodes"][trial["roots"][1]]["edges"]
+                self.assertEqual(any("mpi" in v for _, _, v in edges), shared == "~shared")
+
+    def test_io_profile_limits(self):
+        for root in ("hdf5@1.12", "hdf5+java", "netcdf-c@main"):
+            with self.subTest(root=root):
+                self.assertEqual(resolve([root])["status"], "unsupported")
+        serial = resolve(["hdf5~mpi"])
+        self.assertEqual(serial["status"], "sat", serial)
+        self.assertNotIn("virtual:mpi", serial["domains"])
+        self.assertNotIn("subfiling", serial["nodes"][serial["roots"][0]]["spec"])
 
     def test_compiler_conflict_and_exact_libs(self):
         trial = resolve(["libiconv@1.14 libs:=static", "gcc@5:"])

@@ -2,13 +2,15 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-"""Run one unified clingo trial in a fresh `spack python` process. Emit one JSON record."""
+"""Run one unified solver trial in a fresh `spack python` process. Emit one JSON record."""
 
 import argparse
 import contextlib
 import json
+import pathlib
 import platform
 import resource
+import runpy
 import subprocess
 import sys
 import time
@@ -17,6 +19,7 @@ import spack
 import spack.concretize
 import spack.config
 import spack.context
+import spack.deptypes as dt
 import spack.solver.asp as asp
 import spack.solver.compat
 import spack.spec
@@ -109,16 +112,48 @@ def measure(roots):
     return record
 
 
+def measure_pubgrub(roots):
+    resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.perf_counter()
+    cpu = time.process_time()
+    spack.concretize.ensure_compilers_in_configuration()
+    ready = time.perf_counter()
+    record = resolve(roots)
+    record["wall_s"] = time.perf_counter() - start
+    record["cpu_s"] = time.process_time() - cpu
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    record["child_cpu_s"] = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+    record["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if "phase_s" in record:
+        record["phase_s"]["compiler_check"] = ready - start
+    if record["status"] == "sat":
+        record["root_hashes"] = record.pop("roots")
+        for node in record["nodes"].values():
+            node["edges"] = sorted(
+                (child, int(dt.canonicalize(flags)), virtuals)
+                for child, flags, virtuals in node["edges"]
+            )
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--size", type=int, choices=(10, 30, 100), default=100)
+    parser.add_argument("--engine", choices=("clingo", "pubgrub"), default="clingo")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--size", type=int, choices=(10, 30, 100), default=100)
+    inputs.add_argument("--roots", nargs="+", help="explicit unified workload instead of a prefix")
     parser.add_argument(
         "--conflict", action="store_true", help="request serial HDF5 with MPI NetCDF"
     )
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
     args = parser.parse_args()
-    roots = ROOTS[: args.size]
+    if args.engine == "pubgrub" and args.duplicates != "none":
+        parser.error("the PubGrub experiment requires --duplicates none")
+    if args.roots and args.conflict:
+        parser.error("--conflict applies only to the baseline prefixes")
+    roots = args.roots or ROOTS[: args.size]
     if args.conflict:
         roots[0] = "hdf5~mpi"
     if args.timeout < 0:
@@ -134,9 +169,10 @@ def main():
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(sys.stderr):
         for path, value in settings.items():
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
-        record = measure(roots)
+        record = measure(roots) if args.engine == "clingo" else measure_pubgrub(roots)
     repo = spack.context.default().repo.repo_for_pkg("hdf5")
     record.update(
+        engine=args.engine,
         roots=roots,
         settings=settings,
         spack=spack.get_version(),
