@@ -1,0 +1,484 @@
+# Evaluating PubGrub as a Spack concretizer
+
+**Status: [initial clingo measurements](#initial-experiment) and a bounded
+[live metadata prototype](#stage-3-live-metadata), not a backend selection.**
+The experiment targets one unified environment with a shared toolchain.
+Use Python for Spack semantics and a small Rust process for PubGrub. Keep
+clingo as the production solver and comparison baseline.
+
+The experiment is feasible because, for a bounded set of configurations, a PubGrub
+“version” can stand for a complete choice of package version, variants and build origin.
+The question is whether we can afford to enumerate those choices **for the packages we
+reach**, and whether the first valid graph is good enough. A fast solve that rebuilds many
+more packages, or that ignores constraints, is not a win.
+
+Test three claims independently:
+
+1. Loading dependencies only for candidates tried avoids enough work to reduce end-to-end
+   concretization time, especially with large binary mirrors.
+2. Deciding constrained packages early reduces failed attempts without sacrificing reuse
+   or preferred versions.
+3. A user can trace both a selected edge and an unsatisfiable request back to the rules
+   that caused them. This is worth testing even if the solver is slower.
+
+## Where the work happens today
+
+In Spack `91a4d9431495`, [concretize.py](../../spack/concretize.py) constructs the ASP
+solver. For a joint solve, [Solver.solve_with_stats](../../spack/solver/asp.py) gathers
+concrete inputs and [reusable specs](../../spack/solver/reuse.py) **before** the driver's
+setup timer starts. `SpackSolverSetup` uses the [possible dependency graph](../../spack/solver/input_analysis.py)
+to limit the packages considered, registers relevant hashes and emits facts for possible
+choices. It does not emit the entire repository. The driver orders the input, checks the
+answer cache and, on a miss, loads, grounds and solves the program. It reconstructs and
+post-processes specs even on a cache hit. This is a property of the current integration,
+not a claim that clingo cannot solve incrementally.
+
+Two costs must be separated:
+
+- [BinaryIndexCache](../../spack/binary_distribution.py) can deserialize a whole mirror
+  index and associate specs by DAG hash. Filtering the resulting list by name *afterwards*
+  saves solver work, not that initial read. Replacing clingo alone cannot remove it.
+- [concretize.lp](../../spack/solver/concretize.lp) optimizes multiple priority levels,
+  including requirement weights, version and variant preferences, compiler and provider
+  choices, builds versus reuse, duplicates and targets. PubGrub finds a satisfying
+  assignment, not a proven optimum. Measure time and solution quality together.
+
+The [defaults](../../../../etc/spack/defaults/base/concretizer.yaml) enable reuse,
+concretization caching and unification, but also allow some duplicate build tools. Set
+`duplicates: {strategy: none}` explicitly for **both** solvers in the initial comparison.
+
+## Engine choice and lessons from uv
+
+The local uv checkout (`26bb5c78b06c`) describes [incremental resolution and prioritization](https://github.com/astral-sh/uv/blob/26bb5c78b06c26b55bf29f766eeb5ab703ad0f1d/docs/reference/internals/resolver.md).
+Starting at a synthetic root, PubGrub propagates constraints, selects a package and tries
+an allowed version. Its dependencies add constraints. On conflict, it derives an
+incompatibility, jumps back to a relevant decision and avoids repeating the same failed
+combination. A contradiction at the root yields a derivation explaining failure.
+“Incremental” here means discovery **within one solve**, not reusing learned clauses
+after a recipe, environment or mirror changes.
+
+- **Start with upstream [pubgrub-rs `pubgrub` 0.3.0](https://docs.rs/pubgrub/0.3.0/pubgrub/).**
+  Its public [DependencyProvider](https://docs.rs/pubgrub/0.3.0/pubgrub/trait.DependencyProvider.html)
+  supplies priority, version choice and dependency lookup. Integer ranges and a
+  [derivation tree](https://docs.rs/pubgrub/0.3.0/pubgrub/enum.DerivationTree.html) suffice
+  for the first model. Pin the crate and lockfile in the experiment.
+- **uv's [astral-pubgrub](https://github.com/astral-sh/uv/blob/26bb5c78b06c26b55bf29f766eeb5ab703ad0f1d/Cargo.toml).**
+  uv pins 0.7.1 in its lockfile and enables `unstable-state-api`. Its
+  [provider](https://github.com/astral-sh/uv/blob/26bb5c78b06c26b55bf29f766eeb5ab703ad0f1d/crates/uv-resolver/src/dependency_provider.rs)
+  is a type adapter; the [resolver](https://github.com/astral-sh/uv/blob/26bb5c78b06c26b55bf29f766eeb5ab703ad0f1d/crates/uv-resolver/src/resolver/mod.rs)
+  drives state directly. Try this behind the same interface only if explicit backtracking
+  or instrumentation justifies maintaining an unstable API. Don't import uv's Python
+  packaging model.
+- **Python [Mixology](https://pypi.org/project/mixology/).** A `PackageSource` avoids a
+  language boundary and is a reasonable model-only fallback. It would still need the same
+  candidate encoding and a check of range, priority and reporting support. It would not
+  measure the proposed Rust search path.
+
+Adopt uv's separation of package priority from candidate preference, deterministic ties,
+metadata caching and conflict feedback. Do not copy its marker forks: two Python target
+environments can be solved separately, whereas two roots sharing a link dependency must
+agree **in the same graph**. Nor can builds of one Spack version be assumed to have
+identical dependencies. Start without speculative prefetch; local recipe imports and
+mirror reads have different costs from network requests for Python metadata.
+
+## A bounded model
+
+Use `unify: true`, one host target and one compiler selected from a fixed pool. Include
+its language capabilities and required runtime edges in the fixtures; do not erase
+those edges when comparing DAGs. Start with declared release versions, finite Boolean and
+single-valued variants, node-local `when` and `conflicts`, and build/link/run edges with
+tests disabled. Add a single virtual with alternative providers, then exact reuse. Only
+accept explicitly supported configuration and recipe constructs.
+
+| Spack concept | PubGrub representation |
+| --- | --- |
+| Ordered input specs | A synthetic root at version 0 requires all roots. Intersect repeated constraints on a key, retaining each input's identity. |
+| Package instance | One key per resolved namespace and package name in this unification scope. Neither version, variant, parent nor origin belongs in the key: two incompatible requests must conflict, not create different packages. |
+| Candidate | A dense integer ID local to the key. Map it to `(Spack version, complete variant values, fixed context, fresh or concrete DAG hash)`. A fresh ID is a build choice, not a predicted hash. |
+| Constraint | A set of allowed IDs, represented as a union of integer ranges. Evaluate version and variant predicates in Spack, not with SemVer or PEP 440. Group IDs by Spack version for locality; keep ranking separate. |
+| Active dependency | The parent ID requires the child's allowed set. Intersect requirements on the same child, union edge types and retain every rule origin. A local conflict or empty intersection rules out **that parent candidate**, not the package. |
+| Virtual requirement | A shared synthetic key, e.g. `virtual:mpi`. Each ID identifies an eligible provider candidate and its active `provides` capabilities. Filter by the requested virtual range; selecting the ID requires the **same exact real candidate** as any direct request for that provider. Collapse the proxy into a virtual annotation on the real edge. |
+
+**Freeze each domain on first use.** Python enumerates the complete supported domain for
+a requested key, independent of tentative parent choices. Rust only selects existing IDs.
+A new incoming constraint narrows the allowed set; it must not renumber IDs, change a
+candidate's dependencies or turn a temporary exclusion into a permanent one. Otherwise
+learned incompatibilities become invalid after backtracking. Cache expansions by key and
+ID within a frozen input snapshot. Never infer that an unexamined candidate is impossible.
+
+This is lazy **between packages and dependency expansions**, not within a package's
+Cartesian product. With 20 independent Boolean variants, even one version admits over a
+million assignments. Count combinations before expanding; start with a budget of 4,096
+fresh assignments per key and report overflow as `unsupported`, never truncate. Count
+binary IDs and range fragmentation separately. If common recipes hit the limit, test
+factoring variant choices into linked keys on small exhaustive cases before expanding
+scope. Independent feature keys without constraints tying them to the selected version
+and conditional edges would be unsound.
+
+Defer general multi-valued and propagated variants, dependency-dependent conditions such as
+`when="^mpi@3:"`, arbitrary transitive input constraints, general requirements and
+preferences, compiler mixing, target search, splicing, develop/git specs, duplicate
+build contexts and `unify: when_possible`. A parent-only lookup cannot safely evaluate a
+condition on a still-undecided descendant. A future model needs joint constraints or
+explicitly linked choices. A repeated package per parent is not a solution to duplication:
+it also breaks required sharing. Reject unsupported cases, including cycles outside the
+DAG model, rather than silently dropping a rule or reporting no solution.
+
+## Prototype boundary and reuse
+
+Run a developer-only Python harness alongside the normal concretizer. No CLI switch,
+installer changes, lockfile writes or Rust requirement for ordinary Spack users. Launch
+one release-built Rust child per solve. Exchange versioned JSON Lines over pipes;
+use request IDs, reserve stdout for the protocol and keep diagnostics on stderr.
+
+1. **Start.** Python fixes the repository, configuration, toolchain, roots and reuse
+   snapshot. It uses [RepoPath](../../spack/repo.py) for package classes and provider
+   discovery, and the evaluated recipe directives, not source parsing or generated ASP.
+2. **Discover.** On expanding the synthetic root or a tried candidate, Rust requests
+   `expand(key, id)`. Python returns grouped child constraints, origin IDs and the
+   allowed ID ranges, plus domain and ranking data for newly mentioned keys. Batch the
+   children. Do not recursively expand their candidates. `prioritize` and `choose_version`
+   use Rust-local data, not a Python round trip per comparison.
+3. **Resolve.** Rust memoizes replies and returns selected IDs or a derivation referencing
+   the original constraints. A known impossible choice can return `Unavailable(reason)`.
+   Unsupported semantics, incomplete metadata, cancellation and transport failures abort
+   separately from a proved conflict. Do not fall back to clingo inside a timed trial.
+4. **Reconstruct.** Python walks only selected edges from the roots, preserves shared
+   nodes, dependency flags and virtual labels, and maps results back to input order.
+   Build fresh `Spec` objects rather than manufacturing clingo symbols for `SpecBuilder`.
+   Follow the applicable [post-processing steps](../../spack/solver/asp.py), including
+   freezing provided virtuals, patches and hash assignment. Verify root satisfaction,
+   edge constraints, acyclicity and concrete hashes independently before accepting a DAG.
+
+Start with `ReusableSpecsSelector` and group eligible results by name and full DAG hash.
+Honor reuse off, dependencies only and roots allowed; keep source filters and deprecation
+policy. Treat fixed toolchain externals separately from optional reuse. Two builds with
+identical visible versions and variants but different dependency hashes are distinct.
+For reused nodes, use recorded edges, not today's recipe. Pin each required link/run
+child by exact hash recursively; preserve build-only history on the original spec without
+requiring a new build tool for it. Keep hashes imposed only by a parent out of independent
+choices. Initially restrict fixtures to independently eligible closures; reject cases
+requiring more general imposition or compatibility rules. If a parent pins `lib/H1` but
+another root requires `lib/H2`, try another parent build or a fresh build. Never rewrite
+the reused parent to point at `H2`.
+
+As a separate experiment, build a persistent name-to-record and hash-to-closure index
+from the same mirror snapshot. Invalidate it on index digest or format change; reapply
+current eligibility policy when reading. Compare candidate sets with the eager selector.
+Charge index construction to cold runs and report warm lookups separately. Feed the same
+filtered inventory to clingo as a control where possible. If indexing alone delivers the
+gain, improve Spack's reuse path independently of PubGrub.
+
+## Search policy and explanations
+
+Start with stable discovery order. Then prioritize fixed hashes and singleton domains,
+followed by the fewest remaining candidates, breaking ties by discovery order and key.
+Test conflict-count promotion separately on graphs with repeated backtracking. uv's
+[priority logic](https://github.com/astral-sh/uv/blob/26bb5c78b06c26b55bf29f766eeb5ab703ad0f1d/crates/uv-resolver/src/pubgrub/priority.rs)
+also works with deliberate backtracking; changing a future priority alone does not undo
+a decision. Keep candidate order constant while testing package order.
+
+Within a domain, try an allowed prior solution first, then eligible reuse, then fresh
+builds. Within each group prefer configured or recipe-preferred releases, then newer
+versions, variant defaults and a stable origin/hash tie-break. Explicit pins are hard
+constraints, not hints. This is a test policy, not Spack's objective function. For example,
+reusing one root that pins an old library may force several other roots to rebuild.
+Measure the gap against clingo rather than calling a locally preferred choice optimal.
+
+Keep a Python origin table for each input, directive, policy and recorded hash edge.
+Record the parent ID, triggering predicate and values, requested child spec, edge types
+and source location when available. Retain the mapping before merging ID ranges.
+PubGrub's failure tree is not a log of successful choices. For those, record the allowed
+set and ranking at selection, and discard abandoned decisions when explaining the result.
+To establish that a choice was unavoidable, rerun with that choice excluded; only a
+proved conflict supports that stronger claim.
+
+- **Why this edge?** Walk the final DAG, not the history of attempted decisions. Show
+  the root path, all active causes, provider mapping and the preference that broke a tie.
+  For example, in the [mock HDF5 recipe](../../../../var/spack/test_repos/spack_repo/builtin_mock/packages/hdf5/package.py):
+  `root hdf5+mpi → +mpi activates depends_on("mpi") → mpich@3.0.4 provides mpi`.
+  Label the provider as preferred if alternatives remained, not required. With `~mpi`
+  there must be no such edge, even if a discarded candidate enabled it.
+- **Why no solution?** Map derivation leaves back to origins, collapse synthetic keys
+  and render both paths to the conflicting package. For example: `a@2 requires c@:1;
+  b@2 requires c@2:; one shared c cannot satisfy both`. If `b@1` permits `c@1`, unpinning
+  `b` should instead produce a valid graph. Do not claim a minimal conflict or suggest a
+  relaxation as guaranteed to work without re-solving it.
+
+## Proof-of-concept plan
+
+Each stage produces a runnable comparison or a reason to stop. No dependency on a
+production backend interface is needed.
+
+1. **Capture a baseline.** Pin Spack, recipe and toolchain revisions. Build a fixture
+   runner using the [concretization tests](../../spack/test/concretization/) and
+   [mock repository](../../../../var/spack/test_repos/spack_repo/builtin_mock/). Save
+   inputs, normalized DAGs or failures, reuse inventory, timings and objective values.
+   Measure how much time is spent before grounding. Include a small exhaustive enumerator
+   for synthetic graphs so a shared translation error is detectable.
+2. **Prove the encoding offline.** Feed a hand-authored finite fixture to the Rust
+   provider. Exercise the `a/b/c` diamond above, both pinned and relaxable, repeated
+   constraints and disjoint ID ranges. For a forced backtrack, try `b@2` before expanding
+   the pinned `a@2`; the solver must return to `b@1` and select `c@1`. Compare
+   satisfiability and selected assignments with enumeration. Require a trace identifying
+   both conflicting roots on failure and no stale edges on success.
+3. **Connect live Python metadata.** Replace fixture replies with on-demand lookups.
+   Test preferred versus latest versions, variant-dependent edges, a conditional conflict,
+   two roots sharing a provider and an incompatible direct provider pin. Use mock
+   `hdf5+mpi` and `hdf5~mpi`. Check a real recipe such as `m4` with `+sigsegv` and
+   `~sigsegv` as a scope probe: the `libsigsegv` edge should toggle, but a full solve
+   counts only if inherited build, compiler and runtime rules are supported. Record the
+   first unsupported rule otherwise.
+4. **Add exact reuse.** Replay a local store and offline mirror. Test two hashes at the
+   same version, incompatible transitive hashes, a fresh fallback, excluded builds and
+   dependencies-only reuse. Check that the selected reusable DAG is byte-for-byte
+   unchanged under canonical spec serialization. Repeat with the optional index.
+5. **Run paired trials and publish the decision.** Compare discovery order, constrained
+   first and conflict-aware priority on identical inputs. Report failures and unsupported
+   cases alongside timings, with one successful explanation and one conflict trace per
+   fixture family. Only investigate a native Python binding if measured pipe and encoding
+   overhead is material.
+
+### Measurements and decision criteria
+
+Use one host, fixed seeds and identical frozen inputs. Vary roots (1, 10, 100), mirror
+records (0, 1,000, 10,000) and whether extra records are unrelated names or competing
+builds of reachable packages. Include easy, backtracking-heavy and impossible graphs.
+Run reuse off, local only and local plus mirror. Separate cold processes, warm metadata
+and Spack answer-cache hits; disable the answer cache for the primary search comparison.
+Alternate engines, repeat each paired case at least ten times and report median, spread,
+timeouts and peak memory including the Rust child.
+
+- Time the whole call through validated DAG or diagnostic. Break out inventory/index
+  loading, recipe evaluation, ASP setup/ordering/grounding, search, IPC, reconstruction
+  and reporting as applicable. Measure provider wait separately to avoid double counting.
+- Count recipes loaded, candidate IDs, expansions, cache hits, bytes transferred,
+  decisions and conflicts/backtracks where observable. Distinguish provider calls from
+  actual decisions. Include the number of fresh builds, reused hashes and departures
+  from preferred versions, providers and defaults.
+- Require agreement on satisfiability for every supported case, no invalid graphs or
+  mutated hashes, deterministic replay and correct named causes in both explanation
+  tests. Compare exact DAGs for uniquely constrained cases; report alternative valid
+  answers and their costs separately. Count `unsupported` and timeouts in coverage,
+  never as unsatisfiable or fast successes.
+
+**Proposed gate, not a measured result:** proceed to a broader trial if correctness passes,
+at least one real multi-root workload is supported, and median end-to-end time falls by
+at least 25% on the large-mirror workload at equal indexing and no extra fresh builds,
+without a regression above 10% on the small workload. If only synthetic cases fit, the
+result establishes encoding feasibility, not a speedup for Spack. If candidate growth or
+solution quality dominates, keep clingo and evaluate the index and edge explanations on
+their own. A production proposal would still need duplicate and runtime semantics,
+optimization policy, bootstrap/distribution support and substantially wider parity tests.
+
+## Initial experiment
+
+### Large-solve baseline (clingo only)
+
+**The longest repeatable wait was for a conflict: 43.74 seconds versus 35.85 seconds
+for a successful solve.** Only about 17 seconds of either wait was primary search.
+An alternative solver should be evaluated through the final graph or explanation, not
+just the inner search loop.
+
+Spack `91a4d9431495`, `spack-packages` `9bf2c8fb3753`, Python 3.12.3, clingo 5.5.0,
+`linux-ubuntu24.04-zen2`, GCC 13.3.0 and glibc 2.39. Three serial trials per case,
+100 roots, fresh processes on a shared host with warm filesystem caches. All use joint
+concretization, reuse off, answer cache off and a 120-second search limit. No trial
+timed out. These are exploratory medians in seconds; phase medians need not sum to the
+wall median. RSS is the maximum across trials, in MiB.
+
+| Workload | Result | Wall (min–max) | ASP setup | Ground | Search | Diagnosis | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default `minimal` duplicates | 395 nodes | 35.85 (35.82–38.23) | 5.94 | 9.31 | 16.74 | — | 1,920 |
+| `minimal`, serial HDF5 | MPI conflict | 43.74 (43.15–46.92) | 6.45 | 9.18 | 17.15 | 9.18 | 2,062 |
+| Same roots as first row, duplicates `none` | Wheel deprecation | 32.47 (32.03–33.23) | 5.77 | 7.78 | 13.61 | 3.12 | 1,651 |
+
+- All three cases considered 1,266 possible package names and generated about 33 MB
+  of ASP input. The successful graph had 3,102 edges and two external nodes. All 100
+  root hashes, reachable nodes, edges and objective values matched across trials.
+- The MPI conflict took about nine seconds **after** primary search to explain. The
+  same causes appeared in different orders, including NetCDF, h5bench and openPMD.
+  Compare rule origins, not rendered line order, in future explanation tests.
+- Disabling duplicates alone caused Spack to reject deprecated `py-wheel@0.45.1`.
+  The successful solve selected both `py-wheel@0.37.1` and `py-wheel@0.48.0`. This is a
+  real limitation of the bounded model. Compare it to clingo with duplicates `none`,
+  not to the successful `minimal` case. Keep the latter as a coverage target.
+
+These runs do not establish PubGrub performance. There was no populated local mirror
+index for a frozen replay. Neither mirror cost nor the ten-pair comparison gate above
+has been evaluated.
+
+### Reproducing the clingo baseline
+
+The [baseline runner](../../../../share/spack/qa/pubgrub/baseline.py) uses the real
+builtin repository. The 100 explicit roots combine MPI I/O, numerical libraries,
+applications and Python data science packages. They are a constructed unified workload,
+not a replay of a user's environment or of CI stacks that solve roots separately.
+Run from the Spack checkout on Linux with a Git checkout of the recipes, configured
+compilers and no active environment:
+
+```bash
+. share/spack/setup-env.sh
+runner=share/spack/qa/pubgrub/baseline.py
+spack python "$runner" > regular.json
+spack python "$runner" --conflict > conflict.json
+spack python "$runner" --duplicates none > no-duplicates.json
+```
+
+Each invocation emits one JSON record on stdout; diagnostics also go to stderr. Keep
+separate records for each repetition. `--size 10` and `--size 30` select smaller prefixes.
+`--conflict` changes only `hdf5+mpi` to `hdf5~mpi`. `netcdf-c+mpi` requires parallel
+HDF5, so a single shared HDF5 cannot satisfy both requests. `--duplicates none` is a
+separate stress case for the prototype's one-candidate-per-key assumption.
+
+Wall time starts before parsing roots and checking compilers and ends when the Spack
+API returns concrete specs or the full diagnostic. It excludes process startup, imports
+and JSON export. `phase_s.solve` is only the primary search. On failure, `diagnostic_s`
+is the time inside `_run_clingo` not attributed to loading, grounding or search, including
+best-model inspection and the secondary error-causation solve. It is an estimate, not
+an isolated timer for that second solve. `--timeout` limits only primary search; a timeout
+is not an unsatisfiability result. Unexpected errors fail the command.
+
+### Offline PubGrub check
+
+The [Rust provider](../../../../share/spack/qa/pubgrub/src/main.rs) reads one complete
+finite fixture from stdin. This tests the encoding, **not** live Spack resolution or
+metadata loading. No Rust toolchain is needed to run the clingo baseline.
+
+```bash
+cd share/spack/qa/pubgrub
+cargo build --locked --release
+python3 check_fixtures.py -v
+```
+
+`packages` maps each name to candidates in preference order. The synthetic `root` has
+ID 0. A candidate's `requires` list contains pairs of child name and allowed integer IDs.
+Repeated requirements intersect. The fixture's possible dependency graph must be acyclic.
+For example, the following input forces a backtrack under the test provider's reverse
+lexical package order:
+
+```json
+{
+  "packages": {
+    "root": [{"id": 0, "requires": [["a", [2]], ["b", [1, 2]]]}],
+    "a": [{"id": 2, "requires": [["c", [1]]]}],
+    "b": [{"id": 2, "requires": [["c", [2]], ["z", [1]]]},
+          {"id": 1, "requires": [["c", [1]]]}],
+    "c": [{"id": 1}, {"id": 2}],
+    "z": [{"id": 1}]
+  }
+}
+```
+
+The [exhaustive checker](../../../../share/spack/qa/pubgrub/check_fixtures.py) verifies
+that `z` is expanded but disappears from the answer when `b` changes from 2 to 1. Pinning
+`b` to 2 yields a derivation naming both incompatible requirements on `c`. The checker
+also exercises disjoint ID sets, empty intersections and rejection of cyclic fixtures.
+The expansion trace is not a successful-edge explanation. The live adapter below tracks
+rules separately so abandoned choices do not appear in the final graph.
+
+### Stage 3: live metadata
+
+Run from the checkout root. The [Python adapter](../../../../share/spack/qa/pubgrub/live.py)
+starts the [Rust executable](../../../../share/spack/qa/pubgrub/src/main.rs) with `--live`.
+No clingo invocation is needed for the following solves:
+
+```bash
+. share/spack/setup-env.sh
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+spack -m python "$qa/live.py" 'hdf5~mpi' python zlib
+spack -m python "$qa/live.py" 'hdf5+mpi' 'conditional-virtual-dependency+mpi~stuff'
+spack -m python "$qa/live.py" 'mpi@3.1' 'multi-provider-mpi@1.6.5'
+spack python "$qa/live.py" 'm4+sigsegv'
+spack python "$qa/live.py" 'm4~sigsegv'
+```
+
+The first command using `-m` solves three mock roots without requesting MPI metadata.
+The second shares one provider between two consumers. The third is unsatisfiable **in
+this provider pool**: the pinned version provides MPI 2.2, not 3.1. The default pool is
+just the mock `multi-provider-mpi`. Repeat `--mpi-provider NAME` to specify another
+ordered pool. It is a hard restriction; unrestricted Spack may choose another provider.
+For example, `--mpi-provider mpich2 --mpi-provider multi-provider-mpi mpi@3.1` constructs
+both provider domains but never expands an `mpich2` candidate.
+
+**Protocol.** Rust writes one JSON line per expansion, starting with
+`{"protocol":1,"request":1,"expand":["root",0]}`. Python echoes the protocol version and
+request number, introduces newly reached domains in preference order, and returns child
+keys with allowed ID lists or an unavailability reason. Rust stores the domains and uses
+PubGrub's per-candidate dependency cache. A new process starts for each solve. The final
+JSON includes domain sizes, expansions, elapsed wall time and one of:
+
+- `sat`: ordered root hashes, nodes with typed and virtual edges, selected IDs and active
+  edge reasons. The adapter freezes virtuals, injects patches, assigns hashes and checks
+  the roots and active requirements. This is diagnostic output, not an installable lockfile.
+- `unsat`: a PubGrub derivation over IDs and `reasons` mapped to root requests, providers
+  and recipe rules. This verdict applies only to the specified finite model.
+- `unsupported`: the first unmodeled construct and any rules already inspected, not a
+  negative solver verdict. Protocol or unexpected metadata errors fail the command.
+
+**Scope.** The adapter uses host architecture, release versions ordered by recipe
+preference, unconditional finite Boolean and single-valued variants, local conditions,
+build/link/run dependencies and a shared MPI virtual. The only multi-valued case is
+`libs` with `shared`, `static` or both. It does not apply general site or environment
+policy, reuse installed builds or implement clingo's optimization criteria. Recipes with
+development versions, unsupported variant definitions or more than 4,096 assignments are
+rejected rather than approximated. Domains are eager per reached key; only dependency
+expansion is per tried candidate.
+
+**Builtin Linux/GCC path.** The M4 commands above need a configured external GCC with
+C and C++ support (`spack compiler list`), not a clingo-generated template. On first
+toolchain demand the adapter reads host-compatible GCC externals in configuration order,
+checks Spack's compiler probe and detects glibc. It considers only standalone compilers
+without configured default flags, targeting one shared glibc. Missing coverage returns
+`unsupported`. No compiler discovery writes to the configuration.
+
+- `c` and `cxx` filter the same `builtin.gcc` domain by frozen capabilities. Distinct
+  external hashes remain separate choices even at the same version. Direct compiler
+  conflicts such as `conflicts("@1.14", when="%gcc@5:")` on `libiconv` exclude matching
+  GCC choices for that candidate. General dependency predicates and `%` input pins are
+  still outside the model.
+- Compiled nodes require `compiler-wrapper` at build time and `gcc-runtime` and `libc`
+  at link time. The adapter checks the GCC recipe's `runtime_constraints` callback and
+  uses its exact version requirements to construct the otherwise versionless runtime
+  domain. Each runtime candidate requires a matching GCC, so one shared compiler also
+  satisfies the propagated GCC upper bound. The runtime's own build edge to GCC is not
+  a language request and does not inject a dependency on itself.
+- The compiler and detected glibc are concrete external leaves. The wrapper, runtime,
+  `gmake`, `diffutils`, `libiconv` and optional `libsigsegv` expand through real recipes.
+  The `iconv` provider is restricted to `libiconv`; `libc` is restricted to glibc.
+  Fortran, other compiler families, mixed toolchains and cross compilation are not modeled.
+
+**Fixed mock C fixture.** On the tested Linux/GCC host, capture a mock C toolchain once using
+clingo. The live solve uses only the fixed compiler, wrapper, runtime and libc closure
+from that snapshot. The MPI provider and version remain Rust decisions.
+
+```bash
+template=$(mktemp)
+spack -m -c concretizer:reuse:false -c concretizer:duplicates:strategy:none spec --json mpich2 > "$template"
+spack -m python "$qa/live.py" --c-toolchain "$template" --mpi-provider mpich2 \
+    'hdf5+mpi' 'fftw+mpi' 'mpich2@1.2'
+rm -f "$template"
+```
+
+**Checks.** Run the [live differential tests](../../../../share/spack/qa/pubgrub/check_live.py)
+in both repositories. The mock suite intentionally exercises two clingo errors.
+
+```bash
+spack -m python "$qa/check_live.py" -v
+spack python "$qa/check_live.py" -v
+```
+
+On the baseline host, the mock C fixture matched clingo's full root and node hashes,
+including the fixed runtime closure. The builtin `ca-certificates-mozilla` leaf also
+matched. Both builtin M4 solves matched clingo with reuse disabled and `duplicates: none`,
+including every reachable hash, dependency type and virtual annotation:
+
+| Builtin root | Nodes | Edges | Expansion requests (including synthetic root) | Root hash prefix |
+| --- | ---: | ---: | ---: | --- |
+| `m4@1.4.21+sigsegv` | 9 | 29 | 10 | `ekcjc2z` |
+| `m4@1.4.21~sigsegv` | 8 | 23 | 9 | `4pdkal5` |
+
+Both used GCC 13.3.0 and glibc 2.39. Disabling `sigsegv` avoided constructing its
+package domain. These are correctness checks on the baseline host, not evidence of a
+speedup or of coverage of the 100-root workloads.
