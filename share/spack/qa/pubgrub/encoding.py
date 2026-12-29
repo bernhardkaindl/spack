@@ -37,7 +37,7 @@ def bounded(packages, objectives, limits):
     """Compile one additive upper bound per priority into a chain of budget choices."""
     # Two slots may share the input domain but need independent payment edges.
     graph = {
-        name: [dict(c, requires=list(c.get("requires", []))) for c in domain]
+        name: [{**c, "requires": list(c.get("requires", []))} for c in domain]
         for name, domain in packages.items()
     }
     for level, limit in enumerate(limits):
@@ -76,8 +76,12 @@ def bounded(packages, objectives, limits):
     return graph
 
 
-def minimize(packages, objectives, *, trace=None):
-    """Minimize nonnegative candidate costs, most important priority first."""
+def minimize(packages, objectives, *, first_limit=None, trace=None):
+    """Minimize in priority order, optionally capping the first objective from the start."""
+    if first_limit is not None and (
+        not objectives or type(first_limit) is not int or first_limit < 0
+    ):
+        raise ValueError("a cost cap requires a first objective and a nonnegative integer")
     if any(name.startswith(("@budget:", "@payment:")) for name in packages):
         raise ValueError("reserved budget key in fixture")
     keys = {(name, c["id"]) for name, domain in packages.items() for c in domain}
@@ -113,11 +117,13 @@ def minimize(packages, objectives, *, trace=None):
             )
         return result
 
-    result = attempt(())
+    result = attempt(() if first_limit is None else (first_limit,))
     if result["status"] == "unsat":
         return result
-    best = result["selected"]
+    best = {k: v for k, v in result["selected"].items() if k in packages}
     costs = score(best)
+    if first_limit is not None and costs[0] > first_limit:
+        raise RuntimeError("PubGrub result violates the initial cost cap")
     solves = 1
     for level in range(len(objectives)):
         lower = 0
