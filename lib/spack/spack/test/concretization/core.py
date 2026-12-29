@@ -35,6 +35,7 @@ import spack.paths
 import spack.platforms
 import spack.platforms.test
 import spack.repo
+import spack.solver
 import spack.solver.asp
 import spack.solver.clauses
 import spack.solver.compat
@@ -67,6 +68,12 @@ from spack.test.utilities import RecordingUI, UnusableGlobal
 from spack.util.filesystem import getuid
 from spack.version import Version, VersionList, ver
 from spack.version.git_ref_lookup import GitRefLookup
+
+
+@pytest.fixture(params=[pytest.param(spack.solver.create_solver, id="clingo")])
+def solver_factory(request):
+    """Factories implementing the shared solver contract, not the ASP driver API."""
+    return request.param
 
 
 def check_spec(abstract, concrete):
@@ -2007,10 +2014,9 @@ spack:
             (["mpi", "mpich"], {"mpi": 1, "mpich": 1, "zmpi": 0}),
         ],
     )
-    def test_best_effort_coconcretize(self, specs, checks):
+    def test_best_effort_coconcretize(self, specs, checks, solver_factory):
         specs = [Spec(s) for s in specs]
-        solver = spack.solver.asp.Solver(context=spack.context.default())
-        solver.reuse = False
+        solver = solver_factory(context=spack.context.default())
         concrete_specs = set()
         for result in solver.solve_in_rounds(specs):
             for s in result.specs:
@@ -2050,11 +2056,12 @@ spack:
             (["hdf5+mpi", "zmpi", "mpich"], "mpich", 2),
         ],
     )
-    def test_best_effort_coconcretize_preferences(self, specs, expected_spec, occurrences):
+    def test_best_effort_coconcretize_preferences(
+        self, specs, expected_spec, occurrences, solver_factory
+    ):
         """Test package preferences during coconcretization."""
         specs = [Spec(s) for s in specs]
-        solver = spack.solver.asp.Solver(context=spack.context.default())
-        solver.reuse = False
+        solver = solver_factory(context=spack.context.default())
         concrete_specs = {}
         for result in solver.solve_in_rounds(specs):
             concrete_specs.update(result.specs_by_input)
@@ -3113,7 +3120,7 @@ class TestConcretizeSeparately:
             spack.concretize.concretize_one("unify-build-deps-a@2.0")
 
     @pytest.mark.regression("43647")
-    def test_specifying_different_versions_build_deps(self):
+    def test_specifying_different_versions_build_deps(self, solver_factory):
         """Tests that we can concretize a spec with nodes using the same build
         dependency pinned at different versions, when the constraint is specified
         in the root spec.
@@ -3129,7 +3136,7 @@ class TestConcretizeSeparately:
         hdf5_str = "hdf5@1.0 ^gmake@4.1"
         pinned_str = "pinned-gmake@1.0 ^gmake@3.0"
         input_specs = [Spec(hdf5_str), Spec(pinned_str)]
-        solver = spack.solver.asp.Solver(context=spack.context.default())
+        solver = solver_factory(context=spack.context.default())
         result = solver.solve(input_specs)
 
         assert any(x.satisfies(hdf5_str) for x in result.specs)
@@ -4523,10 +4530,10 @@ packages:
 
 
 @pytest.mark.regression("51224")
-def test_when_possible_above_all(mutable_config, mock_packages):
+def test_when_possible_above_all(mutable_config, mock_packages, solver_factory):
     """Tests that the criterion to solve as many specs as possible is above all other criteria."""
     specs = [Spec("pkg-a"), Spec("pkg-b")]
-    solver = spack.solver.asp.Solver(context=spack.context.default())
+    solver = solver_factory(context=spack.context.default())
 
     for result in solver.solve_in_rounds(specs):
         criteria = sorted(result.criteria, reverse=True)
@@ -4609,10 +4616,10 @@ def test_concretization_cache_roundtrip(
         assert h == hdf5
 
 
-def test_concretization_cache_roundtrip_result(use_concretization_cache):
+def test_concretization_cache_roundtrip_result(use_concretization_cache, solver_factory):
     """Ensure the concretization cache doesn't change Solver Result objects."""
     specs = [Spec("hdf5")]
-    solver = spack.solver.asp.Solver(context=spack.context.default())
+    solver = solver_factory(context=spack.context.default())
 
     result1 = solver.solve(specs)
     result2 = solver.solve(specs)
@@ -5449,9 +5456,9 @@ def test_concretization_cache_stores_automatic_splice(
 
 
 @pytest.mark.regression("52832")
-def test_solve_in_rounds_with_no_specs(mock_packages, config):
+def test_solve_in_rounds_with_no_specs(mock_packages, config, solver_factory):
     """Tests that solving no specs at all yields no result, instead of being unsatisfiable."""
-    solver = spack.solver.asp.Solver(context=spack.context.default())
+    solver = solver_factory(context=spack.context.default())
     assert list(solver.solve_in_rounds([])) == []
 
 
@@ -5865,7 +5872,7 @@ def injected_context(mutable_config, mock_packages, mock_packages_repo):
     ],
 )
 def test_solve_reads_no_global(
-    break_globals, injected_context, mutable_config, requests, config_settings
+    break_globals, injected_context, mutable_config, requests, config_settings, solver_factory
 ):
     """A solve driven by an injected context reads everything from it, so breaking every
     process global a SpackContext replaces does not affect it."""
@@ -5873,9 +5880,7 @@ def test_solve_reads_no_global(
         mutable_config.set(key, value)
 
     with break_globals():
-        result = spack.solver.asp.Solver(context=injected_context).solve(
-            [Spec(x) for x in requests]
-        )
+        result = solver_factory(context=injected_context).solve([Spec(x) for x in requests])
 
         # Inspect the lazily computed results to trigger repo lookup
         assert result.specs and all(s.concrete for s in result.specs)
@@ -5883,15 +5888,34 @@ def test_solve_reads_no_global(
         assert result.unsolved_specs == []
 
 
-def test_solve_in_rounds_reads_no_global(break_globals, injected_context):
+def test_solve_in_rounds_reads_no_global(break_globals, injected_context, solver_factory):
     """``solve_in_rounds`` yields between rounds, and must not reach a global either."""
     with break_globals():
-        solver = spack.solver.asp.Solver(context=injected_context)
+        solver = solver_factory(context=injected_context)
         results = list(solver.solve_in_rounds([Spec("mpileaks"), Spec("libelf")]))
 
         assert results and any(r.specs for r in results)
         for result in results:
             assert all(s.concrete for s in result.specs)
+
+
+def test_solver_result_contract(injected_context, solver_factory):
+    """Keep input order and virtual aliases, including a dependency supplied by a group."""
+    pinned = solver_factory(context=injected_context).solve([Spec("libelf@0.8.10")]).specs[0]
+
+    def group_specs(is_usable, configuration):
+        return [spack.spec_filter.SpecFilter(lambda: [pinned], is_usable)]
+
+    solver = solver_factory(context=injected_context, specs_factory=group_specs)
+    inputs = [Spec("mpi"), Spec("libdwarf"), Spec("mpich"), Spec("libelf")]
+    result, timer, stats = solver.solve_with_stats(inputs)
+    assert result.satisfiable and not result.unsolved_specs
+    assert result.specs == [result.specs_by_input[s] for s in inputs]
+    mpi, dwarf, mpich, elf = result.specs
+    assert mpi == mpich and mpi.satisfies("mpi")
+    assert dwarf["libelf"].dag_hash() == elf.dag_hash() == pinned.dag_hash()
+    assert min(result.answers)[0] and result.criteria
+    assert timer is not None and stats is not None
 
 
 def test_buildcache_query_reads_no_global(break_globals, injected_context):
@@ -5905,7 +5929,7 @@ def test_buildcache_query_reads_no_global(break_globals, injected_context):
 
 
 def test_concretization_cache_reads_no_global(
-    break_globals, mutable_mock_env_path, mutable_config, mock_packages
+    break_globals, mutable_mock_env_path, mutable_config, mock_packages, solver_factory
 ):
     """The concretization cache expands ``$env`` in its configured path, which is the one
     place a solve used to reach for the global configuration to find the active environment.
@@ -5920,7 +5944,7 @@ def test_concretization_cache_reads_no_global(
         context = spack.context.from_config(spack.config.CONFIG)
 
         with break_globals():
-            solver = spack.solver.asp.Solver(context=context)
+            solver = solver_factory(context=context)
             first = solver.solve([Spec("pkg-a")])
             second = solver.solve([Spec("pkg-a")])
 
@@ -5960,7 +5984,7 @@ def test_git_ref_lookup_uses_the_injected_cache_and_config(
 
 
 def test_develop_specs_read_no_global(
-    break_globals, mutable_mock_env_path, mutable_config, mock_packages, tmp_path
+    break_globals, mutable_mock_env_path, mutable_config, mock_packages, tmp_path, solver_factory
 ):
     """Develop specs are declared in configuration and their paths are expanded against it,
     so a solve has to read both from the injected context."""
@@ -5975,14 +5999,16 @@ def test_develop_specs_read_no_global(
         context = spack.context.from_config(spack.config.CONFIG)
 
         with break_globals():
-            result = spack.solver.asp.Solver(context=context).solve([Spec("develop-test@develop")])
+            result = solver_factory(context=context).solve([Spec("develop-test@develop")])
 
         assert result.specs
         assert str(develop_dir) in result.specs[0].variants["dev_path"]
 
 
 @pytest.mark.use_package_hash
-def test_package_hash_is_assigned_through_the_injected_repository(break_globals, injected_context):
+def test_package_hash_is_assigned_through_the_injected_repository(
+    break_globals, injected_context, solver_factory
+):
     """Assigning a package hash reads package.py and resolves the patches applied to a node,
     so it goes through the injected repositories like the rest of the solve.
 
@@ -5991,7 +6017,7 @@ def test_package_hash_is_assigned_through_the_injected_repository(break_globals,
     patch index is consulted on top of package.py.
     """
     with break_globals():
-        result = spack.solver.asp.Solver(context=injected_context).solve([Spec("patch")])
+        result = solver_factory(context=injected_context).solve([Spec("patch")])
         assert result.specs[0].dag_hash()
 
 

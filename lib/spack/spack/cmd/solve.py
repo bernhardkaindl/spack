@@ -14,9 +14,9 @@ import spack.concretize
 import spack.config
 import spack.context
 import spack.package_base
+import spack.solver
 import spack.spec
 from spack.active_environment import active_environment
-from spack.solver import asp
 from spack.solver.error import format_unsolved
 from spack.solver.result import OptimizationKind
 from spack.util import tty
@@ -183,7 +183,7 @@ def solve(parser, args):
         return
 
     spack.concretize.ensure_compilers_in_configuration()
-    solver = asp.Solver(context=spack.context.default())
+    solver = spack.solver.create_solver(context=spack.context.default())
     output = sys.stdout if "asp" in show else None
     setup_only = set(show) == {"asp"}
     unify = spack.config.CONFIG.get("concretizer:unify")

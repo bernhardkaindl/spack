@@ -6,11 +6,10 @@
 
 import itertools
 import json
-import pathlib
 import subprocess
 import unittest
 
-BINARY = pathlib.Path(__file__).parent / "target" / "release" / "spack-pubgrub-poc"
+from encoding import BINARY, bounded, guard, minimize, solve
 
 
 def solutions(packages):
@@ -36,9 +35,7 @@ def solutions(packages):
 
 class TestFiniteDomains(unittest.TestCase):
     def compare(self, packages):
-        result = json.loads(
-            subprocess.check_output([BINARY], input=json.dumps({"packages": packages}), text=True)
-        )
+        result = solve(packages)
         valid = list(solutions(packages))
         if valid:
             self.assertEqual(result["status"], "sat")
@@ -46,6 +43,152 @@ class TestFiniteDomains(unittest.TestCase):
         else:
             self.assertEqual(result["status"], "unsat")
         return result
+
+    def compare_optimum(self, packages, objectives):
+        result = minimize(packages, objectives)
+        valid = list(solutions(packages))
+        if not valid:
+            self.assertEqual(result["status"], "unsat")
+            return result
+
+        def score(selection):
+            return tuple(
+                sum(cost for (key, value), cost in prices.items() if selection.get(key) == value)
+                for prices in objectives
+            )
+
+        self.assertEqual(result["status"], "optimal")
+        self.assertIn(result["selected"], valid)
+        self.assertEqual(score(result["selected"]), min(map(score, valid)))
+        self.assertEqual(result["cost"], score(result["selected"]))
+        return result
+
+    def test_factored_guard_and_provider(self):
+        # Static parallel HDF5 needs MPI. The first two branches partition the
+        # false case without making an otherwise absent provider reachable.
+        packages = {
+            "root": [{"id": 0, "requires": []}],
+            "mpi": [{"id": 0}, {"id": 1}],
+            "shared": [{"id": 0}, {"id": 1}],
+            "provider": [{"id": 1, "requires": [("a", [2])]}, {"id": 2, "requires": [("b", [1])]}],
+            "a": [{"id": 1}, {"id": 2}],
+            "b": [{"id": 1}],
+        }
+        packages["guard"] = guard(
+            packages, [("mpi", [1]), ("shared", [0])], [("provider", [1, 2])]
+        )
+        for mpi, shared, pin in itertools.product((0, 1), (0, 1), (1, 2)):
+            with self.subTest(mpi=mpi, shared=shared, pin=pin):
+                packages["root"][0]["requires"] = [
+                    ("mpi", [mpi]),
+                    ("shared", [shared]),
+                    ("a", [pin]),
+                    ("guard", [0, 1, 2]),
+                ]
+                expected = {None}
+                if mpi and not shared:
+                    expected = {2} if pin == 1 else {1, 2}
+                self.assertEqual({s.get("provider") for s in solutions(packages)}, expected)
+                # Check both real implementations even if the solver prefers just one.
+                if mpi and not shared:
+                    for preferred in (1, 2):
+                        other = 3 - preferred
+                        result = self.compare_optimum(packages, [{("provider", other): 1}])
+                        self.assertEqual(
+                            result["selected"]["provider"],
+                            preferred if preferred in expected else other,
+                        )
+                # Exercise every guard alternative, including inconsistent branches.
+                for branch in (0, 1, 2):
+                    packages["root"][0]["requires"][-1] = ("guard", [branch])
+                    result = self.compare(packages)
+                    active = 0 if not mpi else 1 if shared else 2
+                    self.assertEqual(result["status"] == "sat", branch == active)
+                    if branch == active:
+                        self.assertIn(result["selected"].get("provider"), expected)
+
+    def test_large_conjunction(self):
+        features = [f"flag{i}" for i in range(20)]
+        packages = {name: [{"id": 0}, {"id": 1}] for name in features}
+        packages["payload"] = [{"id": 1}]
+        choices = guard(packages, [(name, [1]) for name in features], [("payload", [1])])
+        packages["guard"] = choices
+        self.assertLessEqual(len(choices), len(features) + 1)
+        for disabled in [None, *features]:
+            with self.subTest(disabled=disabled):
+                pins = [(name, [int(name != disabled)]) for name in features]
+                pins.append(("guard", [c["id"] for c in choices]))
+                packages["root"] = [{"id": 0, "requires": pins}]
+                result = solve(packages)
+                self.assertEqual(result["status"], "sat")
+                self.assertEqual("payload" in result["selected"], disabled is None)
+
+    def test_build_slots_share_or_split(self):
+        domain = [{"id": 1}, {"id": 2}]
+        for slots, version in itertools.product((1, 2), (1, 2)):
+            with self.subTest(slots=slots, version=version):
+                packages = {
+                    "root": [{"id": 0, "requires": [("tool:0", [1]), ("second", [0, 1])]}],
+                    "second": [
+                        {"id": slot, "requires": [(f"tool:{slot}", [version])]}
+                        for slot in reversed(range(slots))
+                    ],
+                    **{f"tool:{slot}": domain for slot in range(slots)},
+                }
+                charges = {(f"tool:{s}", v): 1 for s in range(slots) for v in (1, 2)}
+                result = self.compare_optimum(packages, [charges])
+                if slots == 1 and version == 2:
+                    self.assertEqual(result["status"], "unsat")
+                else:
+                    self.assertEqual(result["cost"], (1 if version == 1 else 2,))
+
+    def test_shared_domain_has_independent_slot_costs(self):
+        domain = [{"id": 1}, {"id": 2}]
+        packages = {
+            "root": [{"id": 0, "requires": [("a", [1, 2]), ("b", [1, 2])]}],
+            "a": domain,
+            "b": domain,
+        }
+        result = self.compare_optimum(packages, [{("a", 1): 1, ("b", 2): 1}])
+        self.assertEqual(result["cost"], (0,))
+
+    def test_global_cost_beats_first_choice(self):
+        packages = {
+            "root": [{"id": 0, "requires": [("app", [1, 2, 3, 4])]}],
+            "app": [
+                {"id": 1, "requires": [("x", [1]), ("y", [1])]},
+                {"id": 2, "requires": [("x", [1])]},
+                {"id": 3, "requires": [("x", [1])]},
+                {"id": 4, "requires": [("y", [1])]},
+            ],
+            "x": [{"id": 1}],
+            "y": [{"id": 1}],
+        }
+        builds = {("x", 1): 1, ("y", 1): 1}
+        preferences = {("app", 2): 9, ("app", 3): 3, ("app", 4): 5}
+        self.assertEqual(solve(packages)["selected"]["app"], 1)
+        result = self.compare_optimum(packages, [builds, preferences])
+        self.assertEqual(result["selected"], {"root": 0, "app": 3, "x": 1})
+        self.assertEqual(result["cost"], (1, 3))
+        reversed_order = self.compare_optimum(packages, [preferences, builds])
+        self.assertEqual(reversed_order["selected"]["app"], 1)
+
+    def test_bounds_preserve_each_feasible_choice(self):
+        packages = {
+            "root": [{"id": 0, "requires": [("app", [1, 2, 3])]}],
+            "app": [{"id": 1}, {"id": 2, "requires": [("lib", [1])]}, {"id": 3}],
+            "lib": [{"id": 1}],
+        }
+        costs = {("app", 1): 4, ("app", 2): 1, ("lib", 1): 2}
+        for limit in range(5):
+            graph = bounded(packages, [costs], [limit])
+            expected = {i for i, cost in enumerate((4, 3, 0), 1) if cost <= limit}
+            self.assertEqual(
+                {(s["app"], "lib" in s) for s in solutions(graph)}, {(i, i == 2) for i in expected}
+            )
+            for i in (1, 2, 3):
+                graph["root"][0]["requires"][0] = ("app", [i])
+                self.assertEqual(solve(graph)["status"] == "sat", i in expected)
 
     def test_conflict_and_backtrack(self):
         packages = {

@@ -28,6 +28,7 @@ import spack.context
 import spack.error
 import spack.hash_lookup
 import spack.repo
+import spack.solver
 import spack.solver.core
 import spack.traverse
 import spack.util.parallel
@@ -47,7 +48,6 @@ SpecPair = Tuple[Spec, Spec]
 TestsType = Union[bool, Iterable[str]]
 
 if TYPE_CHECKING:
-    from spack.solver.asp import Solver
     from spack.solver.reuse import SpecFiltersFactory
 
 
@@ -68,12 +68,10 @@ def ensure_compilers_in_configuration() -> None:
     _ = spack.compilers.config.all_compilers(spack.config.CONFIG, repo=spack.repo.PATH)
 
 
-def _solver(*, factory: Optional["SpecFiltersFactory"] = None) -> "Solver":
+def _solver(*, factory: Optional["SpecFiltersFactory"] = None) -> spack.solver.Solver:
     """Return a solver to concretize with, with the compilers already in the configuration."""
-    from spack.solver.asp import Solver
-
     ensure_compilers_in_configuration()
-    return Solver(context=spack.context.default(), specs_factory=factory)
+    return spack.solver.create_solver(context=spack.context.default(), specs_factory=factory)
 
 
 def _concretize_specs_together(

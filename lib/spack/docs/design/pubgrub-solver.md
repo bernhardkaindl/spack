@@ -1,7 +1,8 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [Six-root parallel I/O benchmark](#extended-parallel-io) of the bounded
-[live metadata prototype](#stage-3-live-metadata), not a backend selection.**
+**Status: [P0 solver interface and P1 offline feasibility trials](#p0-and-p1-implementation).
+The latest live comparison is the [six-root parallel I/O benchmark](#extended-parallel-io);
+only clingo is currently available through Spack.**
 The experiment targets one unified environment with a shared toolchain.
 Use Python for Spack semantics and a small Rust process for PubGrub. Keep
 clingo as the production solver and comparison baseline.
@@ -744,3 +745,252 @@ named HDF5 consumers in the original clingo diagnostic. `py-h5py` and
 `py-netcdf4` are still missing. Only 49 of the 94 hashes match the 395-node
 baseline, which used `duplicates: minimal` rather than `none`. The ratios
 describe this bounded profile, not a speedup for the full 100-root solve.
+
+## Production plan for PubGrub
+
+**Decision: keep clingo as the default.** At Spack `3fc29705cdd4` the
+[adapter](../../../../share/spack/qa/pubgrub/live.py) is a QA program, not a
+second implementation of the solver API. The 94-node match is good evidence
+for on-demand recipe evaluation, not for unrestricted search. The program
+chooses domains by root name, fixes many defaults and providers, and refuses
+more than 4,096 assignments per key. The [Rust provider](../../../../share/spack/qa/pubgrub/src/main.rs)
+prioritizes by name and tries the first allowed ID in domain order. Neither
+searches all legal Spack choices nor proves the best policy score.
+
+There are two independent risks to retire **before** investing in a full port:
+can we represent real recipes without enumerating their Cartesian products,
+and can we optimize globally without losing the speed advantage? Build the
+comparison interface and test both risks in parallel. Do not make more
+package-specific profiles the path to production.
+
+### Selecting a solver
+
+Commit `2079b888c8b14a72bd1558af532f1befd32bcc7c` removed the old greedy
+concretizer, the `config:concretizer` selector (`original` or `clingo`) and
+the dependency on that solver to bootstrap clingo. Reuse the idea of selection,
+not the old normalization code or bootstrap cycle. Today `concretizer` is an
+object containing policy. Replacing it with a scalar would discard that policy.
+
+**Proposed configuration, not accepted yet:** add `solver` alongside `unify`
+in [the defaults](../../../../etc/spack/defaults/base/concretizer.yaml):
+
+```yaml
+concretizer:
+  solver: clingo
+```
+
+An opt-in environment would use:
+
+```yaml
+spack:
+  concretizer:
+    solver: pubgrub
+  specs: [m4]
+```
+
+Add a string enum `clingo | pubgrub` to the [concretizer schema](../../spack/schema/concretizer.py).
+It rejects unknown keys today. The [merged schema](../../spack/schema/merged.py)
+already supplies this section to [environments and group overrides](../../spack/schema/env.py).
+Read `context.config.get("concretizer:solver", "clingo")` **inside** the
+active scope, including each group override; preserve site, user, environment
+and command-line precedence. Test omission, both values, invalid values,
+`spack -c concretizer:solver:pubgrub spec m4`, and switching back. Do not
+resurrect `original` or introduce a second selector in `config.yaml`.
+
+Ship the key with a working opt-in path, not as an ignored setting. Selecting
+PubGrub must not change other defaults. Initially reject unsupported effective
+settings with the offending path, value, reason and an explicit clingo retry
+command. List any required opt-in overrides in the release documentation.
+Never silently disable reuse, narrow a domain, switch engines or write a partial
+lockfile. Changing engines alone must not invalidate existing concrete roots.
+
+### What the configuration requires
+
+This inventory covers all 13 current top-level options in the schema, including
+ones absent from the defaults file. **Partial** means the QA model can express
+some behavior; it does not mean the YAML setting is honored. **Shared** means
+Spack already owns much of the behavior outside search. **Missing** means the
+backend still needs the capability. All rows are required for full user-facing
+parity unless explicitly identified as implementation-specific.
+
+| Setting and shipped behavior | Today | Implementation and parity check |
+| --- | --- | --- |
+| `force` (normally off) | Shared | Keep [environment preparation](../../spack/environment/environment.py) in charge of clearing or retaining concrete roots. Test incremental additions, included environments, group `needs`, forced re-solves and unchanged lockfiles on failure. This is not `reuse: false`. |
+| `unify: true` or `false` | Partial | Joint QA solve only. Reuse Spack's joint and separate dispatch, preserving concrete inputs, duplicates in the input list, order, worker configuration and UI events. Conflicting root pins must fail together but succeed separately. |
+| `unify: when_possible` | Missing | Implement [rounds](../../spack/solver/when_possible.lp): maximize the number of jointly solved inputs per round, then apply policy; disable skipped inputs' conditions, offer solved closures for reuse, retry the remainder and require progress. A greedy split is not equivalent. |
+| `reuse: true`, `false`, `dependencies` or mapping | Partial | Fresh QA builds plus a fixed toolchain only. Share [ReusableSpecsSelector](../../spack/solver/reuse.py) and the environment factory. Preserve `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides and environment `path`. Test installed, mirror and included-environment hashes, including exclusions and two builds of one version. |
+| `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | One key per name approximates `none`. Extract [counter policy](../../spack/solver/input_analysis.py) before ASP emission. `minimal` needs eligible build tools, compilers and virtual limits, including `default` and per-name overrides. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
+| `targets.granularity: microarchitectures` or `generic`; `host_compatible: true` or `false` | Partial | One host architecture. Share `candidate_targets`, apply target ranges, compiler support, package preferences and edge compatibility. Test generic-only, ancestor downgrade and a non-host target in the same family. |
+| `os_compatible: {}` | Missing | Model directional target-to-source OS compatibility for compiler and artifact reuse. Check the reverse direction fails unless configured; apply [libc rules](../../spack/solver/libc_compatibility.lp) separately. |
+| `compiler_mixing: true`, `false` or allow-list | Partial | One external GCC is not a mixing policy. Represent language-specific compiler edges, link/run restrictions and allowed exceptions across fresh and reused nodes. Test mixed C/C++/Fortran, runtime ABI and wrapper selection. |
+| `externals.completion: default_variants` or `architecture_only` | Partial | Share [external parsing and completion](../../spack/externals_config.py), including implicit externals, modules, prefixes, IDs, declared dependencies and compiler attributes. Check both modes with missing variants and non-buildable packages. |
+| `splice.explicit: []` | Missing | Share post-solve target matching, replacement hash resolution and `transitive` handling. Check virtual replacements, invalid hashes, build provenance and the existing warning when only the build spec satisfies the input. |
+| `splice.automatic: false` | Missing | Opt-in ABI substitution changes the search space. Encode [eligibility and costs](../../spack/solver/splices.lp), then share [splice reconstruction](../../spack/solver/splicing.py). Test nested replacements and preserve original build graphs. Explicit splicing alone cannot implement it. |
+| `timeout: 0`; `error_on_timeout: true` | Missing | Zero means unlimited. Define the solve interval for interleaved callbacks, use a monotonic deadline and interruptible child protocol. On expiry raise if requested or if no valid incumbent exists; otherwise warn and return the best validated incumbent, never a proof of optimality or unsatisfiability. The QA process watchdog is not this feature. |
+| `static_analysis: false` | Missing | Reuse sound reachability and impossibility checks where useful. Test on/off for identical feasible choices and scores. Matching ASP fact counts or grounding behavior has no value; document any redundant optimization rather than silently accepting an unimplemented switch. |
+| `concretization_cache.enable: true`, `url`, `entry_limit` | Missing | Share storage, location and pruning semantics (`0` disables pruning), not clingo's serialized answer. Namespace by backend, model and protocol version. Test cold/warm equivalence, invalidation, concurrent writers and safe misses on incompatible entries. |
+
+**Reuse is not just an ordering hint.** Even `reuse: false` can include
+configured externals, installed compilers and dependencies supplied by required
+environment groups. Distinguish independently selectable artifacts from hashes
+imposed by a selected parent. Follow the [exact closure rules](#prototype-boundary-and-reuse)
+and preserve concrete inputs regardless of reuse policy. For caching, fingerprint
+the effective policy, tests, input order, recipe/repository and provider universe,
+platform, compiler probes, externals and available reuse inventory. A digest of
+the winning DAG alone misses a newly available better candidate. Start with
+conservative snapshot invalidation. Cache reconstruction inputs, not process-local
+IDs or finalized mutable specs; rerun current post-processing on hits.
+
+### Backend boundary and missing solver semantics
+
+1. **Share the front end.** Use the [context-bound factory](../../spack/solver/__init__.py) in
+   [`_solver`](../../spack/concretize.py) and [`spack solve`](../../spack/cmd/solve.py),
+   rather than constructing `asp.Solver` directly. Keep compiler discovery, hash lookup,
+   concrete-only fast paths, test selection and environment orchestration in Python.
+   Make the separate-worker clingo bootstrap backend-specific. Pass the same
+   `SpackContext` and `SpecFiltersFactory` to both engines, not process globals.
+   Preserve `solve`, `solve_in_rounds` and `solve_with_stats`. Adapt to the existing
+   [Result](../../spack/solver/result.py) contract: node IDs, costed answers,
+   virtual-root mapping, ordered specs, `specs_by_input`, unsolved pairs and
+   criteria. `_solve_one` currently reads `min(result.answers)`; returning just
+   the QA JSON or a list of specs breaks callers.
+2. **Translate Spack rules once.** Extract solver-independent inputs from
+   [ASP setup](../../spack/solver/asp.py), not an ASP text parser. Use evaluated
+   recipes, [version provenance](../../spack/solver/versions.py), hash/Git
+   resolution, develop paths, namespaces, checksums and deprecation policy.
+   Share [RequirementParser](../../spack/solver/requirements.py) for recipe,
+   input, virtual and [packages.yaml](../../spack/schema/packages.py) rules,
+   including toolchain expansion, `all` versus package precedence, `when`,
+   `require`, `one_of` (exactly one), `any_of` (at least one), `prefer`,
+   `conflict`, `buildable`, providers, versions, targets and variant preferences.
+   Preserve rule origins, messages and weights. A preference must not eliminate
+   a valid fallback. Installation permissions remain outside the solver.
+3. **Replace the finite recipe profiles.** Give each permitted instance a
+   stable identity. Factor version, origin, architecture and variant choices
+   into linked variables with explicit activation and absence. Handle sticky,
+   multi-valued, conditional and propagated variants, flags and their ordering,
+   extensions, patches, direct `%` versus transitive `^` constraints, edge
+   attributes and build/link/run/test selection (all, none or named packages).
+   A guard must be equivalent to its predicate on the selected reachable DAG,
+   not merely imply it in one direction. Test both truth branches, absent
+   descendants, cycles and backtracking. A post-check that rejects the first
+   DAG must lead to a sound exclusion and retry, or `unsupported`, not `unsat`.
+4. **Model sharing explicitly.** Allocate bounded instance slots and let each
+   dependency select a legal slot, enforcing link/run unification and permitted
+   build-context separation. Break only true slot symmetries. Connect virtual
+   choices to exact provider instances, including versioned and grouped
+   `provides`, direct pins and multiple virtuals on one edge. Generalize
+   [runtime recording](../../spack/solver/runtimes.py) for all configured
+   compilers, propagated constraints, default flags, wrappers, libc and runtime
+   exceptions. Do not make every parent a new unification scope.
+5. **Prove policy quality.** Port the ordered [optimization criteria](../../spack/solver/concretize.lp)
+   to an independently testable scorer: round coverage and requirement weights,
+   built-node preferences, build/reuse and duplication costs, reused-node
+   preferences, then target, runtime and edge tie-breaks. Compare named
+   priority vectors, not just fresh-build counts. Try PubGrub for feasibility
+   plus successive cost bounds: minimize one priority, prove no better value
+   exists, fix it and proceed. Account for each active instance once, even
+   with shared parents. A first solution is only an incumbent. If global
+   cardinality, guarded constraints or bounds cannot be expressed efficiently
+   through the provider API, trial a native constraint/optimization layer on
+   the same inputs. If that fails, retain clingo; a hybrid must be identified
+   and timed as such, not presented as a standalone PubGrub result.
+6. **Return installable graphs and useful errors.** Extract and share
+   `post_process_fresh_solve` and `post_process_concretization_result` from
+   [asp.py](../../spack/solver/asp.py). Preserve flag order, automatic then
+   explicit splice sequencing, frozen virtuals, patches, external paths,
+   develop and commit data, hashes, runtime unification and deprecation checks.
+   Validate independently, round-trip lockfiles and install from them with
+   either engine. Preserve actionable root paths, policy locations, warnings,
+   error categories and exit behavior. A restricted domain, missing binary,
+   interrupted search or transport error is never an unsatisfiability proof.
+
+**Parity worth requiring:** the same legal choices and policy optimum, stable
+results on replay, exact hashes for pinned/reused or uniquely selected DAGs,
+and compatible lockfiles, installs, views and diagnostics. Different equally
+optimal DAGs require an explained tie and downstream checks, not automatic
+acceptance. Do not reproduce ASP text, clingo's internal model count, search
+order, raw statistics or exact diagnostic wording. Keep `spack solve --show=asp`
+and raw clingo output clingo-only with an actionable error on PubGrub. Provide
+solutions, named costs, timers, native statistics and rule traces without
+fabricating ASP data.
+
+### Delivery order and default-switch gates
+
+| Milestone | Deliverable and stop condition |
+| --- | --- |
+| P0 — establish the contract | Extract the factory and shared result tests with clingo as the only production backend. Parameterize semantic tests that instantiate `asp.Solver` directly. Keep ASP-internal tests separate. Require unchanged clingo behavior, including parallel workers and cache hits. |
+| P1 — prove feasibility | Compare factored guards, alternative providers, slot assignment and cost bounds against exhaustive enumeration on small graphs. Include a locally preferred build that loses globally. Stop if any legal solution is lost or a worse score is called optimal. |
+| P2 — remove profile assumptions | Replace root-name switches with general rule handling. Reproduce the existing ladder, then add `py-h5py` and `py-netcdf4` to cover the remaining named MPI paths, including controls that can disable MPI. Require `minimal` duplicates and the two-version `py-wheel` regression before claiming 100-root coverage. |
+| P3 — complete common policy | Implement exact reuse, externals, targets, toolchains, mixed compilers, test dependencies and all unification modes. Replay frozen store, mirror and environment inventories. Test the shipped defaults together, not just each option in isolation. |
+| P4 — expose experimental opt-in | Add the selector, bootstrap and worker support, deadlines, answer cache, CLI reporting and lockfile/install tests. Distribute a version-matched executable with offline and source-build paths; no recursive solve to install the solver and no Rust requirement for clingo users. Publish remaining restrictions and fail explicitly on them. |
+| P5 — close gaps and trial the default | Complete `full` duplicates, automatic and explicit splices, platform coverage and any remaining schema combinations. Run both backends in CI and opt-in deployments. Require the gates below before changing the default in a separate release decision. |
+
+**Acceptance suite.** Run the shared [concretization tests](../../spack/test/concretization/)
+plus configuration, CLI, environment, bootstrap, cache, serialization and
+install tests on supported platforms. Add a schema-coverage check so new
+settings require an explicit capability and test. Exercise interactions:
+`when_possible` with kept roots, reuse with compiler mixing and OS compatibility,
+duplicates with flags, splicing with hash pins, and timeout with cache enabled.
+Require no unexplained verdict, objective, hash or user-visible policy differences,
+no unsupported stable features, no hidden fallback and no skipped failures.
+If an experimental setting remains clingo-only, document it as a parity gap;
+do not claim full parity or change the default without a separate compatibility
+decision.
+
+**Performance and rollout.** Use two alternating pairs per case for exploratory
+comparisons. Repeat the [100-root baseline](#large-solve-baseline-clingo-only)
+with the original settings, including `minimal` success, serial-HDF5 failure
+and `none` deprecation, then test shipped defaults and frozen large mirrors.
+Measure through the final DAG or explanation, including discovery, bootstrap,
+cache and peak memory. Report unsupported cases, timeouts and solution quality.
+Apply the [existing performance gate](#measurements-and-decision-criteria);
+also require no regression on expensive failures. Two samples are a screening
+tool, not release evidence: review CI and opt-in workload results across hosts.
+Only then change the shipped default and missing-key behavior together. Keep
+`solver: clingo` as an explicit rollback, preserve existing lockfiles and
+revert the default if correctness or operational regressions appear.
+
+### P0 and P1 implementation
+
+**P0.** Both production entry points now call `spack.solver.create_solver`.
+Compiler discovery still runs before construction, and a caller supplying a
+`SpackContext` and optional environment reuse factory need not touch global
+configuration. The `Solver` protocol covers single, joint, round-based and
+instrumented solves. The [contract tests](../../spack/test/concretization/core.py)
+use a parameterized factory for backend-independent checks, including virtual
+root aliases, input order, group-supplied reuse, costs, cache round trips and
+injected contexts. Tests using the ASP driver directly stay clingo-specific.
+There is no runtime selector yet. The only registered test case is clingo;
+the live QA adapter does not implement this interface.
+
+**P1.** The [offline encoder](../../../../share/spack/qa/pubgrub/encoding.py)
+uses the existing Rust executable without changing its protocol. Run the
+[fixture checks](#offline-pubgrub-check) to reproduce these trials:
+
+- A conjunction over `n` already-required feature keys has one alternative
+  per first false predicate plus the all-true branch. Only the latter requires
+  the guarded dependency. A 20-flag check uses 21 guard alternatives rather
+  than 1,048,576 feature combinations. It tests all true and each single false
+  input, not all combinations. Materializing the prefixes still takes quadratic
+  space in the guard length. The smaller two-flag case checks both providers
+  against direct package pins and exhaustive enumeration.
+- Two consumers may share a tool slot or select distinct slots. Incompatible
+  pins fail with one slot and succeed with two. Compatible pins can share a
+  single charged instance. Even if two slots use the same input domain, their
+  costs and selected IDs are independent.
+- For each priority, binary search the nonnegative integer cost bound while
+  retaining the proven bounds for higher priorities. Each bound adds a chain
+  of remaining-budget choices linked to one payment key per priced instance.
+  An absent package can pay zero without becoming reachable. A shared package
+  pays once. The fixture's first answer costs `(2, 0)` in builds and preference
+  penalty; the optimum is `(1, 3)`. Reversing priorities reverses the choice.
+  A failed tighter bound rules out that cost, not the original problem.
+
+These checks establish feasibility for small acyclic fixtures, not global
+optimization of live Spack recipes. Each bound starts a fresh Rust process,
+and the number of reachable budget states can grow with the numerical bound.
+Next, compare combined guards, slots and reuse against small clingo problems
+with the same named criteria. Measure state growth and repeated work before
+moving the encoding into live solves. General descendant absence, automatic
+slot placement and Spack's full objective remain open.

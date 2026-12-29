@@ -223,6 +223,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.into()),
     };
     result["expanded"] = json!(input.expanded.into_inner());
+    // Linux wait4 reports a forked Python parent's high-water mark even after exec.
+    if std::env::args().nth(1).as_deref() == Some("--measure") {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_whitespace().next())
+            .ok_or("missing VmHWM")?;
+        result["peak_rss_kib"] = json!(peak.parse::<u64>()?);
+    }
     if input.fixture.is_none() {
         result["protocol"] = json!(1);
     }
