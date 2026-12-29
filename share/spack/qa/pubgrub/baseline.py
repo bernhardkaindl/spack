@@ -120,7 +120,8 @@ def measure_live(roots, engine):
     cpu = time.process_time()
     spack.concretize.ensure_compilers_in_configuration()
     ready = time.perf_counter()
-    record = resolve(roots, engine=engine)
+    strategy = spack.config.CONFIG.get("concretizer:duplicates:strategy")
+    record = resolve(roots, engine=engine, duplicates=strategy)
     record["wall_s"] = time.perf_counter() - start
     record["cpu_s"] = time.process_time() - cpu
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -152,8 +153,6 @@ def main():
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
     args = parser.parse_args()
-    if args.engine != "clingo" and args.duplicates != "none":
-        parser.error("live experiments require --duplicates none")
     if args.roots and args.conflict:
         parser.error("--conflict applies only to the baseline prefixes")
     roots = args.roots or ROOTS[: args.size]

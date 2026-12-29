@@ -1,9 +1,9 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: P0 interface in place; [P1 lazy MaxSAT](#p1-lazy-maxsat-on-real-recipes)
-matches the tested tools and parallel I/O graphs and conflicts under a bounded
-policy. Proceed to P2 metadata coverage, not a production switch. Only
-clingo is currently available through Spack.**
+**Status: [P2 generic recipe domains and duplicate slots](#p2-generic-recipe-domains-and-duplicate-slots)
+reaches the 100-root HPC workload, including its two-version build-tool bootstrap
+and the serial-HDF5 conflict. This is a bounded QA experiment, not full policy
+parity. Only clingo is currently available through Spack.**
 The live experiment targets one unified environment with a shared toolchain.
 The [default-switch performance plan](#performance-plan-for-the-default-solver)
 covers all three unification modes.
@@ -386,6 +386,10 @@ rules separately so abandoned choices do not appear in the final graph.
 
 ### Stage 3: live metadata
 
+The Stage 3 and P1 measurements below record the profiles used at each step.
+For the current implementation and reproduction commands, see
+[P2](#p2-generic-recipe-domains-and-duplicate-slots).
+
 Run from the checkout root. The [Python adapter](../../../../share/spack/qa/pubgrub/live.py)
 starts the [Rust executable](../../../../share/spack/qa/pubgrub/src/main.rs) with `--live`.
 No clingo invocation is needed for the following solves:
@@ -751,14 +755,14 @@ describe this bounded profile, not a speedup for the full 100-root solve.
 
 ## Production plan for PubGrub
 
-**Decision: keep clingo as the default.** At Spack `3fc29705cdd4` the
+**Decision: keep clingo as the default.** The
 [adapter](../../../../share/spack/qa/pubgrub/live.py) is a QA program, not a
-second implementation of the solver API. The 94-node match is good evidence
-for on-demand recipe evaluation, not for unrestricted search. The program
-chooses domains by root name, fixes many defaults and providers, and refuses
-more than 4,096 assignments per key. The [Rust provider](../../../../share/spack/qa/pubgrub/src/main.rs)
-prioritizes by name and tries the first allowed ID in domain order. Neither
-searches all legal Spack choices nor proves the best policy score.
+second implementation of the solver API. P2 removed the root-name profiles
+used at Spack `3fc29705cdd4`, but still fixes providers, explores a subset of
+variants and refuses more than 4,096 assignments per key. The
+[Rust provider](../../../../share/spack/qa/pubgrub/src/main.rs) prioritizes by
+name and tries the first allowed ID in domain order. MaxSAT optimizes the
+bounded choices, not Spack's full policy vector.
 
 There are two independent risks to retire **before** investing in a full port:
 can we represent real recipes without enumerating their Cartesian products,
@@ -822,7 +826,7 @@ parity unless explicitly identified as implementation-specific.
 | `unify: true` or `false` | Partial | Joint QA solve only. Reuse Spack's joint and separate dispatch, preserving concrete inputs, duplicates in the input list, order, worker configuration and UI events. Conflicting root pins must fail together but succeed separately. |
 | `unify: when_possible` | Missing | Implement [rounds](../../spack/solver/when_possible.lp): maximize the number of jointly solved inputs per round, then apply policy; disable skipped inputs' conditions, offer solved closures for reuse, retry the remainder and require progress. A greedy split is not equivalent. |
 | `reuse: true`, `false`, `dependencies` or mapping | Partial | Fresh QA builds plus a fixed toolchain only. Share [ReusableSpecsSelector](../../spack/solver/reuse.py) and the environment factory. Preserve `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides and environment `path`. Test installed, mirror and included-environment hashes, including exclusions and two builds of one version. |
-| `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | One key per name approximates `none`. Extract [counter policy](../../spack/solver/input_analysis.py) before ASP emission. `minimal` needs eligible build tools, compilers and virtual limits, including `default` and per-name overrides. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
+| `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | P2 supports `none` and a subset of `minimal` for build-only edges, with configured default and per-name limits. Share the [counter policy](../../spack/solver/input_analysis.py) before ASP emission. Complete virtual, compiler and nested unification handling. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
 | `targets.granularity: microarchitectures` or `generic`; `host_compatible: true` or `false` | Partial | One host architecture. Share `candidate_targets`, apply target ranges, compiler support, package preferences and edge compatibility. Test generic-only, ancestor downgrade and a non-host target in the same family. |
 | `os_compatible: {}` | Missing | Model directional target-to-source OS compatibility for compiler and artifact reuse. Check the reverse direction fails unless configured; apply [libc rules](../../spack/solver/libc_compatibility.lp) separately. |
 | `compiler_mixing: true`, `false` or allow-list | Partial | One external GCC is not a mixing policy. Represent language-specific compiler edges, link/run restrictions and allowed exceptions across fresh and reused nodes. Test mixed C/C++/Fortran, runtime ABI and wrapper selection. |
@@ -1596,9 +1600,9 @@ The live comparison below includes worker startup and teardown.
 
 ### P1: lazy MaxSAT on real recipes
 
-**Use real graphs to choose the next work.** The [live adapter](../../../../share/spack/qa/pubgrub/live.py)
-now offers a bounded MaxSAT comparison alongside the original PubGrub
-provider. This is not production Spack policy: it uses the bounded
+**Use real graphs to choose the next work.** P1 added a bounded MaxSAT
+comparison alongside the original [live PubGrub provider](../../../../share/spack/qa/pubgrub/live.py).
+These historical results used the bounded
 [tools](#first-paired-benchmark) and [parallel I/O](#parallel-io-benchmark)
 profiles, one GCC toolchain, joint roots, `duplicates: none`, reuse off and
 answer cache off.
@@ -1685,13 +1689,152 @@ bin/spack -m python "$qa/check_live.py" --maxsat
 python3 "$qa/paired.py" --maxsat --pairs 2 > p1-lazy-real.jsonl
 ```
 
-**Next: P2, remove root-name profiles.** The 100-root probes with
-`--engine maxsat --duplicates none --size 100`, with and without
-`--conflict`, both returned `unsupported` at
-`builtin.hdf5: expected declared release versions`. The mixed roots no
-longer select the I/O profile. Generalize release selection, conditional
-variants and dependency guards without discarding legal choices. Then
-support `minimal` duplicate slots and the two-version `py-wheel` case.
-Keep measuring graph construction and validation on each larger real
-workload. Neither the 100-root success nor its 43.74 s conflict has a
-comparable MaxSAT timing yet.
+**P1 limit.** The mixed 100-root probes could not select the I/O profile.
+Both stopped at `builtin.hdf5: expected declared release versions` before
+searching the full graph.
+
+### P2: generic recipe domains and duplicate slots
+
+**Inputs.** The [live adapter](../../../../share/spack/qa/pubgrub/live.py)
+uses the same builtin recipe path for a single tool, the I/O roots and the
+[HPC prefixes](../../../../share/spack/qa/pubgrub/baseline.py). No list of
+root names, archived DAG or clingo assignment selects the domain. The mock
+repository still has a separate, deliberately small fixture adapter.
+
+- Start with declared versions in Spack preference order. Evaluate conditional
+  defaults to a fixed point. Introduce alternatives requested by roots,
+  dependencies and local requirements, and Boolean changes that can escape
+  local conflicts or competing root edges. For example, a preferred Trilinos
+  release with its default Kokkos support pins an older Kokkos than the
+  preferred root. Turning that support off is a choice, not a package rule
+  hard-coded into the adapter.
+- Share identical nonlocal dependency predicates and ignore test-only edges.
+  Constrain guard guesses against required children where possible. Check
+  them, active variant definitions, recipe conflicts and requirements,
+  extensions, roots and typed edges again after reconstruction. Apply the
+  configured deprecation policy; resolve selected Git provenance only from a
+  declared commit SHA. A missing commit or a failed post-check is
+  `unsupported`, not evidence that the request has no solution.
+- A newly demanded value invalidates the package's candidate IDs and any
+  previous cost bound. Batch requests from one frontier and restart the
+  search. Retain unaffected domains, variant definitions, rules and matching
+  sets, but not a previous optimum. Reveal already-known proxy mappings
+  together. The [native optimizer](../../../../share/spack/qa/pubgrub/src/maxsat.rs)
+  uses a linear-size at-most-one encoding for domains wider than six.
+- For builtins minimize release rank and changes from defaults for roots,
+  then the same two costs for dependencies. With `minimal`, next minimize
+  secondary slots, build edges missing their first permitted release and
+  route indices. Break remaining ties by guard guesses. This **approximates**
+  the [clingo priorities](../../spack/solver/concretize.lp); it does not
+  charge a different version rank for a different guard bit. Plain streaming
+  PubGrub can retry one ordering for tied root variants and expensive private
+  build subtrees, retaining only an improvement. It does not prove optimality.
+
+**Generic bootstrap.** There is no `py-wheel` branch in either solver.
+[Spack's counter](../../spack/solver/input_analysis.py) uses tags and
+[configured limits](../../../../etc/spack/defaults/base/concretizer.yaml).
+P2 merges a parent's requirements on each child before routing a strictly
+build-only edge to one of the eligible tool's slots. Each slot shares the
+candidate definitions but has a separate selection and dependency graph.
+Roots and ordinary link/run edges use slot zero. Within the root or a
+parent's build environment, follow link/run closures and reject conflicting
+slots and named package conflicts. The
+[regressions](../../../../share/spack/qa/pubgrub/check_live.py) include two
+independent `gmake` versions, a cap of one, and incompatible siblings from
+[Spack's duplicate fixtures](../../../../var/spack/test_repos/spack_repo/duplicates_test).
+
+A union of legal alternatives can contain cycles. The live adapter checks
+**each selected graph**, including disconnected components, and learns a
+constraint requiring at least one offending edge to be absent. Similarly,
+a unification conflict excludes the offending paths and endpoint choices.
+Repeat until acyclic, fully expanded and consistent. Offline fixtures still
+reject cyclic input. In the real Python bootstrap, `py-wheel@0.48.0` needs
+`py-packaging`, which itself builds with wheel. `py-packaging` and
+`py-flit-core` use `0.37.1`; other clients can use `0.48.0`. In particular,
+new `py-setuptools` conflicts with old wheel **in the same environment**,
+not everywhere in the graph. The pinned bootstrap cannot use just one slot.
+
+**Early contradiction.** Before expanding unrelated packages, look for a
+link/run constraint between requested roots that contradicts an explicit
+root. Only a condition implied by the abstract request can prove failure.
+For the serial 100-root workload, `netcdf-c+mpi` and `h5bench` each force
+parallel HDF5. `py-h5py`, `openpmd-api` and `py-netcdf4` do so only under
+default choices. The pair checker verifies all five against clingo's
+diagnostic. The proof is Python's direct contradiction, not a speedup of
+MaxSAT search or a reproduction of clingo's complete explanation pass.
+
+#### P2 paired results
+
+Linux/GCC, Spack `58d656d2eac6` with the P2 changes, recipes `9bf2c8fb3753`.
+Two fresh-process pairs per case, reversing order. Both engines use joint
+roots, `duplicates: minimal`, reuse and answer cache off. Seconds are medians
+of the two trials, not a performance guarantee. **Process** includes startup,
+validation or diagnosis and JSON output; **API** is the timed in-process call.
+The [pair checker](../../../../share/spack/qa/pubgrub/paired.py) rejects a
+mismatch in inputs, ordered root hashes or any node's typed, virtual-labelled
+edges. Neither the published historical clingo times nor an earlier mismatched
+30-root trial enters these comparisons.
+
+| Workload | clingo process | MaxSAT process | clingo API | MaxSAT API | Checked result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| HPC 10 | 26.438 | 3.255 | 25.789 | 2.704 | 101 nodes, 758 edges |
+| HPC 30 | 29.504 | 9.536 | 28.790 | 8.975 | 164 nodes, 1,243 edges |
+| HPC 100 | 46.558 | 26.007 | 45.688 | 25.402 | 395 nodes, 3,102 edges |
+| HPC 100, serial HDF5 | 43.022 | 1.497 | 42.175 | 0.976 | Two forcing and three conditional consumers |
+| `py-wheel@0.48.0` | 12.989 | 1.552 | 12.360 | 1.035 | 38 nodes, 205 edges |
+
+The last two rows are from the earlier P2 checkpoint before the wider-graph
+objective and cache changes. The final adapter was checked against both
+archived conflict reports and the pinned bootstrap graph. The three successful
+HPC rows use the revised implementation. The 100-root process ranges were
+45.912–47.204 s for clingo and 25.070–26.944 s for MaxSAT, about **44% less
+elapsed time** at the median. These numbers compare a restricted prototype
+with the production solver, not equivalent general-purpose solvers.
+
+| Successful prefix | Metadata (s) | Worker and transport (s) | Reconstruct and check (s) | Domain restarts | Snapshots, total / last search | IPC (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1.437 | 0.283 | 0.794 | 5 | 11 / 7 | 1.96 |
+| 30 | 3.459 | 4.131 | 1.186 | 9 | 76 / 53 | 37.27 |
+| 100 | 8.450 | 14.291 | 2.455 | 17 | 69 / 36 | 97.85 |
+
+`expand` includes metadata work before restarts. `rust_and_ipc` is the
+residual, including Python snapshot construction and restart overhead, not
+native optimization time. Compiler checks, setup and final graph export are
+outside these three phases. The last 100-root search needed four cycle cuts
+and one unification cut. Optimization in its 36 snapshots took 4.59 s;
+`rounds` covers only that search, while `total_rounds` and `ipc_bytes` include
+abandoned searches. Separate Python and sampled child RSS are not a simultaneous
+process-tree peak, so they cannot certify the memory gate.
+
+Reproduce from the checkout root with a configured Linux GCC toolchain,
+Python 3.9+ (`graphlib`), and no active environment:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+bin/spack -m python "$qa/check_live.py" --maxsat
+bin/spack python "$qa/check_live.py" --maxsat
+python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
+    --case hpc-10 --case hpc-30 --case hpc-100 --case serial-hdf5-100 \
+    --case wheel-bootstrap > p2-hpc.jsonl
+```
+
+**Remaining P2 work.** A separate `--duplicates none --size 100` probe
+without the HDF5 contradiction did not return a verdict within 115 s. A
+bounded diagnostic run showed repeated release expansions after cycle and
+sibling-conflict cuts. Do not count this as an unsatisfiable result or
+compare it to clingo's earlier 32.47 s deprecation failure. Next, propagate
+common build requirements and exclusions across releases before optimizing,
+then recheck that negative control. For the successful workload, reduce
+restart work and replace full snapshots with metadata deltas; preserve the
+lower-bound invariant when candidate IDs or costs change.
+
+This is not a completeness proof. The demand-driven axes do not enumerate
+all multivalue unions or every alternative that might escape a transitive
+conflict. Some conditional defaults assume the preferred tool version until
+reconstruction. The adapter does not search arbitrary providers, duplicate
+compiler/virtual slots, nested link/run tool assignments or the full four-set
+build allocation problem. Outside direct proofs, a negative result applies
+only to the modeled domains. Keep clingo as the only production backend;
+complete those gaps, reuse and all unification modes before considering the
+[default-switch gates](#performance-plan-for-the-default-solver).

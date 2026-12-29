@@ -17,8 +17,11 @@ BINARY = pathlib.Path(__file__).parent / "target" / "release" / "spack-pubgrub-p
 MAX_BUDGET_CHOICES = 32_768
 
 
-def solve(packages, *, measure=False):
-    return _worker({"packages": packages}, "--measure" if measure else None)
+def solve(packages, *, measure=False, lazy_cycle_checks=False):
+    fixture = {"packages": packages}
+    if lazy_cycle_checks:
+        fixture["lazy_cycle_checks"] = True
+    return _worker(fixture, "--measure" if measure else None)
 
 
 @contextlib.contextmanager
@@ -47,6 +50,7 @@ def maxsat(
     shrink=False,
     cardinality=False,
     worker=None,
+    lazy_cycle_checks=False,
 ):
     """Send the original candidates and prices, not PubGrub's budget chains."""
     request = {
@@ -59,6 +63,8 @@ def maxsat(
         "shrink": shrink,
         "cardinality": cardinality,
     }
+    if lazy_cycle_checks:
+        request["fixture"]["lazy_cycle_checks"] = True
     result = _worker(request, "--maxsat", worker)
     if trace is not None:
         trace.append({k: v for k, v in result.items() if k != "selected"})

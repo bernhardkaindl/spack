@@ -32,6 +32,10 @@ IO_ADDITIONS = ["netcdf-fortran", "parallel-netcdf", "h5bench", "openpmd-api"]
 for count in range(1, len(IO_ADDITIONS) + 1):
     for base in ("parallel-io", "serial-hdf5"):
         CASES[f"{base}-{count + 2}"] = CASES[base] + IO_ADDITIONS[:count]
+DEFAULT_CASES = tuple(CASES)
+CASES["wheel-bootstrap"] = ["py-wheel@0.48.0"]
+HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
+HPC["serial-hdf5-100"] = 100
 ENGINES = ("clingo", "pubgrub")
 
 
@@ -54,7 +58,7 @@ def rust_rss(pid):
     return 0
 
 
-def trial(engine, roots):
+def trial(engine, case, duplicates):
     command = [
         str(SPACK),
         "python",
@@ -62,10 +66,14 @@ def trial(engine, roots):
         "--engine",
         engine,
         "--duplicates",
-        "none",
-        "--roots",
-        *roots,
+        duplicates,
     ]
+    if case in HPC:
+        command.extend(("--size", str(HPC[case])))
+        if case.startswith("serial-hdf5"):
+            command.append("--conflict")
+    else:
+        command.extend(("--roots", *CASES[case]))
     start = time.perf_counter()
     peak = 0
     with subprocess.Popen(
@@ -105,7 +113,8 @@ def same_io_conflicts(clingo, pubgrub):
     conditional = pubgrub.get("conditional_conflicts", [])
     if {roots[c["root"]] for c in forced} != {"netcdf-c+mpi", "h5bench"}.intersection(roots):
         return False
-    if {roots[c["root"]] for c in conditional} != {"openpmd-api"}.intersection(roots):
+    optional = {"openpmd-api", "py-h5py", "py-netcdf4"}
+    if {roots[c["root"]] for c in conditional} != optional.intersection(roots):
         return False
     primary = False
     for cause in forced + conditional:
@@ -124,7 +133,8 @@ def same_io_conflicts(clingo, pubgrub):
             cause in forced
             and f"root {i}: {roots[i]}" in reasons
             and any(
-                r.startswith(f"{consumer}@") and f"depends_on({requirement}){when}" in r
+                r.startswith((f"{consumer}@", f"{roots[i]} "))
+                and f"depends_on({requirement}){when}" in r
                 for r in reasons
             )
         ):
@@ -164,36 +174,42 @@ def main():
     parser.add_argument(
         "--pairs", type=int, default=2, help="pairs per case (default: %(default)s)"
     )
-    parser.add_argument("--case", action="append", choices=CASES)
-    parser.add_argument(
+    parser.add_argument("--case", action="append", choices=(*CASES, *HPC))
+    parser.add_argument("--duplicates", choices=("none", "minimal"), default="none")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
     )
+    modes.add_argument("--maxsat-only", action="store_true", help="pair clingo with lazy MaxSAT")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     if os.environ.get("SPACK_ENV"):
         parser.error("deactivate the Spack environment before benchmarking")
     engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())
-    for case in args.case or CASES:
+    if args.maxsat_only:
+        engines = ("clingo", "maxsat")
+    for case in args.case or DEFAULT_CASES:
         times: Dict[str, List[Tuple[float, float]]] = {engine: [] for engine in engines}
         for i in range(args.pairs):
             order = engines if i % 2 == 0 else engines[::-1]
-            results = {engine: trial(engine, CASES[case]) for engine in order}
+            results = {engine: trial(engine, case, args.duplicates) for engine in order}
             checks = {
                 name: agreement(case, results["clingo"], results[name]) for name in engines[1:]
             }
             if (
                 args.maxsat
                 and checks["maxsat"] == checks["maxsat-cold"] == "same DAG"
-                and results["maxsat"]["rank_cost"] != results["maxsat-cold"]["rank_cost"]
+                and results["maxsat"]["objective_costs"]
+                != results["maxsat-cold"]["objective_costs"]
             ):
                 checks["maxsat"] = "different rank cost"
             check = next(
                 (v for v in checks.values() if v not in ("same DAG", "same conflict")),
-                checks["pubgrub"],
+                checks[engines[1]],
             )
             row = dict(case=case, pair=i + 1, order=order, agreement=check, **results)
-            if args.maxsat:
+            if args.maxsat or args.maxsat_only:
                 row["checks"] = checks
             print(json.dumps(row, sort_keys=True), flush=True)
             if check not in ("same DAG", "same conflict"):

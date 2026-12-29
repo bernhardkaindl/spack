@@ -16,6 +16,7 @@ import spack.concretize
 import spack.config
 import spack.context
 import spack.deptypes as dt
+import spack.paths
 import spack.repo
 import spack.solver.asp as asp
 from spack.spec import Spec
@@ -23,12 +24,12 @@ from spack.spec import Spec
 resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
 
 
-def reference(roots, provider=None):
+def reference(roots, provider=None, *, duplicates="none"):
     with contextlib.ExitStack() as stack:
         for path, value in (
             ("concretizer:reuse", False),
             ("concretizer:concretization_cache:enable", False),
-            ("concretizer:duplicates:strategy", "none"),
+            ("concretizer:duplicates:strategy", duplicates),
         ):
             stack.enter_context(spack.config.CONFIG.override(path, value))
         if provider:
@@ -95,6 +96,40 @@ class MockRecipes(unittest.TestCase):
         self.assertIn("zlib~pic", reasons)
         self.assertNotIn("python", reasons)
 
+    def test_generic_build_slots(self):
+        repo = pathlib.Path(spack.paths.test_repos_path) / "spack_repo" / "duplicates_test"
+        with spack.repo.use_repositories(str(repo), override=False):
+            with spack.config.CONFIG.override("concretizer:duplicates:max_dupes:gmake", 2):
+                result = resolve(["hdf5"], duplicates="minimal")
+                expected = reference(["hdf5"], duplicates="minimal")
+                self.assertEqual(result["roots"], [expected[0].dag_hash()])
+                tools = {
+                    n["spec"].split()[0]
+                    for n in result["nodes"].values()
+                    if n["spec"].startswith("gmake@")
+                }
+                self.assertEqual(tools, {"gmake@4.1", "gmake@3.0"})
+                self.assertEqual(resolve(["hdf5"], duplicates="none")["status"], "unsat")
+            with spack.config.CONFIG.override("concretizer:duplicates:max_dupes:gmake", 1):
+                self.assertEqual(resolve(["hdf5"], duplicates="minimal")["status"], "unsat")
+
+    def test_sibling_build_dependencies_share_a_unification_set(self):
+        repo = pathlib.Path(spack.paths.test_repos_path) / "spack_repo" / "duplicates_test"
+        limit = "concretizer:duplicates:max_dupes:unify-build-deps-c"
+        with spack.repo.use_repositories(str(repo), override=False), spack.config.CONFIG.override(
+            limit, 2
+        ):
+            failure = resolve(["unify-build-deps-a@1"], duplicates="minimal")
+            self.assertEqual(failure["status"], "unsat")
+            self.assertIn("one build environment", str(failure["reasons"]))
+            with self.assertRaises(asp.UnsatisfiableSpecError):
+                reference(["unify-build-deps-a@1"], duplicates="minimal")
+            roots = ["unify-build-deps-a@2"]
+            self.assertEqual(
+                resolve(roots, duplicates="minimal")["roots"],
+                [reference(roots, duplicates="minimal")[0].dag_hash()],
+            )
+
     def test_out_of_scope_is_not_unsat(self):
         for root in ("multivalue-variant", "hdf5 ^mpich2", "fftw+mpi"):
             with self.subTest(root=root):
@@ -102,10 +137,10 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
-    def compare_graph(self, roots):
-        trial = resolve(roots)
+    def compare_graph(self, roots, *, duplicates="none"):
+        trial = resolve(roots, duplicates=duplicates)
         self.assertEqual(trial["status"], "sat", trial)
-        expected = reference(roots)
+        expected = reference(roots, duplicates=duplicates)
         self.assertEqual(trial["roots"], [s.dag_hash() for s in expected])
         self.assertEqual(
             {h: node["edges"] for h, node in trial["nodes"].items()},
@@ -229,20 +264,53 @@ class BuiltinRecipes(unittest.TestCase):
                 edges = trial["nodes"][trial["roots"][2]]["edges"]
                 self.assertFalse(any("mpi" in v for _, _, v in edges))
 
-    def test_io_profile_limits(self):
-        for root in (
-            "hdf5@1.12",
-            "hdf5+java",
-            "netcdf-c@main",
-            "netcdf-c~shared",
-            "h5bench@develop",
-        ):
+    def test_wheel_bootstrap(self):
+        roots = ["py-wheel@0.48.0"]
+        result = self.compare_graph(roots, duplicates="minimal")
+        versions = {
+            n["spec"].split()[0]
+            for n in result["nodes"].values()
+            if n["spec"].startswith("py-wheel@")
+        }
+        self.assertEqual(versions, {"py-wheel@0.37.1", "py-wheel@0.48.0"})
+        blocked = resolve(roots, duplicates="none")
+        self.assertEqual(blocked["status"], "unsat")
+        self.assertIn("dependency cycle", str(blocked["reasons"]))
+
+    def test_sibling_package_conflict_requires_an_unpinned_split(self):
+        trial = self.compare_graph(["py-cython", "py-setuptools@84.2.1"], duplicates="minimal")
+        builds = {}
+        for node in trial["nodes"].values():
+            for child, _, _ in node["edges"]:
+                spec = trial["nodes"][child]["spec"]
+                if spec.startswith("py-wheel@"):
+                    builds[Spec(node["spec"]).name] = spec.split()[0]
+        self.assertEqual(builds["py-cython"], "py-wheel@0.48.0")
+        self.assertEqual(builds["py-packaging"], "py-wheel@0.37.1")
+
+    def test_static_netcdf_can_disable_conflicting_defaults(self):
+        trial = resolve(["netcdf-c~shared"])
+        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+        node = Spec(trial["nodes"][trial["roots"][0]]["spec"])
+        self.assertTrue(node.satisfies("~shared~blosc~szip~zstd"))
+
+    def test_mixed_roots_and_unresolved_provenance(self):
+        for root in ("netcdf-c@main", "h5bench@develop"):
             with self.subTest(root=root):
                 self.assertEqual(resolve([root])["status"], "unsupported")
-        serial = resolve(["hdf5~mpi"])
+        serial = resolve(["hdf5@1.12~mpi", "m4+sigsegv"])
         self.assertEqual(serial["status"], "sat", serial)
         self.assertNotIn("virtual:mpi", serial["domains"])
-        self.assertNotIn("subfiling", serial["nodes"][serial["roots"][0]]["spec"])
+        hdf5 = serial["nodes"][serial["roots"][0]]["spec"]
+        self.assertTrue(hdf5.startswith("hdf5@1.12."))
+        self.assertNotIn("subfiling", hdf5)
+
+    def test_conditional_consumers_do_not_prove_a_conflict(self):
+        trial = resolve(["hdf5~mpi", "py-h5py", "py-netcdf4", "h5bench", "m4"])
+        self.assertEqual(trial["status"], "unsat")
+        self.assertEqual({c["root"] for c in trial["direct_conflicts"]}, {3})
+        self.assertEqual({c["root"] for c in trial["conditional_conflicts"]}, {1, 2})
+        self.assertNotIn("m4", str(trial["reasons"]))
 
     def test_compiler_conflict_and_exact_libs(self):
         trial = resolve(["libiconv@1.14 libs:=static", "gcc@5:"])

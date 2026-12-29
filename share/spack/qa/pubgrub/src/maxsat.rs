@@ -49,10 +49,24 @@ impl Optimizer {
         let mut parents: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for (name, candidates) in &fixture.packages {
             let mut domain = BTreeMap::new();
-            for candidate in candidates {
+            let mut prefix = None;
+            for (i, candidate) in candidates.iter().enumerate() {
                 let lit = self.variable();
-                for &other in domain.values() {
-                    self.sat.add_clause([-other, -lit]);
+                if candidates.len() <= 6 {
+                    for &other in domain.values() {
+                        self.sat.add_clause([-other, -lit]);
+                    }
+                } else if let Some(previous) = prefix {
+                    // At most one release: a selected entry excludes the entire prefix.
+                    self.sat.add_clause([-previous, -lit]);
+                    if i + 1 < candidates.len() {
+                        let next = self.variable();
+                        self.sat.add_clause([-previous, next]);
+                        self.sat.add_clause([-lit, next]);
+                        prefix = Some(next);
+                    }
+                } else {
+                    prefix = Some(lit);
                 }
                 domain.insert(candidate.id, lit);
             }
@@ -72,8 +86,8 @@ impl Optimizer {
                 }
             }
         }
-        // The fixture is acyclic: support by a selected parent implies reachability.
-        // A forward implication alone would allow disconnected, unpriced candidates.
+        // Support implies reachability once the selection is acyclic. The live
+        // adapter checks even disconnected components before accepting a model.
         for (&name, domain) in &domains {
             if name != "root" {
                 let support = parents.entry(name).or_default();

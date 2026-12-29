@@ -31,6 +31,8 @@ struct Candidate {
 #[serde(deny_unknown_fields)]
 struct Fixture {
     packages: BTreeMap<String, Vec<Candidate>>,
+    #[serde(default)]
+    lazy_cycle_checks: bool,
 }
 
 impl Fixture {
@@ -53,6 +55,10 @@ impl Fixture {
                     }
                 }
             }
+        }
+        // The live adapter cuts cycles in the selected graph between solves.
+        if self.lazy_cycle_checks {
+            return Ok(());
         }
         // Offline fixtures must be DAGs even before selecting variants.
         let mut done = BTreeSet::new();
