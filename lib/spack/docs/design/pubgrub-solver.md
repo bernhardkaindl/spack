@@ -250,8 +250,8 @@ records (0, 1,000, 10,000) and whether extra records are unrelated names or comp
 builds of reachable packages. Include easy, backtracking-heavy and impossible graphs.
 Run reuse off, local only and local plus mirror. Separate cold processes, warm metadata
 and Spack answer-cache hits; disable the answer cache for the primary search comparison.
-Alternate engines, repeat each paired case at least ten times and report median, spread,
-timeouts and peak memory including the Rust child.
+Run two pairs per case, alternating which engine goes first. Report median, range,
+timeouts and peak memory including the Rust child. Treat these as exploratory timings.
 
 - Time the whole call through validated DAG or diagnostic. Break out inventory/index
   loading, recipe evaluation, ASP setup/ordering/grounding, search, IPC, reconstruction
@@ -417,8 +417,9 @@ JSON includes domain sizes, expansions, elapsed wall time and one of:
   edge reasons. The adapter freezes virtuals, injects patches, assigns hashes and checks
   the roots and active requirements. This is diagnostic output, not an installable lockfile.
 - `unsat`: a PubGrub derivation over IDs and `reasons` mapped to root requests, providers
-  and recipe rules. The I/O profile also reports `direct_conflicts` from a separate
-  check of the root recipes. This verdict applies only to the specified finite model.
+  and recipe rules. The I/O profile separately checks the root recipes for forced
+  `direct_conflicts` and avoidable `conditional_conflicts`. The verdict applies
+  only to the specified finite model.
 - `unsupported`: the first unmodeled construct and any rules already inspected, not a
   negative solver verdict. Protocol or unexpected metadata errors fail the command.
 
@@ -508,7 +509,8 @@ cargo build --manifest-path "$qa/Cargo.toml" --locked --release
 python3 "$qa/paired.py" --case m4 --case tools10 --case tools20 --case conflict > paired.jsonl
 ```
 
-Use `--case m4 --pairs 1` for a smoke test. Each JSON line contains the two full worker
+The default is two pairs per case, one in each order. Use `--case m4 --pairs 1`
+for a smoke test. Each JSON line contains the two full worker
 records, their execution order and the agreement check. The runner alternates which
 engine runs first and never runs two solves concurrently. It stops after recording any
 mismatch, unsupported case or timeout. Successful pairs must agree on ordered root
@@ -589,7 +591,7 @@ qa=share/spack/qa/pubgrub
 cargo build --manifest-path "$qa/Cargo.toml" --locked --release
 spack python "$qa/live.py" 'hdf5+mpi' 'netcdf-c+mpi'
 spack python "$qa/live.py" 'hdf5~mpi' 'netcdf-c+mpi'
-python3 "$qa/paired.py" --case parallel-io --case serial-hdf5 --pairs 10 > paired-io.jsonl
+python3 "$qa/paired.py" --case parallel-io --case serial-hdf5 > paired-io.jsonl
 ```
 
 **Scope of the comparison.** Both workers receive the same roots and benchmark
@@ -603,11 +605,12 @@ domains from the live recipes as follows:
   Preserve the commit variant for pinned releases such as H5bench 1.4. Search
   `hdf5@1.14:`, `netcdf-c@4.9.3:`, `openmpi@5` and releases of PRRTE, c-blosc2,
   mpdecimal and ZFP in recipe preference order. Other source dependencies use
-  only their preferred eligible release. Admit Python when H5bench is a root:
-  H5bench requires it at build and run time. Otherwise PRRTE 4.1.0's Python
+  only their preferred eligible release. Admit Python for H5bench (build and
+  run time) or openPMD-api (via ADIOS2 and MGARD). Otherwise PRRTE 4.1.0's Python
   dependency rules it out and the solver tries 4.0.0 next.
-- Vary HDF5 `mpi`, `hl` and `shared`, NetCDF `mpi`, Zstd `programs` and zlib-ng
-  `new_strategies`, plus toml11 `cxx_std` (openPMD-api needs C++17). Other
+- Vary HDF5 `mpi`, `hl` and `shared`, NetCDF-C `mpi`, openPMD-api `hdf5`,
+  Zstd `programs`, zlib-ng `new_strategies` and toml11 `cxx_std` (openPMD-api
+  needs C++17). Other
   variants use active recipe defaults, including multi-valued
   defaults. Re-evaluate conditional definitions until stable, taking later matching
   definitions first in precedence. The CMake-dependent `ipo` definition uses the
@@ -676,7 +679,7 @@ Each serial twin changes only `hdf5+mpi` to `hdf5~mpi`. These are subsets of
 the 100-root workload, not prefixes. To repeat the eight additional cases:
 
 ```bash
-python3 "$qa/paired.py" --pairs 10 \
+python3 "$qa/paired.py" \
     --case parallel-io-3 --case serial-hdf5-3 \
     --case parallel-io-4 --case serial-hdf5-4 \
     --case parallel-io-5 --case serial-hdf5-5 \
@@ -685,21 +688,59 @@ python3 "$qa/paired.py" --pairs 10 \
 
 **What actually conflicts?** NetCDF-Fortran consumes NetCDF-C and Parallel-NetCDF
 needs MPI, but neither independently requires parallel HDF5. With `netcdf-c~mpi`,
-the four-root serial control succeeds. Three direct requirements conflict with
-serial HDF5 in the six-root profile:
+the four-root serial control succeeds with identical DAGs. Clingo's six-root
+diagnostic names three consumers, but only two force a conflict:
 
 | Consumer | Required HDF5 | Condition |
 | --- | --- | --- |
 | NetCDF-C | `hdf5+mpi` | Explicit `+mpi` |
 | H5bench | `hdf5@1.12.0:1,develop-1.12:+mpi` | Unconditional |
-| openPMD-api | `hdf5@1.8.13:+mpi` | `+hdf5+mpi`, fixed recipe defaults here |
+| openPMD-api | `hdf5@1.8.13:+mpi` | `+hdf5+mpi` by default, **avoidable** |
+
+The isolated control `hdf5~mpi openpmd-api` caught a false negative in the
+initial prototype, which fixed both features to their defaults. Both solvers
+now select `openpmd-api~hdf5+mpi` and agree on the entire DAG. Pinning
+`openpmd-api+hdf5+mpi` makes this an independent contradiction, as does
+requesting H5bench alone with serial HDF5.
 
 PubGrub only needs one contradiction to stop. After an `unsat` verdict, the
-Python adapter checks direct requirements between explicit roots. It reports a
-rule only if its local condition holds for every candidate allowed by the
-requesting root and its dependency cannot intersect the other root. This scan
+Python adapter checks direct requirements between explicit roots. If a
+preferred candidate's dependency cannot intersect the other root, the adapter
+checks the rule's local condition against every candidate allowed by the
+requesting root. It separates forced rules from conditional ones. This scan
 is timed, does not expand another graph and cannot turn `unsupported` into
 `unsat`. It is not a list of all PubGrub proofs or a minimal conflict set.
-The runner checks the primary derivation and requires every expected direct
-rule, including its condition, to appear in clingo's diagnostic. Separate
-controls isolate H5bench and openPMD-api against serial HDF5.
+The runner checks the primary derivation, the two categories and the presence
+of each expected rule, including its condition, in clingo's diagnostic.
+
+**Results.** Spack `e1d3d988a9f6` with this instrumentation, same recipes and
+host as above. The three- through five-root cases used ten pairs each before
+the default changed. The six-root rows use **two pairs each** after correcting
+the openPMD-api domain; the earlier fixed-default six-root timings are excluded.
+All 32 success pairs matched every root hash, node hash and annotated edge.
+All 32 negative pairs matched the expected conflict checks. Times are median
+seconds (min–max), with clingo / PubGrub in the last two columns.
+
+| Roots / HDF5 | Nodes / edges | clingo API | PubGrub API | Ratio | Whole process (s) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 / parallel | 55 / 380 | 10.157 (9.879–10.617) | 0.835 (0.820–0.933) | 12.2× | 10.712 / 1.377 | 890 / 64 |
+| 3 / serial | conflict | 11.021 (10.817–11.535) | 0.384 (0.372–0.455) | 28.7× | 11.623 / 0.921 | 931 / 57 |
+| 4 / parallel | 56 / 388 | 9.940 (9.736–10.107) | 0.830 (0.793–0.875) | 12.0× | 10.496 / 1.374 | 900 / 64 |
+| 4 / serial | conflict | 10.888 (10.859–10.964) | 0.444 (0.408–0.457) | 24.5× | 11.448 / 0.963 | 935 / 57 |
+| 5 / parallel | 65 / 458 | 10.304 (10.119–10.474) | 0.915 (0.880–0.966) | 11.3× | 10.845 / 1.458 | 892 / 65 |
+| 5 / serial | conflict | 12.170 (11.580–12.369) | 0.489 (0.469–0.544) | 24.9× | 12.752 / 1.067 | 927 / 59 |
+| 6 / parallel | 94 / 704 | 16.789 (16.615–16.964) | 1.238 (1.207–1.269) | 13.6× | 17.384 / 1.804 | 1283 / 68 |
+| 6 / serial | conflict | 17.529 (17.476–17.583) | 0.505 (0.504–0.505) | 34.7× | 18.178 / 1.041 | 1283 / 60 |
+
+Adding openPMD-api brought in ADIOS2, Conduit, MGARD and XRootD. On success,
+PubGrub used 98 expansions and registered 277 IDs across 95 domains. Metadata
+expansion took 0.469 s and reconstruction and checks took 0.578 s, compared
+with 0.014 s for Rust and IPC combined. On failure, PubGrub proved the
+NetCDF-C contradiction after 29 expansions. Clingo considered 1,001 possible
+packages and spent about 1.89 s on diagnosis alone.
+
+**Distance to the 43.74 s failure.** These cases reproduce three of the five
+named HDF5 consumers in the original clingo diagnostic. `py-h5py` and
+`py-netcdf4` are still missing. Only 49 of the 94 hashes match the 395-node
+baseline, which used `duplicates: minimal` rather than `none`. The ratios
+describe this bounded profile, not a speedup for the full 100-root solve.

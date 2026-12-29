@@ -1,0 +1,194 @@
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
+#
+# SPDX-License-Identifier: (Apache-2.0 OR MIT)
+
+"""Run alternating fresh-process trials on Linux. Write one checked pair per JSON line."""
+
+import argparse
+import json
+import os
+import pathlib
+import statistics
+import subprocess
+import sys
+import time
+
+QA = pathlib.Path(__file__).resolve().parent
+SPACK = QA.parents[3] / "bin" / "spack"
+ROOTS = """
+m4+sigsegv gsl zip unzip gzip libffi pkgconf sed grep which
+patch ed gawk patchelf tree libmd libcap libaio gperf xxhash
+""".split()
+CASES = {
+    "m4": ROOTS[:1],
+    "tools10": ROOTS[:10],
+    "tools20": ROOTS,
+    "conflict": ROOTS + ["libiconv@1.14", "gcc@5:"],
+    "parallel-io": ["hdf5+mpi", "netcdf-c+mpi"],
+    "serial-hdf5": ["hdf5~mpi", "netcdf-c+mpi"],
+}
+IO_ADDITIONS = ["netcdf-fortran", "parallel-netcdf", "h5bench", "openpmd-api"]
+for count in range(1, len(IO_ADDITIONS) + 1):
+    for base in ("parallel-io", "serial-hdf5"):
+        CASES[f"{base}-{count + 2}"] = CASES[base] + IO_ADDITIONS[:count]
+ENGINES = ("clingo", "pubgrub")
+
+
+def rust_rss(pid):
+    """Sample only the solver child, not transient probes or the fork before exec."""
+    try:
+        children = pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        for child in children:
+            path = pathlib.Path("/proc") / child
+            if os.path.basename(os.readlink(path / "exe")) == "spack-pubgrub-poc":
+                return (
+                    int((path / "statm").read_text().split()[1])
+                    * os.sysconf("SC_PAGE_SIZE")
+                    // 1024
+                )
+    except ProcessLookupError:
+        pass
+    except FileNotFoundError:
+        pass
+    return 0
+
+
+def trial(engine, roots):
+    command = [
+        str(SPACK),
+        "python",
+        str(QA / "baseline.py"),
+        "--engine",
+        engine,
+        "--duplicates",
+        "none",
+        "--roots",
+        *roots,
+    ]
+    start = time.perf_counter()
+    peak = 0
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    ) as proc:
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.02)
+                break
+            except subprocess.TimeoutExpired:
+                if time.perf_counter() - start > 180:
+                    proc.kill()
+                    proc.communicate()
+                    return {"status": "timeout", "diagnostic": "180 s worker limit"}
+                if engine == "pubgrub":
+                    peak = max(peak, rust_rss(proc.pid))
+        if proc.returncode:
+            raise RuntimeError(f"{engine} worker failed: {stderr}")
+    elapsed = time.perf_counter() - start
+    record = json.loads(stdout)
+    record["process_wall_s"] = elapsed
+    record["rust_sampled_peak_kib"] = peak
+    return record
+
+
+def same_io_conflicts(clingo, pubgrub):
+    roots = clingo["roots"]
+    diagnostic = clingo["diagnostic"]
+    reasons = pubgrub["reasons"]
+    if "hdf5~mpi requested explicitly" not in diagnostic or "root 0: hdf5~mpi" not in reasons:
+        return False
+    if "netcdf-fortran" in roots and "netcdf-fortran depends on netcdf-c" not in diagnostic:
+        return False
+
+    # PubGrub proves one contradiction. The adapter also checks all direct root pairs.
+    forced = pubgrub["direct_conflicts"]
+    conditional = pubgrub.get("conditional_conflicts", [])
+    if {roots[c["root"]] for c in forced} != {"netcdf-c+mpi", "h5bench"}.intersection(roots):
+        return False
+    if {roots[c["root"]] for c in conditional} != {"openpmd-api"}.intersection(roots):
+        return False
+    primary = False
+    for cause in forced + conditional:
+        i, requirement = cause["root"], cause["requires"]
+        consumer = roots[i].split("+")[0]
+        if (
+            cause["against"] != 0
+            or not requirement.startswith("hdf5")
+            or "+mpi" not in requirement
+        ):
+            return False
+        when = f" when {cause['when']}" if cause["when"] else ""
+        if f"{consumer} depends on {requirement}{when}" not in diagnostic:
+            return False
+        if (
+            cause in forced
+            and f"root {i}: {roots[i]}" in reasons
+            and any(
+                r.startswith(f"{consumer}@") and f"depends_on({requirement}){when}" in r
+                for r in reasons
+            )
+        ):
+            primary = True
+    return primary
+
+
+def agreement(case, clingo, pubgrub):
+    for status in ("timeout", "unsupported"):
+        if status in (clingo["status"], pubgrub["status"]):
+            return status
+    for field in ("roots", "settings", "spack", "recipes", "python", "arch"):
+        if clingo[field] != pubgrub[field]:
+            return "different inputs"
+    if case.startswith("serial-hdf5"):
+        if clingo["status"] == pubgrub["status"] == "unsat" and same_io_conflicts(clingo, pubgrub):
+            return "same conflict"
+        return "unexpected conflict result"
+    if case == "conflict":
+        if clingo["status"] == pubgrub["status"] == "unsat":
+            if "libiconv: '@1.14' conflicts with '%gcc@5:'" in clingo["diagnostic"] and any(
+                "libiconv@1.14" in r and "conflicts(@1.14) when %gcc@5:" in r
+                for r in pubgrub["reasons"]
+            ):
+                return "same conflict"
+        return "unexpected conflict result"
+    if clingo["status"] != "sat" or pubgrub["status"] != "sat":
+        return "unexpected verdict"
+    if clingo["root_hashes"] != pubgrub["root_hashes"]:
+        return "different roots"
+    graphs = [{h: n["edges"] for h, n in r["nodes"].items()} for r in (clingo, pubgrub)]
+    return "same DAG" if graphs[0] == graphs[1] else "different graphs"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--pairs", type=int, default=2, help="pairs per case (default: %(default)s)"
+    )
+    parser.add_argument("--case", action="append", choices=CASES)
+    args = parser.parse_args()
+    if args.pairs < 1:
+        parser.error("--pairs must be positive")
+    if os.environ.get("SPACK_ENV"):
+        parser.error("deactivate the Spack environment before benchmarking")
+    for case in args.case or CASES:
+        times = {engine: [] for engine in ENGINES}
+        for i in range(args.pairs):
+            order = ENGINES if i % 2 == 0 else ENGINES[::-1]
+            results = {engine: trial(engine, CASES[case]) for engine in order}
+            check = agreement(case, **results)
+            row = dict(case=case, pair=i + 1, order=order, agreement=check, **results)
+            print(json.dumps(row, sort_keys=True), flush=True)
+            if check not in ("same DAG", "same conflict"):
+                sys.exit(f"{case} pair {i + 1}: {check}; not comparable")
+            for engine in ENGINES:
+                times[engine].append(results[engine]["wall_s"])
+        print(case, check, file=sys.stderr)
+        for engine, samples in times.items():
+            print(
+                f"  {engine}: {statistics.median(samples):.3f} s median "
+                f"({min(samples):.3f}–{max(samples):.3f})",
+                file=sys.stderr,
+            )
+
+
+if __name__ == "__main__":
+    main()
