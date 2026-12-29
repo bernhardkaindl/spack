@@ -26,7 +26,7 @@ def solve(packages, *, measure=False, lazy_cycle_checks=False):
 
 @contextlib.contextmanager
 def maxsat_worker():
-    """Use one line per problem; the native worker creates a fresh solver for each."""
+    """Stream independent fixtures or the successive deltas of one live graph."""
     with subprocess.Popen(
         [str(BINARY), "--maxsat-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as proc:
@@ -41,6 +41,27 @@ def maxsat_worker():
                 proc.kill()
 
 
+def _delta(packages, sent):
+    """Domains and prices are immutable within a search. Edges are append-only."""
+    sizes = {}
+    additions: Dict[str, List[dict]] = {}
+    for key, domain in packages.items():
+        if key not in sent:
+            sizes[key] = len(domain)
+            sent[key] = [0] * len(domain)
+        offsets = sent[key]
+        if len(offsets) != len(domain):
+            raise ValueError(f"changed live domain {key}")
+        for i, candidate in enumerate(domain):
+            edges = candidate.get("requires", ())
+            if candidate["id"] != i or len(edges) < offsets[i]:
+                raise ValueError(f"non-monotonic live candidate {key} {i}")
+            if len(edges) > offsets[i]:
+                additions.setdefault(key, []).append({"id": i, "requires": edges[offsets[i] :]})
+                offsets[i] = len(edges)
+    return sizes, additions
+
+
 def maxsat(
     packages,
     objectives,
@@ -51,18 +72,31 @@ def maxsat(
     cardinality=False,
     worker=None,
     lazy_cycle_checks=False,
+    sent=None,
 ):
     """Send the original candidates and prices, not PubGrub's budget chains."""
+    sizes = None
+    graph = packages
+    if sent is not None:
+        if worker is None or not lazy_cycle_checks:
+            raise ValueError("live deltas require a persistent worker and lazy cycle checks")
+        sizes, graph = _delta(packages, sent)
     request = {
-        "fixture": {"packages": packages},
+        "fixture": {"packages": graph},
         "objectives": [
-            [(name, value, cost) for (name, value), cost in prices.items()]
+            [
+                (name, value, cost)
+                for (name, value), cost in prices.items()
+                if sizes is None or name in sizes
+            ]
             for prices in objectives
         ],
         "first_limit": first_limit,
         "shrink": shrink,
         "cardinality": cardinality,
     }
+    if sizes is not None:
+        request["new_domains"] = sizes
     if lazy_cycle_checks:
         request["fixture"]["lazy_cycle_checks"] = True
     result = _worker(request, "--maxsat", worker)

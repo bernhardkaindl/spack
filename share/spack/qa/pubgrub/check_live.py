@@ -50,6 +50,40 @@ class MockRecipes(unittest.TestCase):
         )
         return trial
 
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_live_deltas_match_fresh_snapshots(self):
+        encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
+        solve = functools.partial(encoding["maxsat"], lazy_cycle_checks=True)
+        packages = {
+            "root": [{"id": 0, "requires": [("app", [0, 1])]}],
+            "app": [{"id": 0, "requires": []}, {"id": 1}],
+            "tool": [{"id": 0}],
+        }
+        prices = [{("app", 1): 1}, {("app", 0): 2}]
+        sent = {}
+
+        def check():
+            cold = solve(packages, prices)
+            live = solve(packages, prices, worker=worker, sent=sent)
+            for key in ("status", "selected", "cost"):
+                self.assertEqual(live.get(key), cold.get(key))
+            return live
+
+        with encoding["maxsat_worker"]() as worker:
+            self.assertEqual(check()["cost"], (0, 2))
+            # A new parent for an old domain, plus a newly priced dependency.
+            packages["app"][0]["requires"].append(("tool", [0]))
+            packages["tool"][0]["requires"] = [("lib", [0])]
+            packages["lib"] = [{"id": 0}]
+            prices[1]["lib", 0] = 3
+            self.assertEqual(check()["cost"], (0, 5))
+            # A cut invalidates the earlier optimum, lowering its secondary cost.
+            packages["blocked"] = []
+            packages["app"][0]["requires"].append(("blocked", []))
+            self.assertEqual(check()["cost"], (1, 0))
+            packages["app"][1]["requires"] = [("blocked", [])]
+            self.assertEqual(check()["status"], "unsat")
+
     def test_inactive_mpi_and_version_preferences(self):
         result = self.compare(["hdf5~mpi", "python", "zlib"])
         self.assertNotIn("virtual:mpi", result["domains"])
@@ -287,6 +321,25 @@ class BuiltinRecipes(unittest.TestCase):
                     builds[Spec(node["spec"]).name] = spec.split()[0]
         self.assertEqual(builds["py-cython"], "py-wheel@0.48.0")
         self.assertEqual(builds["py-packaging"], "py-wheel@0.37.1")
+
+    def test_mandatory_build_conflict_respects_deprecation_policy(self):
+        for root in ("py-pytest", "py-pillow"):
+            trial = resolve(["m4", root], duplicates="none")
+            self.assertEqual(trial["status"], "unsat")
+            proof = trial["build_conflict"]
+            self.assertEqual(proof["root"], 1)
+            self.assertIn("0.37.1", proof["excluded"])
+            self.assertIn("version_deprecated", proof["deprecated"]["0.45.1"])
+            self.assertIn("py-packaging", str(proof["cycles"]))
+            self.assertNotIn("m4", trial["diagnostic"])
+        with spack.config.CONFIG.override(
+            "packages:py-wheel:deprecation:allow", [{"labels": ["version_deprecated"]}]
+        ):
+            trial = resolve(["py-pytest"], duplicates="none")
+            self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+            self.assertTrue(
+                any(n["spec"].startswith("py-wheel@0.45.1 ") for n in trial["nodes"].values())
+            )
 
     def test_static_netcdf_can_disable_conflicting_defaults(self):
         trial = resolve(["netcdf-c~shared"])

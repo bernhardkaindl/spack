@@ -4,7 +4,7 @@
 
 //! Incremental, core-guided optimization of the same offline DAGs as PubGrub.
 
-use super::{peak_rss_kib, Fixture};
+use super::{peak_rss_kib, Candidate, Fixture};
 use cadical::Solver;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,11 +17,67 @@ use std::time::Instant;
 struct Request {
     fixture: Fixture,
     objectives: Vec<Vec<(String, u32, u64)>>,
+    // Live frames declare only new dense domains. The fixture contains edge additions.
+    new_domains: Option<BTreeMap<String, u32>>,
     first_limit: Option<u64>,
     #[serde(default)]
     shrink: bool,
     #[serde(default)]
     cardinality: bool,
+}
+
+impl Request {
+    fn accumulate(mut self, previous: Option<Self>) -> Result<Self, String> {
+        let Some(sizes) = self.new_domains.take() else {
+            return Ok(self);
+        };
+        if !self.fixture.lazy_cycle_checks
+            || self.shrink
+            || self.cardinality
+            || self.first_limit.is_some()
+        {
+            return Err("unsupported live optimizer options".into());
+        }
+        let updates = std::mem::take(&mut self.fixture.packages);
+        for additions in &self.objectives {
+            if additions.iter().any(|(key, _, _)| !sizes.contains_key(key)) {
+                return Err("prices must accompany a new domain".into());
+            }
+        }
+        if let Some(mut old) = previous {
+            if old.objectives.len() != self.objectives.len() {
+                return Err("live objective levels changed".into());
+            }
+            for (prices, additions) in old.objectives.iter_mut().zip(self.objectives) {
+                prices.extend(additions);
+            }
+            self = old;
+        }
+        for (name, size) in sizes {
+            if self.fixture.packages.contains_key(&name) || size > 4096 {
+                return Err(format!("redefined or oversized live domain {name}"));
+            }
+            let domain = (0..size)
+                .map(|id| Candidate {
+                    id,
+                    requires: Vec::new(),
+                })
+                .collect();
+            self.fixture.packages.insert(name, domain);
+        }
+        for (name, changes) in updates {
+            for candidate in changes {
+                let parent = self
+                    .fixture
+                    .packages
+                    .get_mut(&name)
+                    .and_then(|domain| domain.get_mut(candidate.id as usize))
+                    .ok_or_else(|| format!("unknown parent {name} {}", candidate.id))?;
+                parent.requires.extend(candidate.requires);
+            }
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Default)]
@@ -274,8 +330,7 @@ impl Optimizer {
     }
 }
 
-fn solve(bytes: &[u8]) -> Result<Value, Box<dyn std::error::Error>> {
-    let request: Request = serde_json::from_slice(bytes)?;
+fn solve(request: &Request) -> Result<Value, Box<dyn std::error::Error>> {
     request.fixture.validate()?;
     if request.objectives.is_empty() {
         return Err("expected at least one objective".into());
@@ -284,7 +339,7 @@ fn solve(bytes: &[u8]) -> Result<Value, Box<dyn std::error::Error>> {
     let mut optimizer = Optimizer::default();
     let domains = optimizer.encode(&request.fixture);
     let setup = start.elapsed();
-    let mut result = optimizer.optimize(&request, &domains)?;
+    let mut result = optimizer.optimize(request, &domains)?;
     result["optimize_s"] = json!((start.elapsed() - setup).as_secs_f64());
     result["encode_s"] = json!(setup.as_secs_f64());
     result["sat_calls"] = json!(optimizer.solves);
@@ -303,16 +358,25 @@ pub(super) fn run(stream: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = io::stdin().lock();
     let mut bytes = Vec::new();
     if stream {
+        let mut previous = None;
         let mut output = io::stdout().lock();
         while input.read_until(b'\n', &mut bytes)? != 0 {
-            // Reuse the process, never clauses learned from another problem.
-            writeln!(output, "{}", solve(&bytes)?)?;
+            let frame: Request = serde_json::from_slice(&bytes)?;
+            let live = frame.new_domains.is_some();
+            let request = frame.accumulate(previous)?;
+            // New parents invalidate support clauses; optima can change at every level.
+            writeln!(output, "{}", solve(&request)?)?;
+            previous = live.then_some(request);
             output.flush()?;
             bytes.clear();
         }
     } else {
         input.read_to_end(&mut bytes)?;
-        println!("{}", solve(&bytes)?);
+        let request: Request = serde_json::from_slice(&bytes)?;
+        if request.new_domains.is_some() {
+            return Err("live deltas require --maxsat-stream".into());
+        }
+        println!("{}", solve(&request)?);
     }
     Ok(())
 }

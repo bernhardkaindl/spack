@@ -1,9 +1,9 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [P2 generic recipe domains and duplicate slots](#p2-generic-recipe-domains-and-duplicate-slots)
-reaches the 100-root HPC workload, including its two-version build-tool bootstrap
-and the serial-HDF5 conflict. This is a bounded QA experiment, not full policy
-parity. Only clingo is currently available through Spack.**
+**Status: [P2.1](#p21-build-conflicts-and-graph-deltas) matches the 100-root
+HPC graph with `minimal` duplicates and detects the serial-HDF5 and single-slot
+build conflicts. This is a bounded QA experiment, not full policy parity.
+Only clingo is currently available through Spack.**
 The live experiment targets one unified environment with a shared toolchain.
 The [default-switch performance plan](#performance-plan-for-the-default-solver)
 covers all three unification modes.
@@ -1819,15 +1819,99 @@ python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
     --case wheel-bootstrap > p2-hpc.jsonl
 ```
 
-**Remaining P2 work.** A separate `--duplicates none --size 100` probe
-without the HDF5 contradiction did not return a verdict within 115 s. A
-bounded diagnostic run showed repeated release expansions after cycle and
-sibling-conflict cuts. Do not count this as an unsatisfiable result or
-compare it to clingo's earlier 32.47 s deprecation failure. Next, propagate
-common build requirements and exclusions across releases before optimizing,
-then recheck that negative control. For the successful workload, reduce
-restart work and replace full snapshots with metadata deltas; preserve the
-lower-bound invariant when candidate IDs or costs change.
+### P2.1: build conflicts and graph deltas
+
+**Single-slot failure.** The P2 `--duplicates none --size 100` probe had no
+verdict after 115 s. The [adapter](../../../../share/spack/qa/pubgrub/live.py)
+now checks for two mandatory build dependencies of a root that cannot share
+one build environment. It uses the declared releases allowed by the requested
+range and deprecation policy, not optional variant defaults. A single
+unconditional build system can be assumed. A conflict must apply to the
+required tool range. Every sibling release must be disallowed by policy,
+excluded by that conflict or forced into a two-edge dependency cycle. A
+remaining alternative stops the proof. This check does not apply to `minimal`
+with multiple slots.
+
+In this checkout both permitted `py-pytest` releases require
+`py-setuptools@77:` and `py-wheel`. Setuptools `@71:` conflicts with wheel
+`@:0.42`. The policy rejects the declared wheel releases from `0.41.2`
+through `0.47.0`. Wheel `0.48.0` requires `py-packaging@24.0:`, which builds
+with wheel. No single slot works. The structured `build_conflict` records the
+root, releases, conflict guard, exclusions, deprecations and cycle paths.
+Clingo reported the rejected `py-wheel@=0.45.1`; the pair checker requires
+that diagnostic to match a version and label in the proof. Allowing
+`version_deprecated` for wheel makes standalone `py-pytest` solve with
+`0.45.1`. These are recipe-derived results, not package-specific solver rules.
+
+**Incremental graph, fresh optimization.** Batch competing root variant
+requests before restarting. When a candidate is rejected, share the rejection
+with other candidates proved to violate the same local conflict or a
+non-fixable deprecation. Do not generalize a compiler-dependent exclusion.
+The [Python encoder](../../../../share/spack/qa/pubgrub/encoding.py) sends
+each dense domain's size and prices once, then only appended requirements,
+including cycle and unification cuts on existing candidates. The
+[Rust worker](../../../../share/spack/qa/pubgrub/src/maxsat.rs) retains the
+graph, not the SAT state. New parents change support clauses and old optima
+can become infeasible. Rebuild both each round. A domain change discards
+the worker and all sender offsets before assigning new IDs. `maxsat-cold`
+remains the full-snapshot control.
+
+An exploratory implementation that retained SAT clauses and disabled old
+optimization bounds with assumptions matched the 100-root graph but spent
+about 79 s in native optimization alone. It was discarded, not included in
+the paired measurements. The [delta regression](../../../../share/spack/qa/pubgrub/check_live.py)
+compares each refinement with a cold solve, including a newly reachable
+tool, a changed optimum with a cheaper secondary cost and a final contradiction.
+
+#### P2.1 paired results
+
+Spack `896dda637b20` plus these changes, recipes `9bf2c8fb3753`, Linux
+Ubuntu 24.04 Zen 2, Python 3.12.3, clingo 5.5.0. Two fresh-process pairs
+per case, reversing order, `unify: true`, reuse and answer cache off.
+Seconds are medians. Compare within rows: clingo timings also changed
+between P2 and P2.1, so cross-run wall times do not isolate the changes.
+
+| Workload | Duplicates | clingo process | MaxSAT process | clingo API | MaxSAT API | Checked result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| HPC 10 | `minimal` | 24.474 | 3.179 | 23.835 | 2.655 | 101 nodes, 758 edges |
+| HPC 30 | `minimal` | 25.144 | 8.059 | 24.476 | 7.498 | 164 nodes, 1,243 edges |
+| HPC 100 | `minimal` | 35.408 | 18.293 | 34.702 | 17.724 | 395 nodes, 3,102 edges |
+| HPC 100, serial HDF5 | `minimal` | 39.816 | 1.279 | 39.069 | 0.750 | Two forcing and three conditional consumers |
+| HPC 100 | `none` | 29.800 | 1.638 | 29.083 | 1.062 | Single-slot build conflict and wheel deprecation |
+
+The successful 100-root process ranges were 35.059–35.758 s for clingo
+and 18.230–18.355 s for MaxSAT, about **48% less elapsed time** at the
+median. All successful trials matched clingo's ordered hashes and typed,
+virtual-labelled DAGs and retained the P2 prototype's objective vectors.
+Both failures are early Python proofs, not measurements of deep MaxSAT
+conflict search or equivalence to clingo's entire diagnostic procedure.
+
+| Prefix | Metadata (s) | Worker and transport (s) | Reconstruct and check (s) | Restarts | Rounds, total / last | IPC (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1.396 | 0.247 | 0.814 | 5 | 11 / 7 | 0.65 |
+| 30 | 3.580 | 2.479 | 1.239 | 8 | 59 / 35 | 2.65 |
+| 100 | 7.949 | 7.130 | 2.440 | 11 | 47 / 23 | 10.20 |
+
+At 100 roots the total fell from 69 to 47 rounds and from 97.85 to
+10.20 MB across all searches. `worker_s` measures parts of `rust_and_ipc`
+including abandoned searches: 0.151 s in Python JSON serialization, 1.228 s
+encoding SAT clauses and 3.895 s optimizing. The residual includes delta
+construction, transport, decoding, graph checks and restarts.
+
+Run the P2 build and tests above, then:
+
+```bash
+python3 "$qa/paired.py" --maxsat-only --pairs 2 --duplicates none \
+    --case hpc-100 > p21-none.jsonl
+python3 "$qa/paired.py" --maxsat-only --pairs 2 --duplicates minimal \
+    --case hpc-10 --case hpc-30 --case hpc-100 --case serial-hdf5-100 > p21-minimal.jsonl
+```
+
+**Next: P2.2.** Profile the repeated recipe and guard evaluations across
+domain restarts. Reduce them without dropping legal choices. Add a real
+conflict discovered only after expanding transitive dependencies, with
+a satisfiable control. Compare the proof and end-to-end wait with clingo;
+neither early failure above exercises that path.
 
 This is not a completeness proof. The demand-driven axes do not enumerate
 all multivalue unions or every alternative that might escape a transitive

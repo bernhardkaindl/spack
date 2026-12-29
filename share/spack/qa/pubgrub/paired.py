@@ -149,6 +149,23 @@ def agreement(case, clingo, pubgrub):
     for field in ("roots", "settings", "spack", "recipes", "python", "arch"):
         if clingo[field] != pubgrub[field]:
             return "different inputs"
+    if case == "hpc-100" and clingo["settings"]["duplicates:strategy"] == "none":
+        if clingo["status"] == pubgrub["status"] == "unsat":
+            proof = pubgrub.get("build_conflict", {})
+            sibling = proof.get("sibling")
+            if (
+                sibling
+                and proof.get("excluded")
+                and proof.get("cycles")
+                and any(
+                    "version_deprecated" in labels
+                    and f"'{sibling}@={version}': deprecated spec is not allowed"
+                    in clingo["diagnostic"]
+                    for version, labels in proof["deprecated"].items()
+                )
+            ):
+                return "same conflict"
+        return "unexpected build conflict result"
     if case.startswith("serial-hdf5"):
         if clingo["status"] == pubgrub["status"] == "unsat" and same_io_conflicts(clingo, pubgrub):
             return "same conflict"

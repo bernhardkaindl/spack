@@ -154,7 +154,7 @@ def active_conflicts(pkg, spec, compiled, recipes=None):
                 if recipes:
                     recipes.alternatives(pkg, when, constraint)
                 reason = f"{label(spec)} conflicts({constraint}) when {str(when) or 'always'}"
-                yield compiler, message or reason
+                yield compiler, message or reason, when, constraint
 
 
 def fixed_c_edges(template):
@@ -287,9 +287,135 @@ class RecipeDomains:
         self.matches_cache = {}
         self.rules_cache = {}
         self.cross_conflicts = {}
+        self.checked_builds = False
         self.policy = spack.deprecation.Policy.from_config(
             spack.context.default().config, repo=repo
         )
+
+    def permanent_deprecations(self, pkg):
+        for when, entries in pkg.deprecations.items():
+            if when.edges_to_dependencies():
+                continue
+            for entry in entries:
+                refused = self.policy.refused(pkg.name, entry)
+                if refused is not None and not spack.deprecation.can_be_fixed(refused.labels):
+                    yield when, refused.labels
+
+    def release_bounds(self, request):
+        """Overapproximate the request without assuming any optional variant defaults."""
+        if request.name in self.providers or not self.repo.exists(request.fullname):
+            return None
+        pkg = self.repo.get_pkg_class(request.fullname)
+        if pkg.fullname in ("builtin.gcc", "builtin.glibc") or not pkg.versions:
+            return None
+        possible = Spec(pkg.fullname)
+        if pkg.has_variant("build_system"):
+            definitions = pkg.variant_definitions("build_system")
+            if len(definitions) == 1:
+                when, variant = definitions[0]
+                if not str(when) and variant.values and len(variant.values) == 1:
+                    possible.variants.set(variant.make_default())
+        rejected = {}
+        allowed = []
+        deprecations = list(self.permanent_deprecations(pkg))
+        for version in pkg.versions:
+            if version not in request.versions:
+                continue
+            possible.versions = spack.version.VersionList([version])
+            for when, labels in deprecations:
+                if possible.satisfies(when):
+                    rejected[str(version)] = list(labels)
+            if str(version) not in rejected:
+                allowed.append(version)
+        possible.versions = spack.version.VersionList(allowed)
+        return pkg, possible, allowed, rejected
+
+    def forced_return(self, pkg, release):
+        """A necessary dependency that always requires this package closes a one-slot cycle."""
+        for when, deps in pkg.dependencies.items():
+            if not release.satisfies(when):
+                continue
+            for dep in deps.values():
+                if not dep.depflag & ~dt.TEST:
+                    continue
+                bounds = self.release_bounds(dep.spec)
+                if not bounds or not bounds[2]:
+                    continue
+                child, possible, _, _ = bounds
+                for guard, children in child.dependencies.items():
+                    back = children.get(pkg.name)
+                    if back and back.depflag & ~dt.TEST and possible.satisfies(guard):
+                        return f"{release} -> {dep.spec} -> {back.spec}"
+        return None
+
+    def exhausted_sibling(self, sibling, constraint):
+        target = self.release_bounds(sibling)
+        if not target:
+            return None
+        child, release, candidates, deprecated = target
+        excluded, cycles = [], []
+        for version in candidates:
+            release.versions = spack.version.VersionList([version])
+            if release.satisfies(constraint):
+                excluded.append(str(version))
+                continue
+            cycle = self.forced_return(child, release)
+            if not cycle:
+                return None
+            cycles.append(cycle)
+        return {
+            "sibling": str(sibling),
+            "conflict": str(constraint),
+            "excluded": excluded,
+            "deprecated": deprecated,
+            "cycles": cycles,
+        }
+
+    def sibling_exclusions(self, builds):
+        for tool in builds:
+            if tool.name in self.providers or not self.repo.exists(tool.fullname):
+                continue
+            source = self.repo.get_pkg_class(tool.fullname)
+            if source.fullname in ("builtin.gcc", "builtin.glibc"):
+                continue
+            for when, conflicts in source.conflicts.items():
+                if not tool.satisfies(when):
+                    continue
+                for constraint, _ in conflicts:
+                    for sibling in builds:
+                        if sibling.name == constraint.name and sibling.name != tool.name:
+                            yield tool, when, sibling, constraint
+
+    def build_conflict(self):
+        """Propagate mandatory sibling exclusions before optimizing individual releases."""
+        if self.checked_builds:
+            return None
+        self.checked_builds = True
+        for i, root in enumerate(self.roots):
+            bounds = self.release_bounds(root)
+            if not bounds or not bounds[2]:
+                continue
+            pkg, possible, versions, _ = bounds
+            builds = [
+                dep.spec
+                for when, deps in pkg.dependencies.items()
+                if possible.satisfies(when)
+                for dep in deps.values()
+                if dep.depflag & dt.BUILD
+            ]
+            if len(builds) < 2:
+                continue
+            for tool, when, sibling, constraint in self.sibling_exclusions(builds):
+                proof = self.exhausted_sibling(sibling, constraint)
+                if proof:
+                    return {
+                        "root": i,
+                        "releases": [str(v) for v in versions],
+                        "tool": str(tool),
+                        "when": str(when),
+                        **proof,
+                    }
+        return None
 
     def request(self, pkg, request):
         key = pkg.fullname
@@ -322,6 +448,7 @@ class RecipeDomains:
         if self.checked_roots:
             return
         incoming: Dict[str, list] = {}
+        alternatives = []
         preferred_roots = {}
         for root in self.roots:
             if self.repo.is_virtual_safe(root.fullname):
@@ -340,12 +467,19 @@ class RecipeDomains:
                         incoming.setdefault(dep.spec.name, []).append((pkg, when, dep.spec))
                         target = preferred_roots.get(dep.spec.name)
                         if target and not target[1].versions.satisfies(dep.spec.versions):
-                            self.alternatives(pkg, when)
+                            alternatives.append((pkg, when))
         for entries in incoming.values():
             for (p, w, a), (q, v, b) in itertools.combinations(entries, 2):
                 if p != q and not a.intersects(b):
-                    self.alternatives(p, w)
-                    self.alternatives(q, v)
+                    alternatives.extend(((p, w), (q, v)))
+        changed = False
+        for pkg, predicate in alternatives:
+            try:
+                self.alternatives(pkg, predicate)
+            except DomainChanged:
+                changed = True
+        if changed:
+            raise DomainChanged
         self.checked_roots = True
 
     def versions(self, pkg):
@@ -595,6 +729,7 @@ class Metadata:
         self.edges = {}
         self.root_conflicts = None
         self.root_proof = []
+        self.build_proof = None
         if self.repo.repos[0].namespace == "builtin":
             defaults = config.get("packages:all:providers", {})
             self.virtuals.update(
@@ -626,6 +761,7 @@ class Metadata:
         self.prefer = {}
         self.incomplete = set()
         self.rounds = 0
+        self.worker_s = {"dumps_s": 0.0, "encode_s": 0.0, "optimize_s": 0.0}
         self.expansion_s = 0.0
         self.ipc_bytes = 0
 
@@ -710,6 +846,15 @@ class Metadata:
             pkg.variant_definitions(name)[0][1].validate_or_raise(request.variants[name], pkg.name)
         return key
 
+    def reject_deprecated(self, key):
+        """One rejected release can expose a whole run of unavailable candidates."""
+        assert self.recipes is not None
+        pkg = self.packages[key]
+        for when, _ in self.recipes.permanent_deprecations(pkg):
+            for i, candidate in enumerate(self.domains[key]):
+                if candidate.satisfies(when):
+                    self.rejected[key, i] = f"{label(candidate)} deprecated when {when}"
+
     def active_rules(self, key, index):
         if key == "root":
             rules = [Rule(s, dt.NONE, f"root {i}: {s}") for i, s in enumerate(self.roots)]
@@ -728,6 +873,21 @@ class Metadata:
                     self.root_proof = [rules[cause["against"]].origin, rules[i].origin, origin]
                     self.rejected[key, index] = "; ".join(self.root_proof)
                     return []
+            if self.recipes and not self.limits:
+                proof = self.recipes.build_conflict()
+                if proof:
+                    self.build_proof = proof
+                    i = proof["root"]
+                    self.root_proof = [
+                        rules[i].origin,
+                        f"permitted releases {proof['releases']} build with "
+                        f"{proof['tool']} and {proof['sibling']}",
+                        f"{proof['tool']} conflicts({proof['conflict']}) when {proof['when']}",
+                        f"{proof['sibling']} deprecated releases: {list(proof['deprecated'])}",
+                        *(f"dependency cycle: {cycle}" for cycle in proof["cycles"]),
+                    ]
+                    self.rejected[key, index] = "; ".join(self.root_proof)
+                    return []
             return rules
         pkg = self.packages[key]
         spec = self.domains[key][index]
@@ -743,7 +903,7 @@ class Metadata:
                 if refused is not None:
                     if spack.deprecation.can_be_fixed(refused.labels):
                         raise Unsupported(f"{key}: patch-dependent deprecation for {when}")
-                    self.rejected[key, index] = f"{label(spec)} deprecated when {when}"
+                    self.reject_deprecated(key)
                     return []
         if self.recipes:
             for when, requirements in pkg.requirements.items():
@@ -782,8 +942,19 @@ class Metadata:
             self.recipes.exclude_conflicts(pkg, spec, rules)
         languages = [r for r in rules if r.spec.name in (*LANGUAGES, "fortran")]
         compiled = bool(languages) and key.startswith("builtin.")
-        for compiler, reason in active_conflicts(pkg, spec, compiled, self.recipes):
+        for compiler, reason, when, constraint in active_conflicts(
+            pkg, spec, compiled, self.recipes
+        ):
             if compiler is None:
+                # active_conflicts has already requested any Boolean escapes.
+                # Only this node-local predicate, not a compiler exclusion, generalizes.
+                if self.recipes:
+                    for i, candidate in enumerate(self.domains[key]):
+                        if candidate.satisfies(when) and candidate.satisfies(constraint):
+                            self.rejected[key, i] = (
+                                f"{label(candidate)} conflicts({constraint}) "
+                                f"when {str(when) or 'always'}"
+                            )
                 self.rejected[key, index] = reason
                 return []
             self.compiler_conflicts.setdefault((key, index), []).append((compiler, reason))
@@ -1269,6 +1440,7 @@ def exchange_snapshots(metadata, *, engine):
     guard_ties: Dict[Tuple[str, int], int] = {}
     pending = [("root", 0)]
     rounds: List[dict] = []
+    sent: Dict[str, List[int]] = {}
     session = encoding["maxsat_worker"]() if engine == "maxsat" else contextlib.nullcontext()
     with session as worker:
         while True:
@@ -1327,13 +1499,15 @@ def exchange_snapshots(metadata, *, engine):
                 if reply["unavailable"] is not None:
                     packages.setdefault("@rejected", [])
                     requires = [("@rejected", [])]
+                    for name, i in metadata.rejected:
+                        if name == key and i != index and "requires" not in packages[key][i]:
+                            packages[key][i]["requires"] = requires.copy()
                 packages[key][index].setdefault("requires", []).extend(requires)
                 metadata.incomplete.discard((key, index))
 
             if changed:
                 raise DomainChanged
-            # New domains may have new parents. Rebuild support clauses and
-            # objective bounds; only the process survives between rounds.
+            # A DomainChanged restart discards both the worker and its edge offsets.
             if engine == "pubgrub":
                 result = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
             else:
@@ -1342,7 +1516,10 @@ def exchange_snapshots(metadata, *, engine):
                     [*objectives, guard_ties] if metadata.recipes else objectives,
                     worker=worker,
                     lazy_cycle_checks=True,
+                    sent=sent if worker else None,
                 )
+                for field in metadata.worker_s:
+                    metadata.worker_s[field] += result[field]
             metadata.ipc_bytes += result["request_bytes"] + result["response_bytes"]
             metadata.rounds += 1
             if rounds and result["status"] == "optimal" and result["cost"] < rounds[-1]["cost"]:
@@ -1454,8 +1631,11 @@ def resolve(roots, providers=None, toolchain=None, *, engine="pubgrub", duplicat
                 metadata.expansion_s = previous.expansion_s
                 metadata.ipc_bytes = previous.ipc_bytes
                 metadata.rounds = previous.rounds
+                metadata.worker_s = previous.worker_s
                 metadata.root_conflicts = previous.root_conflicts
         result["total_rounds"] = metadata.rounds
+        if engine != "pubgrub":
+            result["worker_s"] = metadata.worker_s
         result["restarts"] = restarts
         result["cycle_cuts"] = sum(c.startswith("@cycle:") for c in metadata.cuts)
         result["unification_cuts"] = len(metadata.cuts) - result["cycle_cuts"]
@@ -1478,6 +1658,9 @@ def resolve(roots, providers=None, toolchain=None, *, engine="pubgrub", duplicat
                 result["reasons"] = metadata.root_proof
                 result["diagnostic"] = "; ".join(metadata.root_proof)
                 result["explanation_engine"] = "direct root contradiction"
+                if metadata.build_proof:
+                    result["build_conflict"] = metadata.build_proof
+                    result["explanation_engine"] = "mandatory build conflict"
             else:
                 result["reasons"] = metadata.explain(result["causes"])
             if metadata.recipes:
