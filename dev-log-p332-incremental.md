@@ -146,3 +146,22 @@ All 37 costs matched; conflict error cost 1000, diagnosis 0.992 / 1.088 s.
 SAT sizes were 54 nodes / 374 edges / 227 variants and 34 / 204 / 158.
 Assignment took 0.095-0.151 s on edits. This single pair supports the
 bounded path, not arbitrary edits. Larger uncached repetition is next.
+
+## 2026-12-31 - CLI route visibility and type checks
+
+* The existing `solve` command with `unify: false` calls one factory
+  instance repeatedly. This gives a usable CLI path for independent single
+  roots as well as the serial Python API for joint requests. Added route
+  labels to `--timers` and `--stats`; the factory QA also checks the exact
+  selected class. No change to default CLI output.
+* Verified the CLI on mocks with `bin/spack -m -c
+  concretizer:solver:clingo-incremental -c concretizer:unify:false -c
+  concretizer:concretization_cache:enable:false solve --timers --show
+  solutions 'hdf5+mpi' 'hdf5~mpi' 'hdf5+mpi'`: one ground, routes
+  `initial/reuse/reuse`, concrete `+mpi/~mpi/+mpi`. Cache and partial-round
+  tests passed (2/2), as did the separate factory identity test (1/1).
+  A cache hit with stored call 1 prints `cache`, not `reuse`.
+* CI-pinned mypy 2.3.1 (worktree-only install) found no issues in the five
+  changed Spack Python files with project config and silent imports. Ruff
+  lint and formatting passed. Deferred the heavy run while other solver
+  processes were active. The CLI example does not edit a shared environment.

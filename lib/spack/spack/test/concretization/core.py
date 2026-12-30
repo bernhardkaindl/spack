@@ -6078,7 +6078,7 @@ def test_incremental_reused_dependency(incremental_context, monkeypatch):
         _check_incremental_result(expected, result)
 
 
-def test_incremental_cache_and_rollback(incremental_context, tmp_path, monkeypatch):
+def test_incremental_cache_and_rollback(incremental_context, tmp_path, monkeypatch, capfd):
     asp = spack.solver.asp
     cache = {"enable": True, "url": str(tmp_path)}
     with incremental_context.config.override("concretizer:concretization_cache", cache):
@@ -6101,8 +6101,9 @@ def test_incremental_cache_and_rollback(incremental_context, tmp_path, monkeypat
         mixed = [Spec("hdf5~mpi"), Spec("fftw+mpi")]
         solver.solve(mixed)
         assert solver.route == "reuse"
-        result, timer, stats = solver.solve_with_stats(mixed)
+        result, timer, stats = solver.solve_with_stats(mixed, timers=True)
         assert solver.route == "cache" and "solve" not in timer.phases
+        assert "clingo-incremental: cache" in capfd.readouterr().out
         assert stats["summary"]["call"] == 1  # stored counter, not a second reuse
         assert result.specs[0].variants["mpi"].value is False
         stock = asp.Solver(context=incremental_context)

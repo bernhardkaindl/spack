@@ -218,6 +218,11 @@ class Solver:
         self.route, self.fallback_reason = "setup", None
         return asp.Solver(context=self.context, specs_factory=self._specs_factory)
 
+    def _report(self, options: Dict) -> None:
+        report = tty.msg if options.get("timers") or options.get("stats") else tty.debug
+        reason = f" ({self.fallback_reason})" if self.fallback_reason else ""
+        report(f"clingo-incremental: {self.route}{reason}")
+
     def solve(self, specs: Sequence[Spec], **kwargs) -> Result:
         return self.solve_with_stats(specs, **kwargs)[0]
 
@@ -235,11 +240,13 @@ class Solver:
             or getattr(compat.clingo(), "__version__", None) != "5.5.0"
         ):
             self.route, self.fallback_reason = "fresh", "requires legacy clingo 5.5.0"
-            tty.debug(f"clingo-incremental: {self.fallback_reason}")
-            result = solver.solve_with_stats(specs, **kwargs)
-            if solver.driver.control is None:
-                self.route = "cache"
-            return result
+            try:
+                result = solver.solve_with_stats(specs, **kwargs)
+                if solver.driver.control is None:
+                    self.route = "cache"
+                return result
+            finally:
+                self._report(kwargs)
 
         cache = _Cache(solver._conc_cache)
         driver = _Driver(cache, previous)
@@ -261,14 +268,14 @@ class Solver:
             raise
         finally:
             self.route, self.fallback_reason = driver.route, driver.fallback_reason
-            tty.debug(f"clingo-incremental: {self.route} {self.fallback_reason or ''}".rstrip())
+            self._report(kwargs)
 
     def solve_in_rounds(self, specs: Sequence[Spec], **kwargs) -> Iterator[Result]:
         self._session = None
         solver = self._new_solver()
         self.route, self.fallback_reason = "fresh", "when_possible"
-        tty.debug("clingo-incremental: using ordinary clingo for when_possible")
         for result in solver.solve_in_rounds(specs, **kwargs):
             self.route = "cache" if solver.driver.control is None else "fresh"
+            self._report(kwargs)
             yield result
             solver.driver.control = None

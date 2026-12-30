@@ -381,9 +381,14 @@ def main():
         for key, value in settings.items():
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{key}", value))
         if args.factory:
+            from spack.solver import incremental
+
             solver = spack.solver.create_solver(
                 context=spack.context.default(), specs_factory=factory
             )
+            expected = asp.Solver if args.factory == "clingo" else incremental.Solver
+            if type(solver) is not expected:
+                raise RuntimeError(f"expected {expected}, factory returned {type(solver)}")
             output = report["fresh" if args.factory == "clingo" else "shots"]
             previous_call = -1
             for case in cases + ([roots] if args.edit else []):
