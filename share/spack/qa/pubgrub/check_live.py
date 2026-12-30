@@ -515,10 +515,76 @@ class BuiltinRecipes(unittest.TestCase):
                 for spec in (artifact, external):
                     with patch.object(solver.selector, "reusable_specs", return_value=[spec]):
                         solver.solve_with_stats(inputs)
-                self.assertEqual(fallback.call_count, 4)
+                        with spack.config.CONFIG.override("concretizer:compiler_mixing", True):
+                            solver.solve_with_stats([Spec("m4 %llvm"), Spec("zlib-ng %gcc")])
+                self.assertEqual(fallback.call_count, 6)
             with patch.object(asp.Solver, "solve_in_rounds", return_value=iter(())) as fallback:
                 self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
                 fallback.assert_called_once()
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_unified_mixed_compilers(self):
+        externals = live.host_toolchain(spack.repo.PATH)
+        gcc = sorted({s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("cxx")})
+        clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
+        if not gcc or not clang:
+            self.skipTest("requires GCC and Clang")
+        cases = [
+            (True, [f"m4 %gcc@={gcc[-1]}", f"zlib-ng %c,cxx=llvm@={min(clang)}"]),
+            (["libsigsegv"], [f"m4 %llvm@={max(clang)}", f"libsigsegv %c=gcc@={gcc[0]}"]),
+            (["m4"], [f"m4 %gcc@={gcc[len(gcc) // 2]}", f"zlib-ng %llvm@={min(clang)}"]),
+            (["zlib-ng"], [f"m4 %llvm@={min(clang)}", f"zlib-ng %gcc@={gcc[-1]}"]),
+        ]
+        with spack.config.CONFIG.override("concretizer:duplicates:strategy", "minimal"):
+            for policy, requests in cases:
+                with self.subTest(requests=requests), spack.config.CONFIG.override(
+                    "concretizer:compiler_mixing", policy
+                ):
+                    m4, other = self.assert_compiler_parity(requests)
+                    self.assertNotEqual(m4["c"].name, other["c"].name)
+                    if policy == ["libsigsegv"]:
+                        self.assertEqual(m4["libsigsegv"].dag_hash(), other.dag_hash())
+                        self.assertEqual(m4["diffutils"]["c"].name, "gcc")
+                    if policy == ["m4"]:
+                        self.assertEqual(m4["libsigsegv"]["c"].dag_hash(), other["c"].dag_hash())
+                    if policy == ["zlib-ng"]:
+                        self.assertEqual(m4["libsigsegv"]["c"].dag_hash(), m4["c"].dag_hash())
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_mixed_compiler_guards(self):
+        externals = live.host_toolchain(spack.repo.PATH)
+        if not externals.get(live.CLANG) or not externals.get("builtin.gcc"):
+            self.skipTest("requires GCC and Clang")
+        requests = [Spec("m4 %llvm"), Spec("zlib-ng %gcc")]
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False):
+            for key, value in (
+                ("compiler_mixing", False),
+                ("compiler_mixing", []),
+                ("compiler_mixing", ["libsigsegv"]),
+                ("duplicates:strategy", "none"),
+                ("duplicates:max_dupes:cxx", 1),
+            ):
+                with self.subTest(key=key, value=value), spack.config.CONFIG.override(
+                    f"concretizer:{key}", value
+                ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                    solver = spack.solver.create_solver(context=spack.context.default())
+                    solver.solve_with_stats(requests)
+                    fallback.assert_called_once()
+                    self.assertEqual(fallback.call_args.args[0], requests)
+            with spack.config.CONFIG.override(
+                "concretizer:duplicates:strategy", "none"
+            ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                solver = spack.solver.create_solver(context=spack.context.default())
+                solver.solve_with_stats([Spec("m4 %llvm"), Spec("zlib-ng")])
+                fallback.assert_called_once()
+
+        gcc = sorted({s.version for s in externals["builtin.gcc"] if s.satisfies("cxx")})
+        if len(gcc) > 1:
+            # A single compiler slot per family cannot prove a conflict between two pins.
+            roots = [f"m4 %gcc@={gcc[0]}", f"zlib-ng %gcc@={gcc[-1]}"]
+            self.assertEqual(resolve(roots, duplicates="minimal")["status"], "unsupported")
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_compilers(self):

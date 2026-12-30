@@ -233,6 +233,14 @@ def compiler_version_ranks(compilers):
     return {v: i for i, v in enumerate(dict.fromkeys(ordered + versions))}
 
 
+def compiler_families(edges, languages=LANGUAGES):
+    return {
+        edge.spec.name
+        for edge in edges
+        if not edge.virtuals or set(languages).intersection(edge.virtuals)
+    }
+
+
 class GccRuntime:
     """Recognize the GCC recipe's runtime rules for a single shared compiler."""
 
@@ -478,6 +486,7 @@ class RecipeDomains:
         self.package_rules = cache.package_rules
         self.family_choices = {}
         self.families = {}
+        self.unmixed_family = None
         self.checked_roots = False
         self.costs = {}
         self.changed_variants = {}
@@ -1128,16 +1137,13 @@ class Metadata:
                 {name: choices[0] for name, choices in self.cache.virtual_providers.items()}
             )
             requested = {
-                key: {
-                    edge.spec.name
-                    for edge in edges
-                    if not edge.virtuals or set(LANGUAGES).intersection(edge.virtuals)
-                }
-                for key, edges in self.compiler_requests.items()
+                key: compiler_families(edges) for key, edges in self.compiler_requests.items()
             }
             families = set().union(*requested.values())
             if len(families) > 1 and not partial:
-                raise Unsupported("multiple C/C++ compiler families in one solve")
+                if any(len(choices) > 1 for choices in requested.values()):
+                    raise Unsupported("multiple C/C++ compiler families on a single package")
+                self.requires_fresh_builds = True
             # Prefer a family common to all clients, including clients that
             # could defer one of two competing requests to the next round.
             if self.compiler_exceptions is not None and len(families) == 1:
@@ -1199,14 +1205,13 @@ class Metadata:
         if language in LANGUAGES and (key, index) in self.recipes.families:
             return self.recipes.families[key, index]
         group = LANGUAGES if language in LANGUAGES else ("fortran",)
-        families = {
-            edge.spec.name
-            for edge in self.compiler_requests.get(key, ())
-            if not edge.virtuals or set(group).intersection(edge.virtuals)
-        }
+        families = compiler_families(self.compiler_requests.get(key, ()), group)
         if len(families) > 1:
             raise Unsupported(f"{key}: conflicting compiler families for {group}")
-        family = next(iter(families), self.virtuals.get(language))
+        default = self.virtuals.get(language)
+        if language in LANGUAGES and self.recipes.unmixed_family:
+            default = self.recipes.unmixed_family
+        family = next(iter(families), default)
         if family not in ("gcc", "llvm") or (language == "fortran" and family != "gcc"):
             raise Unsupported(f"{key}: unsupported {language} provider {family}")
         return family
@@ -1753,11 +1758,9 @@ class Metadata:
                     }
                 allowed = matching[rule.spec]
                 if key == "root" and child in self.compiler_requests:
-                    families = {
-                        e.spec.name
-                        for e in self.original_roots[position].edges_to_dependencies()
-                        if not e.virtuals or set(LANGUAGES).intersection(e.virtuals)
-                    }
+                    families = compiler_families(
+                        self.original_roots[position].edges_to_dependencies()
+                    )
                     allowed = {
                         i
                         for i in allowed
@@ -2002,23 +2005,61 @@ class Metadata:
             )
         return forced, conditional
 
-    def validate_compilers(self, roots):
-        """Only language virtuals on clients in the root link/run set count for unmixing."""
-        if self.compiler_exceptions is None:
-            return
-        compilers = {}
-        for node in spack.traverse.traverse_nodes(roots, deptype=("link", "run")):
-            if node.name in self.compiler_exceptions:
+    def unmix_clients(self, clients, selected):
+        """Refine the default only if the selected link/run clients need a different family."""
+        active = {}
+        pinned = set()
+        for slot, _ in clients.values():
+            if self.packages[slot].name in self.compiler_exceptions:
                 continue
+            index = selected[slot]
+            for rule in self.rules[slot, index]:
+                language = rule.spec.name
+                if language not in LANGUAGES:
+                    continue
+                family = self.compiler_for(slot, language, index)
+                active.setdefault(language, set()).add(family)
+                pinned.update(compiler_families(self.compiler_requests.get(slot, ())))
+        if all(len(families) == 1 for families in active.values()):
+            return
+        if len(pinned) != 1 or self.recipes.unmixed_family:
+            raise Unsupported("conflicting compiler families with compiler mixing disabled")
+        # Re-expand runtime edges and compiler conflicts once with the required default.
+        self.recipes.unmixed_family = pinned.pop()
+        self.recipes.rules_cache.clear()
+        raise DomainChanged
+
+    def validate_compilers(self, roots):
+        """Check virtual slot limits globally, but unmix only the root link/run set."""
+        if self.partial or (not self.compiler_requests and self.compiler_exceptions is None):
+            return
+        restricted = set()
+        if self.compiler_exceptions is not None:
+            restricted = {
+                node.dag_hash()
+                for node in spack.traverse.traverse_nodes(roots, deptype=("link", "run"))
+                if node.name not in self.compiler_exceptions
+            }
+        providers, compilers = {}, {}
+        for node in spack.traverse.traverse_nodes(roots):
             for edge in node.edges_to_dependencies(depflag=dt.BUILD):
                 for language in edge.virtuals:
                     if language not in COMPILER_WRAPPER_LANGUAGES:
                         continue
                     digest = edge.spec.dag_hash()
-                    if compilers.setdefault(language, digest) != digest:
+                    used = providers.setdefault(language, set())
+                    used.add(digest)
+                    if len(used) > self.limits.get(language, self.limits.get("default", 1)):
+                        raise Unsupported(f"not enough virtual compiler slots for {language}")
+                    if (
+                        node.dag_hash() in restricted
+                        and compilers.setdefault(language, digest) != digest
+                    ):
                         raise Unsupported(f"compiler mixing is disabled for {language}")
 
     def reconstruct(self, selected):
+        if self.requires_fresh_builds and CLANG in selected and "builtin.llvm" in selected:
+            raise Unsupported("compiler mixing policy with LLVM as both compiler and library")
         nodes: Dict[str, Spec] = {}
         visiting, reasons = set(), []
         if self.inventory:
@@ -2321,6 +2362,8 @@ def unification_problem(metadata, selected, nodes=None):
             )
         if not metadata.recipes:
             continue
+        if parent == "root" and metadata.compiler_exceptions is not None and nodes is None:
+            metadata.unmix_clients(seen, selected)
         for child, (slot, path) in seen.items():
             if metadata.domains[slot][selected[slot]].concrete:
                 continue
@@ -3182,7 +3225,9 @@ def solve_round(
                     metadata.root_conflicts = previous.root_conflicts
         result["total_rounds"] = metadata.rounds
         if result["status"] == "unsat" and (
-            metadata.requires_fresh_builds or CLANG in metadata.domains
+            metadata.requires_fresh_builds
+            or CLANG in metadata.domains
+            or len(metadata.compiler_requests) > 1
         ):
             raise Unsupported("restricted compiler choices cannot prove unsatisfiability")
         if engine != "pubgrub":
