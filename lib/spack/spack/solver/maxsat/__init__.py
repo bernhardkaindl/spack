@@ -139,7 +139,6 @@ class Solver(asp.Solver):
                 or node.concrete
                 or node.abstract_hash
                 or node.compiler_flags
-                or node.propagated_variants
                 or any(str(e.when) for e in node.edges_to_dependencies())
                 or any(isinstance(v, spack.version.GitVersion) for v in node.versions)
             ):

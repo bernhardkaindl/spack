@@ -66,20 +66,33 @@ class Rule(NamedTuple):
 def propagated_values(pkg, name, values, node=None):
     if not pkg.has_variant(name):
         return ()
-    for when, definition in pkg.variant_definitions(name):
-        if node is not None and not node.satisfies(when, deps=False):
-            continue
-        possible = definition.possible_values(when=node)
-        accepted = tuple(
-            v
-            for v in values
-            if (v in possible if possible is not None else definition.single_value_validator(v))
-        )
-        if accepted:
-            if not definition.multi and len(accepted) > 1:
-                raise Unsupported(f"{pkg.name}: multiple propagated values for {name}")
-            return accepted
-    return ()
+    definitions = pkg.variant_definitions(name)
+    when, definition = definitions[0]
+    if (
+        len(definitions) != 1
+        or when.edges_to_dependencies()
+        or definition.sticky
+        or definition.group_validator
+        or not definition.values
+        or not all(isinstance(v, (bool, str)) for v in definition.values)
+    ):
+        raise Unsupported(f"{pkg.name}: unsupported propagation for {name}")
+    if node is not None and not node.satisfies(when, deps=False):
+        return ()
+    accepted = tuple(v for v in values if v in definition.values)
+    if not definition.multi and len(accepted) > 1:
+        raise Unsupported(f"{pkg.name}: multiple propagated values for {name}")
+    return accepted
+
+
+def accepts_propagation(pkg, node, scope):
+    for name, values in scope.items():
+        accepted = propagated_values(pkg, name, values, node)
+        if accepted and (
+            name not in node.variants or set(node.variants[name].values) != set(accepted)
+        ):
+            return False
+    return True
 
 
 def local(spec):
@@ -1106,6 +1119,26 @@ class Metadata:
             self.scoped = any(scope != self.scopes[0] for scope in self.scopes)
             if not self.scoped:
                 self.propagated = self.scopes[0]
+            for root in self.roots:
+                if not root.propagated_variants:
+                    continue
+                if self.repo.is_virtual_safe(root.fullname):
+                    raise Unsupported(f"propagation from virtual root: {root}")
+                pkg = self.repo.get_pkg_class(root.fullname)
+                for name, value in root.propagated_variants.items():
+                    if (
+                        not value.values
+                        or ("none" in value.values and len(value.values) > 1)
+                        or name in spack.variant.RESERVED_NAMES
+                        or name in root.variants
+                    ):
+                        raise Unsupported(f"{root.name}: unsupported propagation for {name}")
+                    # Clingo also imposes the value locally if the source declares
+                    # the variant, even when its definition is conditional.
+                    if pkg.has_variant(name):
+                        if propagated_values(pkg, name, value.values) != value.values:
+                            raise Unsupported(f"{root.name}: invalid propagated {name}")
+                        root.variants.set(value.copy())
             for root in self.roots + self.original_roots:
                 root.propagated_variants.clear()
         for root in self.roots:
@@ -1168,7 +1201,16 @@ class Metadata:
                 for when, deps in pkg.dependencies.items():
                     if required.intersection(deps) and not when.edges_to_dependencies():
                         self.recipes.request(pkg, when)
-            self.recipes.propagated = {n: v for scope in self.scopes for n, v in scope.items()}
+            self.recipes.propagated = {}
+            for scope in self.scopes:
+                for name, values in scope.items():
+                    previous = self.recipes.propagated.setdefault(name, values)
+                    # Independent exact tests cannot express a union of values
+                    # where two multi-valued sources share a dependency.
+                    if previous != values and not (
+                        isinstance(previous[0], bool) and isinstance(values[0], bool)
+                    ):
+                        raise Unsupported(f"combining propagated values for {name}")
         self.providers = list(
             dict.fromkeys(providers if providers is not None else ["multi-provider-mpi"])
         )
@@ -1697,6 +1739,14 @@ class Metadata:
                     self.rejected[key, index] = f"{key}: requested compiler language not active"
                     rules = []
             for position, rule in enumerate(rules):
+                if self.recipes and self.recipes.propagated:
+                    # Explicit assignments can extend or override a propagated
+                    # value set. Exact scope checks could split a viable round.
+                    for name in rule.spec.variants.keys() & self.recipes.propagated.keys():
+                        if key == "root" and name in self.scopes[position]:
+                            continue
+                        if not isinstance(self.recipes.propagated[name][0], bool):
+                            raise Unsupported(f"{rule.spec.name}: explicit and propagated {name}")
                 if rule.spec.name == "c" and self.c_edges:
                     if (
                         str(rule.spec) != "c"
@@ -1854,13 +1904,7 @@ class Metadata:
         }
 
     def accepts(self, key, index, scope):
-        node = self.domains[key][index]
-        for name, values in scope.items():
-            if name in node.variants:
-                accepted = propagated_values(self.packages[key], name, values, node)
-                if accepted and set(node.variants[name].values) != set(accepted):
-                    return False
-        return True
+        return accepts_propagation(self.packages[key], self.domains[key][index], scope)
 
     def explain(self, causes):
         origins = []
@@ -1904,7 +1948,7 @@ class Metadata:
 
     def proven_root_conflict(self, reusable):
         """Follow only mandatory link/run edges, never a preferred candidate."""
-        if self.partial or self.root_pins or len(self.roots) < 2:
+        if self.partial or self.root_pins or any(self.scopes) or len(self.roots) < 2:
             return None
         targets: Dict[str, list] = {}
         for root in self.roots:
@@ -2087,16 +2131,21 @@ class Metadata:
             for i, scope in enumerate(self.scopes)
             if not self.partial or selected[f"@input:{i}"] == 0
         ]
+        imposed = {}
         for root, scope in zip(roots, scopes):
             if not scope:
                 continue
+            # Opposing Boolean sources can be split across partial rounds, but
+            # clingo also checks sources meeting at nodes without the variant.
+            if any(imposed.setdefault(n, v) != v for n, v in scope.items()):
+                raise Unsupported("opposing propagation sources in the same round")
             for node in root.traverse():
-                for name, values in scope.items():
-                    if name in node.variants:
-                        pkg = self.repo.get_pkg_class(node.fullname)
-                        accepted = propagated_values(pkg, name, values, node)
-                        if accepted and set(node.variants[name].values) != set(accepted):
-                            raise Unsupported(f"{node.name}: propagation mismatch for {name}")
+                try:
+                    pkg = self.repo.get_pkg_class(node.fullname)
+                except spack.repo.UnknownEntityError as exc:
+                    raise Unsupported(f"unknown propagation target: {node.fullname}") from exc
+                if not accepts_propagation(pkg, node, scope):
+                    raise Unsupported(f"{node.name}: propagation mismatch from {root.name}")
         for root, abstract in zip(roots, requests if self.partial else self.original_roots):
             if not root.satisfies(abstract):
                 raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")

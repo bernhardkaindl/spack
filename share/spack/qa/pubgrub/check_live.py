@@ -923,10 +923,112 @@ class BuiltinRecipes(unittest.TestCase):
                 ):
                     result, _, stats = solver.solve_with_stats(inputs[:1], tests=True)
                 self.assertIn(artifact.dag_hash(), stats["reused_hashes"])
+                self.assertIn(artifact["diffutils"].dag_hash(), stats["reused_hashes"])
                 self.assert_variant_parity(reused, result.specs)
                 with patch.object(asp.Solver, "solve_with_stats") as fallback:
                     solver.solve_with_stats(inputs[:1], tests=False)
                     fallback.assert_called_once()
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_propagation(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), spack.config.CONFIG.override(
+            "concretizer:concretization_cache:enable", False
+        ):
+            context = spack.context.default()
+            solver = spack.solver.create_solver(context=context)
+            for requests, tests in (
+                (["libpng~~shared", "gzip"], False),
+                (["libiconv libs==static", "m4"], False),
+                (["pcre2 libs==static"], True),
+            ):
+                with self.subTest(requests=requests, tests=tests):
+                    inputs = list(map(Spec, requests))
+                    expected = asp.Solver(context=context).solve(inputs, tests=tests).specs
+                    with patch.object(
+                        asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                    ):
+                        actual = solver.solve(inputs, tests=tests).specs
+                    self.assertEqual(inputs, list(map(Spec, requests)))
+                    self.assert_variant_parity(expected, actual)
+                    self.assertEqual(
+                        [s.dag_hash() for s in actual], [s.dag_hash() for s in expected]
+                    )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_reused_propagation(self):
+        # The propagated value reaches libiconv through pcre2's test-only diffutils.
+        artifact = reference(["libiconv libs:=static"], duplicates="minimal")[0]
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", True), spack.config.CONFIG.override(
+            "concretizer:concretization_cache:enable", False
+        ), patch("spack.solver.reuse._specs_from_store", return_value=list(artifact.traverse())):
+            context = spack.context.default()
+            inputs = [Spec("pcre2 libs==static")]
+            expected = asp.Solver(context=context).solve(inputs, tests=True).specs
+            solver = spack.solver.create_solver(context=context)
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                result, _, stats = solver.solve_with_stats(inputs, tests=True)
+            self.assertIn(artifact.dag_hash(), stats["reused_hashes"])
+            self.assert_variant_parity(expected, result.specs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_partial_propagation(self):
+        inputs = [Spec("m4++sigsegv"), Spec("m4~~sigsegv")]
+
+        def solve(solver):
+            rounds = list(solver.solve_in_rounds(inputs))
+            self.assertEqual([len(r.specs) for r in rounds], [1, 1])
+            by_input = {a: s for r in rounds for a, s in r.specs_by_input.items()}
+            return [by_input[s] for s in inputs]
+
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), spack.config.CONFIG.override(
+            "concretizer:concretization_cache:enable", False
+        ):
+            context = spack.context.default()
+            expected = solve(asp.Solver(context=context))
+            with patch.object(
+                asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+            ):
+                actual = solve(spack.solver.create_solver(context=context))
+            self.assert_variant_parity(expected, actual)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_propagation_retries(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), spack.config.CONFIG.override(
+            "concretizer:concretization_cache:enable", False
+        ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for requests in (
+                ["pcre2++shared"],  # Declared on the source but not active on Linux.
+                ["libiconv libs==invalid"],
+                ["libiconv libs==shared", "m4 libs==static"],
+                ["libpng~~shared", "zlib-ng++shared"],
+            ):
+                with self.subTest(requests=requests), patch.object(
+                    asp.Solver, "solve_with_stats"
+                ) as fallback:
+                    inputs = list(map(Spec, requests))
+                    self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                    self.assertEqual(fallback.call_args.args[0], list(map(Spec, requests)))
+
+            # Clingo combines these values in one round, whereas exact propagation
+            # alone would incorrectly defer one input and split libiconv.
+            inputs = [Spec("m4 libs==static"), Spec("libiconv libs=shared")]
+            clingo_rounds = asp.Solver(context=spack.context.default()).solve_in_rounds
+            with patch.object(asp.Solver, "solve_in_rounds", wraps=clingo_rounds) as retry:
+                (result,) = solver.solve_in_rounds(inputs)
+                retry.assert_called_once()
+            self.assertEqual(list(result.specs_by_input), inputs)
+            self.assertTrue(result.specs[1].satisfies("libs:=shared,static"))
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_boolean_propagation(self):
