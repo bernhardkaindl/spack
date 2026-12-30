@@ -10,6 +10,7 @@ import pathlib
 import runpy
 import sys
 import unittest
+from typing import Dict, List
 from unittest.mock import patch
 
 import spack.concretize
@@ -56,13 +57,13 @@ class MockRecipes(unittest.TestCase):
     def test_live_deltas_match_fresh_snapshots(self):
         encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
         solve = functools.partial(encoding["maxsat"], lazy_cycle_checks=True)
-        packages = {
+        packages: Dict[str, List[dict]] = {
             "root": [{"id": 0, "requires": [("app", [0, 1])]}],
             "app": [{"id": 0, "requires": []}, {"id": 1}],
             "tool": [{"id": 0}],
         }
-        prices = [{("app", 1): 1}, {("app", 0): 2}]
-        sent = {}
+        prices = [{("app", 1): 1}, {("app", 0): 1}, {("app", 0): 2}]
+        sent: Dict[str, List[int]] = {}
 
         def check():
             cold = solve(packages, prices)
@@ -72,19 +73,59 @@ class MockRecipes(unittest.TestCase):
             return live
 
         with encoding["maxsat_worker"]() as worker:
-            self.assertEqual(check()["cost"], (0, 2))
+            self.assertEqual(check()["cost"], (0, 1, 2))
             # A new parent for an old domain, plus a newly priced dependency.
             packages["app"][0]["requires"].append(("tool", [0]))
             packages["tool"][0]["requires"] = [("lib", [0])]
             packages["lib"] = [{"id": 0}]
-            prices[1]["lib", 0] = 3
-            self.assertEqual(check()["cost"], (0, 5))
+            prices[2]["lib", 0] = 3
+            result = check()
+            self.assertEqual(result["cost"], (0, 1, 5))
+            self.assertEqual(result["levels"][1]["retained"], 1)
             # A cut invalidates the earlier optimum, lowering its secondary cost.
             packages["blocked"] = []
             packages["app"][0]["requires"].append(("blocked", []))
-            self.assertEqual(check()["cost"], (1, 0))
+            self.assertEqual(check()["cost"], (1, 0, 0))
             packages["app"][1]["requires"] = [("blocked", [])]
             self.assertEqual(check()["status"], "unsat")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_replay_disjoint_cores_across_domain_changes(self):
+        encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
+        solve = functools.partial(encoding["maxsat"], lazy_cycle_checks=True)
+        roots = [("app", [0, 1]), ("shared", [0])]
+        packages: Dict[str, List[dict]] = {
+            "root": [{"id": 0, "requires": roots}],
+            "app": [{"id": 0, "requires": [("a", [0])]}, {"id": 1, "requires": [("b", [0])]}],
+            "a": [{"id": 0}],
+            "b": [{"id": 0}],
+            "shared": [{"id": 0}],
+        }
+        prices = [{("shared", 0): 1, ("a", 0): 1, ("b", 0): 1}, {("app", 1): 1}]
+        sent: Dict[str, List[int]] = {}
+
+        def check(cost, retained):
+            cold = solve(packages, prices)
+            trial = solve(packages, prices, worker=worker, sent=sent)
+            self.assertEqual(trial["selected"], cold["selected"])
+            self.assertEqual(trial["cost"], cold["cost"])
+            self.assertEqual(trial["cost"], (cost, 0))
+            self.assertEqual(trial["levels"][0]["retained"], retained)
+
+        with encoding["maxsat_worker"]() as worker:
+            check(2, 0)
+            # The old a-or-b core must still charge the second member when both are required.
+            roots.extend([("a", [0]), ("b", [0])])
+            check(3, 2)
+            # Replacing the domain invalidates a-or-b but not the shared dependency.
+            sent.clear()
+            del roots[2:]
+            packages["app"] = [{"id": 0}, {"id": 1}, {"id": 2}]
+            roots[0] = ("app", [0])
+            check(1, 1)
+            sent.clear()
+            del prices[0]["shared", 0]
+            check(0, 0)
 
     def test_inactive_mpi_and_version_preferences(self):
         result = self.compare(["hdf5~mpi", "python", "zlib"])

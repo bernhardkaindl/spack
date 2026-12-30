@@ -2080,11 +2080,48 @@ python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
 rm "$inventory"
 ```
 
-**Next: P3.2, reduce repeated optimization.** HPC 100 needed 49 rounds
-and 13 domain restarts. Profile which objectives and domain changes cause
-repeated work, then test retaining unaffected bounds and constraints
-against cold solves. Require unchanged decisions, graphs and conflict
-proofs. Repeat HPC 100 and the late conflict with all three local modes
-before widening the inventory sources. This checkpoint does not cover
+This checkpoint does not cover
 arbitrary externals, splicing, multiple runtime choices, full preference
 parity or independent root solves. Clingo remains the production solver.
+
+### P3.2: rechecking optimization bounds across domain changes
+
+**Profile first.** On the P3.1 checkpoint `b077759d4bba`, HPC 100 with
+local reuse needed 49 optimization rounds and 13 domain restarts. New
+variant requests included Kokkos, Umpire and Boost early, then separate
+Trilinos alternatives (`~amesos2`, `~ifpack2`, `~muelu`) late. Across
+all rounds the build-count objective alone cost 13,598 SAT calls and
+8.177 s out of 12.0 s optimizing. Root version preference was second
+at 1.974 s. Even two successive rounds with identical costs could each
+require over 600 SAT calls.
+
+**Keep proofs separate from guesses.** The [adapter](../../../../share/spack/qa/pubgrub/live.py)
+now holds one MaxSAT process for the whole solve. A new declaration of
+`root` replaces the accumulated graph and prices; ordinary frames still
+append deltas. The [worker](../../../../share/spack/qa/pubgrub/src/maxsat.rs)
+rebuilds the hard SAT encoding, including parent support. It retains only
+disjoint cores from unit-price objectives, expressed as sets of package
+keys and candidate IDs. These are proposals for the next round, **not**
+unconditional constraints. No previous SAT variable, fixed optimum or
+assumption is carried over. Weighted objectives and cores containing
+auxiliary penalties still use ordinary optimization.
+
+At each priority, after fixing the new higher-priority optima:
+
+1. Drop groups with missing candidates or prices. For each remaining group,
+   introduce a witness that implies all its members are false. Ask whether
+   **any** witness can hold, using a temporary assumption.
+2. A model disproves every group it leaves entirely false. Remove them
+   and retry, up to three batch probes total. If no proof is obtained,
+   discard the remaining proposals and optimize normally.
+3. An unsatisfiable probe proves every remaining group must pay at least
+   once. Reinstate each disjunction and charge one unit per disjoint group.
+   Use the existing relaxation to charge every additional selected member.
+   Optimize the residual problem; do not freeze a previous choice among ties.
+
+This also handles an unchanged candidate ID that now denotes a different
+variant. The [regressions](../../../../share/spack/qa/pubgrub/check_live.py)
+cover an invalidated lower-priority optimum, two paid members of one group,
+a domain replacement that preserves only one bound, and a removed price.
+Per-priority `levels` in the live record totals time, calls and revalidated
+units (`retained`) across all restarts, not just the last snapshot.

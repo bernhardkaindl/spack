@@ -8,7 +8,7 @@ use super::{peak_rss_kib, Candidate, Fixture};
 use cadical::Solver;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Read, Write};
 use std::time::Instant;
 
@@ -93,6 +93,9 @@ struct Optimizer {
 }
 
 type Domains<'a> = BTreeMap<&'a str, BTreeMap<u32, i32>>;
+// Per priority, disjoint cores over original unit-price candidates, never SAT variables.
+type Core = Vec<(String, u32)>;
+type History = Vec<Vec<Core>>;
 
 impl Optimizer {
     fn variable(&mut self) -> i32 {
@@ -232,7 +235,74 @@ impl Optimizer {
         out
     }
 
-    fn optimize(&mut self, input: &Request, domains: &Domains) -> Result<Value, String> {
+    // Prove a batch by asking whether ANY old core can now be entirely false.
+    // A changed domain, parent support or earlier optimum can invalidate even
+    // a core whose own prices and candidate IDs have not changed.
+    fn replay(
+        &mut self,
+        history: &mut Vec<Core>,
+        domains: &Domains,
+        originals: &HashMap<i32, (&String, &u32)>,
+        penalties: &mut Vec<(i32, u64)>,
+    ) -> Result<u64, String> {
+        let mut pending = Vec::new();
+        for core in std::mem::take(history) {
+            let lits: Option<Vec<_>> = core
+                .iter()
+                .map(|(name, id)| {
+                    let lit = domains.get(name.as_str())?.get(id)?;
+                    originals.contains_key(lit).then_some(*lit)
+                })
+                .collect();
+            if let Some(lits) = lits {
+                let witness = self.variable();
+                for &lit in &lits {
+                    self.sat.add_clause([-witness, -lit]);
+                }
+                pending.push((core, lits, witness));
+            }
+        }
+        // Bound the overhead when a restart invalidates many cores.
+        for _ in 0..3 {
+            if pending.is_empty() {
+                break;
+            }
+            let check = self.variable();
+            self.sat
+                .add_clause(std::iter::once(-check).chain(pending.iter().map(|p| p.2)));
+            self.solves += 1;
+            if !self
+                .sat
+                .solve_with([check])
+                .ok_or("interrupted core replay")?
+            {
+                self.sat.add_clause([-check]);
+                let mut paid = vec![false; self.variables as usize + 1];
+                for (_, lits, _) in &pending {
+                    for &lit in lits {
+                        paid[lit as usize] = true;
+                    }
+                }
+                penalties.retain(|&(lit, _)| !paid[lit as usize]);
+                for (core, lits, _) in pending {
+                    self.relax(&lits, 1, penalties);
+                    history.push(core);
+                }
+                return Ok(history.len() as u64);
+            }
+            pending
+                .retain(|(_, lits, _)| lits.iter().any(|&lit| self.sat.value(lit) == Some(true)));
+            self.sat.add_clause([-check]);
+        }
+        Ok(0)
+    }
+
+    fn optimize(
+        &mut self,
+        input: &Request,
+        domains: &Domains,
+        mut history: Option<&mut History>,
+    ) -> Result<Value, String> {
         let mut costs = Vec::new();
         for (level, prices) in input.objectives.iter().enumerate() {
             let start = Instant::now();
@@ -241,6 +311,8 @@ impl Optimizer {
             let cores = self.cores;
             let mut next = BTreeMap::new();
             let mut penalties = Vec::new();
+            let mut originals = HashMap::new();
+            let unit = history.is_some() && prices.iter().all(|p| p.2 == 1);
             for (name, id, weight) in prices {
                 let lit = domains
                     .get(name.as_str())
@@ -249,8 +321,22 @@ impl Optimizer {
                 if *weight > 0 {
                     penalties.push((*lit, *weight));
                 }
+                if unit {
+                    originals.insert(*lit, (name, id));
+                }
             }
             let mut lower = 0u64;
+            let mut saved = Vec::new();
+            if let Some(levels) = history.as_mut() {
+                let old = std::mem::take(&mut levels[level]);
+                if unit && originals.len() == penalties.len() {
+                    saved = old;
+                    lower = self.replay(&mut saved, domains, &originals, &mut penalties)?;
+                } else {
+                    originals.clear();
+                }
+            }
+            let retained = lower;
             let failure = loop {
                 self.solves += 1;
                 let assumptions = penalties.iter().map(|&(lit, _)| -lit);
@@ -295,6 +381,16 @@ impl Optimizer {
                     }
                 }
                 penalties.retain(|&(_, cost)| cost > 0);
+                if core.iter().all(|lit| originals.contains_key(lit)) {
+                    saved.push(
+                        core.iter()
+                            .map(|lit| {
+                                let (name, id) = originals[lit];
+                                (name.clone(), *id)
+                            })
+                            .collect(),
+                    );
+                }
                 if input.cardinality && core.len() > 1 {
                     self.sat.add_clause(core.iter().copied());
                     let bounds = self.totalizer(&core);
@@ -308,7 +404,11 @@ impl Optimizer {
                     self.relax(&core, weight, &mut penalties);
                 }
             };
+            if let Some(levels) = history.as_mut() {
+                levels[level] = saved;
+            }
             self.levels.push(json!({
+                "retained": retained,
                 "seconds": start.elapsed().as_secs_f64(),
                 "calls": self.solves - calls,
                 "shrink_probes": self.probes - probes,
@@ -330,7 +430,10 @@ impl Optimizer {
     }
 }
 
-fn solve(request: &Request) -> Result<Value, Box<dyn std::error::Error>> {
+fn solve(
+    request: &Request,
+    history: Option<&mut History>,
+) -> Result<Value, Box<dyn std::error::Error>> {
     request.fixture.validate()?;
     if request.objectives.is_empty() {
         return Err("expected at least one objective".into());
@@ -339,7 +442,7 @@ fn solve(request: &Request) -> Result<Value, Box<dyn std::error::Error>> {
     let mut optimizer = Optimizer::default();
     let domains = optimizer.encode(&request.fixture);
     let setup = start.elapsed();
-    let mut result = optimizer.optimize(request, &domains)?;
+    let mut result = optimizer.optimize(request, &domains, history)?;
     result["optimize_s"] = json!((start.elapsed() - setup).as_secs_f64());
     result["encode_s"] = json!(setup.as_secs_f64());
     result["sat_calls"] = json!(optimizer.solves);
@@ -359,13 +462,25 @@ pub(super) fn run(stream: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     if stream {
         let mut previous = None;
+        let mut history = History::new();
         let mut output = io::stdout().lock();
         while input.read_until(b'\n', &mut bytes)? != 0 {
             let frame: Request = serde_json::from_slice(&bytes)?;
             let live = frame.new_domains.is_some();
+            // A full declaration including root starts a new domain epoch.
+            if frame
+                .new_domains
+                .as_ref()
+                .is_some_and(|sizes| sizes.contains_key("root"))
+            {
+                previous = None;
+            }
             let request = frame.accumulate(previous)?;
-            // New parents invalidate support clauses; optima can change at every level.
-            writeln!(output, "{}", solve(&request)?)?;
+            if !live || history.len() != request.objectives.len() {
+                history.clear();
+                history.resize_with(request.objectives.len(), Vec::new);
+            }
+            writeln!(output, "{}", solve(&request, live.then_some(&mut history))?)?;
             previous = live.then_some(request);
             output.flush()?;
             bytes.clear();
@@ -376,7 +491,7 @@ pub(super) fn run(stream: bool) -> Result<(), Box<dyn std::error::Error>> {
         if request.new_domains.is_some() {
             return Err("live deltas require --maxsat-stream".into());
         }
-        println!("{}", solve(&request)?);
+        println!("{}", solve(&request, None)?);
     }
     Ok(())
 }

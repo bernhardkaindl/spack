@@ -808,6 +808,7 @@ class Metadata:
         self.incomplete = set()
         self.rounds = 0
         self.worker_s = {"dumps_s": 0.0, "encode_s": 0.0, "optimize_s": 0.0}
+        self.levels: List[dict] = []
         self.expansion_s = 0.0
         self.ipc_bytes = 0
 
@@ -1587,9 +1588,8 @@ def cut_unification(metadata, packages, selected):
     return True
 
 
-def exchange_snapshots(metadata, *, engine):
+def exchange_snapshots(metadata, *, engine, encoding, worker):
     """Optimize a lower bound, then reveal the selected candidates' missing edges."""
-    encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
     packages: Dict[str, List[dict]] = {"root": [{"id": 0}]}
     objectives: List[Dict[Tuple[str, int], int]] = [
         dict() for _ in range(4 if metadata.recipes else 1)
@@ -1606,156 +1606,158 @@ def exchange_snapshots(metadata, *, engine):
     pending = [("root", 0)]
     rounds: List[dict] = []
     sent: Dict[str, List[int]] = {}
-    session = encoding["maxsat_worker"]() if engine == "maxsat" else contextlib.nullcontext()
-    with session as worker:
-        while True:
-            changed = False
-            for key, index in pending:
-                start = time.perf_counter()
-                try:
-                    reply = metadata.expand(key, index)
-                except DomainChanged:
-                    # Collect other new requests in this frontier before restarting.
-                    changed = True
-                    continue
-                finally:
-                    metadata.expansion_s += time.perf_counter() - start
-                for child, ids in reply["domains"].items():
-                    packages[child] = [{"id": i} for i in ids]
-                    if metadata.recipes:
-                        # After a restart, replay previously learned rules on unchanged
-                        # domains in this frontier, not in another sequence of solves.
-                        cached = metadata.recipes.rules_cache.get(child, {})
-                        pending.extend((child, i) for i in cached)
-                    # All proxy edges are known. Revealing them together avoids a
-                    # zero-cost trial for each otherwise unexpanded provider or slot.
-                    if child == MPI:
-                        for entry, (provider, candidate) in zip(packages[child], metadata.proxies):
-                            entry["requires"] = [(provider, [candidate])]
-                    elif child.startswith("@compiler:"):
-                        for entry in packages[child]:
-                            choice = metadata.choices.get((child, entry["id"]))
-                            entry["requires"] = [(choice[0], sorted(choice[1]))] if choice else []
-                    elif child.startswith("@route:"):
-                        for entry in packages[child]:
-                            slot, allowed = metadata.choices[child, entry["id"]]
-                            entry["requires"] = [(slot, sorted(allowed))]
-                            penalty, number = metadata.route_costs[child, entry["id"]]
-                            if penalty:
-                                objectives[-2][child, entry["id"]] = penalty
-                            if number:
-                                objectives[-1][child, entry["id"]] = number
-                    elif metadata.inventory and child == "builtin.gcc":
-                        compiler_ties.update({(child, i): i for i in ids if i})
-                    else:
-                        pkg = metadata.packages[child]
-                        if metadata.recipes and pkg.fullname in metadata.recipes.costs:
-                            root = child not in metadata.slots and pkg.name in root_names
-                            level = 0 if root else 2
-                            costs = metadata.recipes.costs[pkg.fullname]
-                            for i, (rank, changes) in enumerate(costs):
-                                if rank:
-                                    objectives[level][child, i] = rank
-                                if changes:
-                                    objectives[level + 1][child, i] = changes
-                                n = sum(metadata.recipes.guards[pkg.fullname, i].values())
-                                if n:
-                                    guard_ties[child, i] = n
-                            if metadata.inventory:
-                                builds.update({(child, i): 1 for i in range(len(costs))})
-                                for i, spec in enumerate(
-                                    metadata.inventory.get(pkg.fullname, ()), len(costs)
-                                ):
-                                    rank, changes = metadata.recipes.installed_cost(pkg, spec)
-                                    if rank:
-                                        installed[level][child, i] = rank
-                                    if changes:
-                                        installed[level + 1][child, i] = changes
-                        else:
-                            objectives[0].update({(child, i): i for i in ids if i})
-                        if child in metadata.slots:
-                            objectives[-3].update({(child, i): 1 for i in ids})
-                requires = reply["requires"]
-                if (key, index) in builds:
-                    requires.append(("@building", [1]))
-                if reply["unavailable"] is not None:
-                    packages.setdefault("@rejected", [])
-                    requires = [("@rejected", [])]
-                    for name, i in metadata.rejected:
-                        if name == key and i != index and "requires" not in packages[key][i]:
-                            packages[key][i]["requires"] = requires.copy()
-                packages[key][index].setdefault("requires", []).extend(requires)
-                metadata.incomplete.discard((key, index))
-
-            if changed:
-                raise DomainChanged
-            # A DomainChanged restart discards both the worker and its edge offsets.
-            if engine == "pubgrub":
-                result = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
-            else:
-                prices = objectives
-                if metadata.inventory:
-                    prices = [
-                        *objectives[:4],
-                        builds,
-                        *objectives[4:],
-                        *installed[:2],
-                        metadata.compiler_prices,
-                        *installed[2:],
-                        compiler_ties,
-                    ]
-                result = encoding["maxsat"](
-                    packages,
-                    [*prices, guard_ties] if metadata.recipes else prices,
-                    worker=worker,
-                    lazy_cycle_checks=True,
-                    sent=sent if worker else None,
-                )
-                for field in metadata.worker_s:
-                    metadata.worker_s[field] += result[field]
-            metadata.ipc_bytes += result["request_bytes"] + result["response_bytes"]
-            metadata.rounds += 1
-            if rounds and result["status"] == "optimal" and result["cost"] < rounds[-1]["cost"]:
-                raise RuntimeError("relaxed optimum decreased after adding dependencies")
-            rounds.append(
-                {
-                    "expanded": len(pending),
-                    "cost": result.get("cost"),
-                    "sat_calls": result.get("sat_calls"),
-                    "optimize_s": result.get("optimize_s"),
-                    "peak_rss_kib": result["peak_rss_kib"],
-                }
-            )
-            if result["status"] == "unsat":
-                # Independently verify the relaxed contradiction and recover
-                # rule origins using PubGrub's existing derivation reporter.
-                proof = result
-                if engine != "pubgrub":
-                    replay = time.perf_counter()
-                    proof = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
-                    metadata.worker_s["replay_s"] = time.perf_counter() - replay
-                    if proof["status"] != "unsat":
-                        raise RuntimeError("PubGrub did not confirm the MaxSAT conflict")
-                    metadata.ipc_bytes += proof["request_bytes"] + proof["response_bytes"]
-                return {
-                    "status": "unsat",
-                    "diagnostic": proof["diagnostic"],
-                    "causes": proof["causes"],
-                    "expanded": metadata.requests,
-                    "rounds": rounds,
-                    "explanation_engine": "pubgrub",
-                }
-            selected = result["selected"]
-            if cut_cycle(metadata, packages, selected):
-                pending = []
+    while True:
+        changed = False
+        for key, index in pending:
+            start = time.perf_counter()
+            try:
+                reply = metadata.expand(key, index)
+            except DomainChanged:
+                # Collect other new requests in this frontier before restarting.
+                changed = True
                 continue
-            pending = [
-                (key, index)
-                for key, index in selected.items()
-                if "requires" not in packages[key][index] or (key, index) in metadata.incomplete
-            ]
-            if not pending and not cut_unification(metadata, packages, selected):
-                break
+            finally:
+                metadata.expansion_s += time.perf_counter() - start
+            for child, ids in reply["domains"].items():
+                packages[child] = [{"id": i} for i in ids]
+                if metadata.recipes:
+                    # After a restart, replay previously learned rules on unchanged
+                    # domains in this frontier, not in another sequence of solves.
+                    cached = metadata.recipes.rules_cache.get(child, {})
+                    pending.extend((child, i) for i in cached)
+                # All proxy edges are known. Revealing them together avoids a
+                # zero-cost trial for each otherwise unexpanded provider or slot.
+                if child == MPI:
+                    for entry, (provider, candidate) in zip(packages[child], metadata.proxies):
+                        entry["requires"] = [(provider, [candidate])]
+                elif child.startswith("@compiler:"):
+                    for entry in packages[child]:
+                        choice = metadata.choices.get((child, entry["id"]))
+                        entry["requires"] = [(choice[0], sorted(choice[1]))] if choice else []
+                elif child.startswith("@route:"):
+                    for entry in packages[child]:
+                        slot, allowed = metadata.choices[child, entry["id"]]
+                        entry["requires"] = [(slot, sorted(allowed))]
+                        penalty, number = metadata.route_costs[child, entry["id"]]
+                        if penalty:
+                            objectives[-2][child, entry["id"]] = penalty
+                        if number:
+                            objectives[-1][child, entry["id"]] = number
+                elif metadata.inventory and child == "builtin.gcc":
+                    compiler_ties.update({(child, i): i for i in ids if i})
+                else:
+                    pkg = metadata.packages[child]
+                    if metadata.recipes and pkg.fullname in metadata.recipes.costs:
+                        root = child not in metadata.slots and pkg.name in root_names
+                        level = 0 if root else 2
+                        costs = metadata.recipes.costs[pkg.fullname]
+                        for i, (rank, changes) in enumerate(costs):
+                            if rank:
+                                objectives[level][child, i] = rank
+                            if changes:
+                                objectives[level + 1][child, i] = changes
+                            n = sum(metadata.recipes.guards[pkg.fullname, i].values())
+                            if n:
+                                guard_ties[child, i] = n
+                        if metadata.inventory:
+                            builds.update({(child, i): 1 for i in range(len(costs))})
+                            for i, spec in enumerate(
+                                metadata.inventory.get(pkg.fullname, ()), len(costs)
+                            ):
+                                rank, changes = metadata.recipes.installed_cost(pkg, spec)
+                                if rank:
+                                    installed[level][child, i] = rank
+                                if changes:
+                                    installed[level + 1][child, i] = changes
+                    else:
+                        objectives[0].update({(child, i): i for i in ids if i})
+                    if child in metadata.slots:
+                        objectives[-3].update({(child, i): 1 for i in ids})
+            requires = reply["requires"]
+            if (key, index) in builds:
+                requires.append(("@building", [1]))
+            if reply["unavailable"] is not None:
+                packages.setdefault("@rejected", [])
+                requires = [("@rejected", [])]
+                for name, i in metadata.rejected:
+                    if name == key and i != index and "requires" not in packages[key][i]:
+                        packages[key][i]["requires"] = requires.copy()
+            packages[key][index].setdefault("requires", []).extend(requires)
+            metadata.incomplete.discard((key, index))
+
+        if changed:
+            raise DomainChanged
+        if engine == "pubgrub":
+            result = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
+        else:
+            prices = objectives
+            if metadata.inventory:
+                prices = [
+                    *objectives[:4],
+                    builds,
+                    *objectives[4:],
+                    *installed[:2],
+                    metadata.compiler_prices,
+                    *installed[2:],
+                    compiler_ties,
+                ]
+            result = encoding["maxsat"](
+                packages,
+                [*prices, guard_ties] if metadata.recipes else prices,
+                worker=worker,
+                lazy_cycle_checks=True,
+                sent=sent if worker else None,
+            )
+            for field in metadata.worker_s:
+                metadata.worker_s[field] += result[field]
+            for i, level in enumerate(result["levels"]):
+                if len(metadata.levels) == i:
+                    metadata.levels.append({"seconds": 0.0, "calls": 0, "retained": 0})
+                for field in metadata.levels[i]:
+                    metadata.levels[i][field] += level[field]
+        metadata.ipc_bytes += result["request_bytes"] + result["response_bytes"]
+        metadata.rounds += 1
+        if rounds and result["status"] == "optimal" and result["cost"] < rounds[-1]["cost"]:
+            raise RuntimeError("relaxed optimum decreased after adding dependencies")
+        rounds.append(
+            {
+                "expanded": len(pending),
+                "cost": result.get("cost"),
+                "sat_calls": result.get("sat_calls"),
+                "optimize_s": result.get("optimize_s"),
+                "peak_rss_kib": result["peak_rss_kib"],
+            }
+        )
+        if result["status"] == "unsat":
+            # Independently verify the relaxed contradiction and recover
+            # rule origins using PubGrub's existing derivation reporter.
+            proof = result
+            if engine != "pubgrub":
+                replay = time.perf_counter()
+                proof = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
+                metadata.worker_s["replay_s"] = time.perf_counter() - replay
+                if proof["status"] != "unsat":
+                    raise RuntimeError("PubGrub did not confirm the MaxSAT conflict")
+                metadata.ipc_bytes += proof["request_bytes"] + proof["response_bytes"]
+            return {
+                "status": "unsat",
+                "diagnostic": proof["diagnostic"],
+                "causes": proof["causes"],
+                "expanded": metadata.requests,
+                "rounds": rounds,
+                "explanation_engine": "pubgrub",
+            }
+        selected = result["selected"]
+        if cut_cycle(metadata, packages, selected):
+            pending = []
+            continue
+        pending = [
+            (key, index)
+            for key, index in selected.items()
+            if "requires" not in packages[key][index] or (key, index) in metadata.incomplete
+        ]
+        if not pending and not cut_unification(metadata, packages, selected):
+            break
     return {
         "status": "sat",
         "selected": selected,
@@ -1778,6 +1780,7 @@ def resolve(
 ):
     start = time.perf_counter()
     metadata = None
+    session = contextlib.ExitStack()
     try:
         metadata = Metadata(roots, providers, toolchain)
         if duplicates == "minimal":
@@ -1796,6 +1799,8 @@ def resolve(
         ready = time.perf_counter()
         restarts = 0
         stream = engine == "pubgrub" and not metadata.limits
+        encoding = None
+        worker = None
         while True:
             try:
                 if stream:
@@ -1828,7 +1833,15 @@ def resolve(
                                 metadata.ipc_bytes += trial.ipc_bytes
                                 metadata.expansion_s += trial.expansion_s
                 elif engine in ("pubgrub", "maxsat", "maxsat-cold"):
-                    result = exchange_snapshots(metadata, engine=engine)
+                    if encoding is None:
+                        encoding = runpy.run_path(
+                            str(pathlib.Path(__file__).with_name("encoding.py"))
+                        )
+                        if engine == "maxsat":
+                            worker = session.enter_context(encoding["maxsat_worker"]())
+                    result = exchange_snapshots(
+                        metadata, engine=engine, encoding=encoding, worker=worker
+                    )
                 else:
                     raise ValueError(f"unknown live engine: {engine}")
                 break
@@ -1844,10 +1857,12 @@ def resolve(
                 metadata.ipc_bytes = previous.ipc_bytes
                 metadata.rounds = previous.rounds
                 metadata.worker_s = previous.worker_s
+                metadata.levels = previous.levels
                 metadata.root_conflicts = previous.root_conflicts
         result["total_rounds"] = metadata.rounds
         if engine != "pubgrub":
             result["worker_s"] = metadata.worker_s
+            result["levels"] = metadata.levels
         result["restarts"] = restarts
         result["cycle_cuts"] = sum(c.startswith("@cycle:") for c in metadata.cuts)
         result["unification_cuts"] = len(metadata.cuts) - result["cycle_cuts"]
@@ -1897,6 +1912,8 @@ def resolve(
         if metadata:
             result["expanded"] = metadata.requests
             result["active_rules"] = [r.origin for rules in metadata.rules.values() for r in rules]
+    finally:
+        session.close()
     result["wall_s"] = time.perf_counter() - start
     if metadata:
         result["domains"] = {key: len(domain) for key, domain in metadata.domains.items()}

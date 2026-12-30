@@ -240,9 +240,14 @@ def main():
         "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
     )
     modes.add_argument("--maxsat-only", action="store_true", help="pair clingo with lazy MaxSAT")
+    parser.add_argument(
+        "--check-cold", action="store_true", help="also check --maxsat-only against cold solves"
+    )
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if args.check_cold and not args.maxsat_only:
+        parser.error("--check-cold requires --maxsat-only")
     if args.reuse != "false" and not (args.maxsat_only and args.inventory):
         parser.error("local reuse comparisons require --maxsat-only and --inventory")
     if args.duplicates != "minimal" and any(c.startswith("jupyter-") for c in args.case or ()):
@@ -252,6 +257,8 @@ def main():
     engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())
     if args.maxsat_only:
         engines = ("clingo", "maxsat")
+        if args.check_cold:
+            engines += ("maxsat-cold",)
     for case in args.case or DEFAULT_CASES:
         times: Dict[str, List[Tuple[float, float]]] = {engine: [] for engine in engines}
         for i in range(args.pairs):
@@ -264,7 +271,7 @@ def main():
                 name: agreement(case, results["clingo"], results[name]) for name in engines[1:]
             }
             if (
-                args.maxsat
+                "maxsat-cold" in checks
                 and checks["maxsat"] == checks["maxsat-cold"] == "same DAG"
                 and results["maxsat"]["objective_costs"]
                 != results["maxsat-cold"]["objective_costs"]
