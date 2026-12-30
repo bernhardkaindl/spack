@@ -34,6 +34,7 @@ for count in range(1, len(IO_ADDITIONS) + 1):
         CASES[f"{base}-{count + 2}"] = CASES[base] + IO_ADDITIONS[:count]
 DEFAULT_CASES = tuple(CASES)
 CASES["wheel-bootstrap"] = ["py-wheel@0.48.0"]
+CASES["m4-rebuild"] = ["m4+sigsegv", "libsigsegv@2.15"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
@@ -59,7 +60,7 @@ def rust_rss(pid):
     return 0
 
 
-def trial(engine, case, duplicates):
+def trial(engine, case, duplicates, reuse="false", inventory=None):
     command = [
         str(SPACK),
         "python",
@@ -68,7 +69,11 @@ def trial(engine, case, duplicates):
         engine,
         "--duplicates",
         duplicates,
+        "--reuse",
+        reuse,
     ]
+    if inventory:
+        command.extend(("--inventory", str(inventory)))
     if case in HPC:
         command.extend(("--size", str(HPC[case])))
         if case.startswith("serial-hdf5"):
@@ -176,6 +181,8 @@ def agreement(case, clingo, pubgrub):
     for field in ("roots", "settings", "spack", "recipes", "python", "arch"):
         if clingo[field] != pubgrub[field]:
             return "different inputs"
+    if clingo.get("eligible_hashes", []) != pubgrub.get("eligible_hashes", []):
+        return "different inventories"
     if case == "jupyter-conflict":
         if same_jupyter_conflict(clingo, pubgrub):
             return "same conflict"
@@ -211,6 +218,8 @@ def agreement(case, clingo, pubgrub):
         return "unexpected conflict result"
     if clingo["status"] != "sat" or pubgrub["status"] != "sat":
         return "unexpected verdict"
+    if clingo.get("reused_hashes", []) != pubgrub.get("reused_hashes", []):
+        return "different reuse decisions"
     if clingo["root_hashes"] != pubgrub["root_hashes"]:
         return "different roots"
     graphs = [{h: n["edges"] for h, n in r["nodes"].items()} for r in (clingo, pubgrub)]
@@ -224,6 +233,8 @@ def main():
     )
     parser.add_argument("--case", action="append", choices=(*CASES, *HPC))
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="none")
+    parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
+    parser.add_argument("--inventory", type=pathlib.Path, help="frozen local store JSON")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
@@ -232,6 +243,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if args.reuse != "false" and not (args.maxsat_only and args.inventory):
+        parser.error("local reuse comparisons require --maxsat-only and --inventory")
     if args.duplicates != "minimal" and any(c.startswith("jupyter-") for c in args.case or ()):
         parser.error("Jupyter cases require --duplicates minimal to avoid the build conflict")
     if os.environ.get("SPACK_ENV"):
@@ -243,7 +256,10 @@ def main():
         times: Dict[str, List[Tuple[float, float]]] = {engine: [] for engine in engines}
         for i in range(args.pairs):
             order = engines if i % 2 == 0 else engines[::-1]
-            results = {engine: trial(engine, case, args.duplicates) for engine in order}
+            results = {
+                engine: trial(engine, case, args.duplicates, args.reuse, args.inventory)
+                for engine in order
+            }
             checks = {
                 name: agreement(case, results["clingo"], results[name]) for name in engines[1:]
             }

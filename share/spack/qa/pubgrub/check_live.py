@@ -19,6 +19,7 @@ import spack.deptypes as dt
 import spack.paths
 import spack.repo
 import spack.solver.asp as asp
+import spack.spec_filter
 from spack.spec import Spec
 
 live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
@@ -225,6 +226,51 @@ class BuiltinRecipes(unittest.TestCase):
             with self.subTest(root=root):
                 trial = self.compare_graph([root])
                 self.assertEqual("builtin.libsigsegv" in trial["domains"], root == "m4+sigsegv")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_local_reuse(self):
+        baseline = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))
+        root = "m4+sigsegv"
+        older = reference([root, "libsigsegv@2.15"])[0]
+        newer = reference([root, "libsigsegv@2.16"])[0]
+        self.assertEqual(older.version, newer.version)
+        self.assertNotEqual(older.dag_hash(), newer.dag_hash())
+        inventory = [older, newer, older["libsigsegv"], newer["libsigsegv"]]
+
+        def factory(is_usable, configuration):
+            return [spack.spec_filter.SpecFilter(lambda: inventory, is_usable)]
+
+        def compare(roots, mode, expected):
+            with contextlib.ExitStack() as stack:
+                for path, value in (
+                    ("reuse", live["local_reuse"](mode, factory)),
+                    ("duplicates:strategy", "none"),
+                    ("concretization_cache:enable", False),
+                ):
+                    stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
+                ref = baseline["measure"](roots, factory if mode else None)
+                trial = baseline["measure_live"](roots, "maxsat", mode, factory)
+            self.assertEqual(ref["status"], "sat", ref)
+            self.assertEqual(trial["status"], "sat", trial)
+            self.assertEqual(trial.get("eligible_hashes", []), ref["eligible_hashes"])
+            self.assertEqual(trial.get("reused_hashes", []), ref["reused_hashes"])
+            self.assertEqual(set(ref["reused_hashes"]), {s.dag_hash() for s in expected})
+            self.assertEqual(trial["root_hashes"], ref["root_hashes"])
+            self.assertEqual(
+                {h: n["edges"] for h, n in trial["nodes"].items()},
+                {h: n["edges"] for h, n in ref["nodes"].items()},
+            )
+            return trial
+
+        compare([root], False, [])
+        compare([root], "dependencies", [newer["libsigsegv"]])
+        compare([root], True, [newer, newer["libsigsegv"]])
+        compare([root, "libsigsegv@2.15"], True, [older, older["libsigsegv"]])
+        compare([root, "libsigsegv@2.14"], True, [])
+        # Retain the old build tool inside M4 without pinning the separate fresh root.
+        trial = compare([root, "gmake@4.3"], True, [newer, newer["libsigsegv"]])
+        self.assertIn(newer["gmake"].dag_hash(), trial["nodes"])
+        self.assertNotEqual(newer["gmake"].dag_hash(), trial["root_hashes"][1])
 
     def test_parallel_io(self):
         trial = self.compare_graph(["hdf5+mpi", "netcdf-c+mpi"])

@@ -826,7 +826,7 @@ parity unless explicitly identified as implementation-specific.
 | `force` (normally off) | Shared | Keep [environment preparation](../../spack/environment/environment.py) in charge of clearing or retaining concrete roots. Test incremental additions, included environments, group `needs`, forced re-solves and unchanged lockfiles on failure. This is not `reuse: false`. |
 | `unify: true` or `false` | Partial | Joint QA solve only. Reuse Spack's joint and separate dispatch, preserving concrete inputs, duplicates in the input list, order, worker configuration and UI events. Conflicting root pins must fail together but succeed separately. |
 | `unify: when_possible` | Missing | Implement [rounds](../../spack/solver/when_possible.lp): maximize the number of jointly solved inputs per round, then apply policy; disable skipped inputs' conditions, offer solved closures for reuse, retry the remainder and require progress. A greedy split is not equivalent. |
-| `reuse: true`, `false`, `dependencies` or mapping | Partial | Fresh QA builds plus a fixed toolchain only. Share [ReusableSpecsSelector](../../spack/solver/reuse.py) and the environment factory. Preserve `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides and environment `path`. Test installed, mirror and included-environment hashes, including exclusions and two builds of one version. |
+| `reuse: true`, `false`, `dependencies` or mapping | Partial | [P3.1](#p31-exact-local-reuse) checks the three modes with a local store and [ReusableSpecsSelector](../../spack/solver/reuse.py). Still need arbitrary `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides, environment `path` and the environment factory. Test mirror and included-environment hashes and exclusions. |
 | `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | P2 supports `none` and a subset of `minimal` for build-only edges, with configured default and per-name limits. Share the [counter policy](../../spack/solver/input_analysis.py) before ASP emission. Complete virtual, compiler and nested unification handling. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
 | `targets.granularity: microarchitectures` or `generic`; `host_compatible: true` or `false` | Partial | One host architecture. Share `candidate_targets`, apply target ranges, compiler support, package preferences and edge compatibility. Test generic-only, ancestor downgrade and a non-host target in the same family. |
 | `os_compatible: {}` | Missing | Model directional target-to-source OS compatibility for compiler and artifact reuse. Check the reverse direction fails unless configured; apply [libc rules](../../spack/solver/libc_compatibility.lp) separately. |
@@ -1983,13 +1983,6 @@ python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
     --case hpc-30 --case hpc-10 --case m4 > p22-paired.jsonl
 ```
 
-**Next: P3.1, exact reuse.** Start with a frozen local inventory and
-`reuse: false`, `true` and `dependencies`. Check eligibility, immutable
-dependency closures and the chosen hashes against clingo before scaling
-up. Include multiple installed builds of one release, an incompatible
-dependency and a fresh-build escape. Measure inventory preparation as well
-as solve and reconstruction time.
-
 This is not a completeness proof. The demand-driven axes do not enumerate
 all multivalue unions or every alternative that might escape a transitive
 conflict. Some conditional defaults assume the preferred tool version until
@@ -1999,3 +1992,99 @@ build allocation problem. Outside direct proofs, a negative result applies
 only to the modeled domains. Keep clingo as the only production backend;
 complete those gaps, reuse and all unification modes before considering the
 [default-switch gates](#performance-plan-for-the-default-solver).
+
+### P3.1: exact local reuse
+
+The [live MaxSAT adapter](../../../../share/spack/qa/pubgrub/live.py) now
+accepts `--reuse false` (still the QA default), `true` or `dependencies`.
+These are **local-only experiments**, not the full production YAML modes.
+Use the production selector, including its deprecation and root filters,
+with the local store or a frozen replacement. Do not query mirrors.
+Configured host externals are still available when reuse is off.
+
+For each requested recipe, append concrete candidates keyed by DAG hash
+to the fresh domain. A selected installed parent imposes its ordinary
+link/run dependency hashes, including mixed build/link edges. A missing
+or incompatible dependency rules out that candidate, not the fresh build.
+Reconstruct selected binaries through `ConcreteSpecsByHash` so pure build
+dependencies remain in their history but do not constrain new builds.
+Check libc compatibility and require the modeled host GCC runtimes to
+satisfy the installed lower bound; do not pin a historical runtime hash
+on a fresh package. Mixed or incompatible runtime ranges outside this
+simple host model are unsupported.
+
+Among the modeled preferences, score fresh versions and defaults before
+the number of builds, then duplicate costs and installed preferences.
+The initial dependency-only M4 solve reused the right four artifacts but
+picked a different GCC 13.3.0 and runtime for the new root. Following
+[clingo's compiler penalty](../../spack/solver/concretize.lp), a shared
+choice per historical compiler hash now permits no new builds, a matching
+compiler, or a single penalty. This is a preference, not a hard pin.
+
+The [paired checker](../../../../share/spack/qa/pubgrub/paired.py) compares
+eligible and selected ordinary artifact hashes separately from root hashes
+and every typed, virtual-labelled edge. It reads clingo's `hash` decisions
+from the answer, not from intersections with the resulting graph. On this
+store, rebuilding M4 in `dependencies` mode produced the **same root hash**
+as reusing it in `true` mode. The [regression](../../../../share/spack/qa/pubgrub/check_live.py)
+also supplies two concrete builds of one M4 release linked to different
+libsigsegv releases, changes the requested library to force a rebuild,
+and requests a different gmake alongside a reused root. No package names
+are special-cased in the solver for these tests.
+
+#### P3.1 paired results
+
+Spack `417c7ef4d86a` with the P3.1 changes, checkpoint `4e23ede44a75`,
+recipes `9bf2c8fb3753`, Linux/GCC. One snapshot of 86 installed specs;
+80 eligible ordinary hashes with roots enabled, 72 for dependency-only
+M4. Counts exclude externals and GCC runtimes; their actual DAG edges
+and hashes are still checked. `unify: true`, `duplicates: minimal`, answer
+cache disabled. Two reversed-order fresh-process pairs per row, medians
+in seconds. All 14 accepted pairs agreed. A trial spanning the checkpoint
+change was rejected by the input check and repeated.
+
+| Workload | Local reuse | clingo process | MaxSAT process | clingo API | MaxSAT API | Reused / result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| M4 | false | 11.057 | 0.860 | 10.487 | 0.342 | 0 / 9 nodes |
+| M4 | dependencies | 11.527 | 1.192 | 10.944 | 0.659 | 4 / 9 nodes |
+| M4 | true | 11.156 | 1.158 | 10.577 | 0.638 | 2 / 9 nodes |
+| M4 + libsigsegv 2.15 | true | 11.211 | 1.183 | 10.662 | 0.666 | 3 / 9 nodes, fresh M4 |
+| HPC 10 | true | 24.624 | 2.476 | 23.956 | 1.939 | 72 / 103 nodes |
+| HPC 100 | true | 40.015 | 25.954 | 39.250 | 25.360 | 64 / 403 nodes, 3,160 edges |
+| JupyterLab 101, conflict | true | 44.554 | 12.119 | 43.728 | 11.532 | Both roots and transitive chain |
+
+The snapshot export is outside the trials. Loading and filtering are
+inside the API time. HPC 100 inventory preparation took 0.434 s for
+clingo (including solver setup before the driver) and 0.426 s for MaxSAT,
+including 0.166 and 0.163 s of JSON loading respectively. MaxSAT spent
+5.796 s expanding metadata, 16.999 s in the worker and transport (13.023 s
+optimizing), and 1.930 s reconstructing and checking the DAG. The conflict
+spent 0.391 s on inventory, 4.788 s expanding and 6.104 s in worker and
+transport, including 0.039 s for independent PubGrub replay. The host
+also ran regression checks during part of the large trials; these are
+directional measurements, not a release gate.
+
+After the P2 build, with `qa=share/spack/qa/pubgrub`:
+
+```bash
+bin/spack python "$qa/check_live.py" --maxsat BuiltinRecipes.test_local_reuse
+inventory=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inventory"
+python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
+    --reuse false --case m4
+python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
+    --inventory "$inventory" --reuse dependencies --case m4
+python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
+    --inventory "$inventory" --reuse true --case m4 --case m4-rebuild \
+    --case hpc-10 --case hpc-100 --case jupyter-conflict
+rm "$inventory"
+```
+
+**Next: P3.2, reduce repeated optimization.** HPC 100 needed 49 rounds
+and 13 domain restarts. Profile which objectives and domain changes cause
+repeated work, then test retaining unaffected bounds and constraints
+against cold solves. Require unchanged decisions, graphs and conflict
+proofs. Repeat HPC 100 and the late conflict with all three local modes
+before widening the inventory sources. This checkpoint does not cover
+arbitrary externals, splicing, multiple runtime choices, full preference
+parity or independent root solves. Clingo remains the production solver.

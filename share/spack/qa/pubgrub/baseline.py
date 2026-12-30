@@ -23,6 +23,7 @@ import spack.deptypes as dt
 import spack.solver.asp as asp
 import spack.solver.compat
 import spack.spec
+import spack.spec_filter
 import spack.traverse
 
 # Nested CPU workloads. Change only HDF5's MPI setting for the conflict twin.
@@ -41,8 +42,33 @@ py-pygments adios papi libceed heffte
 """.split()
 
 
+class FrozenInventory:
+    def __init__(self, path):
+        self.path = path
+        self.load_s = 0.0
+
+    def load(self):
+        start = time.perf_counter()
+        with self.path.open() as stream:
+            specs = [spack.spec.Spec.from_dict(entry) for entry in json.load(stream)]
+        self.load_s = time.perf_counter() - start
+        return specs
+
+    def __call__(self, is_usable, configuration):
+        return [spack.spec_filter.SpecFilter(self.load, is_usable)]
+
+
 class TrialDriver(asp.PyclingoDriver):
     """Keep the phase timer even when Spack raises instead of returning a Result."""
+
+    inventory_start: float
+
+    def solve(self, setup, specs, reuse=None, *args, **kwargs):
+        self.inventory_s = time.perf_counter() - self.inventory_start
+        self.eligible = {
+            s.dag_hash() for s in reuse or () if not s.external and s.name != "gcc-runtime"
+        }
+        return super().solve(setup, specs, reuse, *args, **kwargs)
 
     def _run_clingo(self, specs, setup, problem_str, control_file_paths, timer):
         self.timer = timer
@@ -50,19 +76,27 @@ class TrialDriver(asp.PyclingoDriver):
         self.asp_bytes = len(problem_str.encode())
         start = time.perf_counter()
         try:
-            return super()._run_clingo(specs, setup, problem_str, control_file_paths, timer)
+            answer = super()._run_clingo(specs, setup, problem_str, control_file_paths, timer)
+            # Rebuilding can produce the identical DAG hash. Inspect actual hash decisions.
+            self.reused = {
+                args[1]
+                for name, args in answer.attrs
+                if name == "hash" and args[1] in self.eligible
+            }
+            return answer
         finally:
             self.clingo_wall = time.perf_counter() - start
 
 
-def measure(roots):
+def measure(roots, factory=None):
     context = spack.context.default()
     driver = TrialDriver()
     start = time.perf_counter()
     cpu = time.process_time()
     specs = [spack.spec.Spec(root) for root in roots]
     spack.concretize.ensure_compilers_in_configuration()
-    solver = asp.Solver(context=context)
+    driver.inventory_start = time.perf_counter()
+    solver = asp.Solver(context=context, specs_factory=factory)
     solver.driver = driver
     record: dict
     try:
@@ -82,6 +116,8 @@ def measure(roots):
     record["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     driver.timer.stop()
     record["phase_s"] = {p: driver.timer.duration(p) for p in driver.timer.phases}
+    record["phase_s"]["inventory"] = driver.inventory_s
+    record["eligible_hashes"] = sorted(driver.eligible)
     record["possible_packages"] = driver.possible_packages
     record["asp_bytes"] = driver.asp_bytes
     if record["status"] == "unsat":
@@ -96,6 +132,7 @@ def measure(roots):
         }
         record["models"] = int(stats["summary"]["models"]["enumerated"])
     if record["status"] == "sat":
+        record["reused_hashes"] = sorted(driver.reused)
         nodes = list(spack.traverse.traverse_nodes(concrete))
         record["cost"] = min(result.answers)[0]
         record["root_hashes"] = [s.dag_hash() for s in concrete]
@@ -113,7 +150,7 @@ def measure(roots):
     return record
 
 
-def measure_live(roots, engine):
+def measure_live(roots, engine, reuse=False, factory=None):
     resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -121,7 +158,7 @@ def measure_live(roots, engine):
     spack.concretize.ensure_compilers_in_configuration()
     ready = time.perf_counter()
     strategy = spack.config.CONFIG.get("concretizer:duplicates:strategy")
-    record = resolve(roots, engine=engine, duplicates=strategy)
+    record = resolve(roots, engine=engine, duplicates=strategy, reuse=reuse, specs_factory=factory)
     record["wall_s"] = time.perf_counter() - start
     record["cpu_s"] = time.process_time() - cpu
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -158,7 +195,18 @@ def main():
     )
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
+    parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--inventory", type=pathlib.Path, help="replay a frozen local store")
+    source.add_argument("--freeze-local", action="store_true", help="emit installed specs as JSON")
     args = parser.parse_args()
+    if args.freeze_local:
+        store = spack.context.default().store
+        with store.db.read_transaction():
+            print(json.dumps([s.to_dict() for s in store.db.query(installed=True)]))
+        return
+    reuse = {"true": True, "false": False, "dependencies": "dependencies"}[args.reuse]
+    factory = FrozenInventory(args.inventory) if args.inventory and reuse else None
     if args.roots and args.conflict:
         parser.error("--conflict applies only to the baseline prefixes")
     roots = args.roots or ROOTS[: args.size]
@@ -174,7 +222,7 @@ def main():
         parser.error("--timeout must be non-negative")
     settings = {
         "unify": True,
-        "reuse": False,
+        "reuse": reuse,
         "duplicates:strategy": args.duplicates,
         "concretization_cache:enable": False,
         "timeout": args.timeout,
@@ -182,8 +230,18 @@ def main():
     }
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(sys.stderr):
         for path, value in settings.items():
+            if path == "reuse" and value:
+                if args.engine != "clingo":
+                    continue  # The live adapter scopes its own selector override.
+                live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
+                value = live["local_reuse"](reuse, factory)
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
-        record = measure(roots) if args.engine == "clingo" else measure_live(roots, args.engine)
+        if args.engine == "clingo":
+            record = measure(roots, factory)
+        else:
+            record = measure_live(roots, args.engine, reuse, factory)
+        if factory:
+            record["inventory_load_s"] = factory.load_s
     repo = spack.context.default().repo.repo_for_pkg("hdf5")
     record.update(
         engine=args.engine,
