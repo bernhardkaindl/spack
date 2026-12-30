@@ -147,7 +147,7 @@ def _worker(payload, mode, worker=None):
         worker.stdin.flush()
         response = worker.stdout.readline()
         if not response:
-            raise RuntimeError("MaxSAT worker exited without an answer")
+            raise subprocess.SubprocessError("MaxSAT worker exited without an answer")
     else:
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             launched = time.perf_counter()

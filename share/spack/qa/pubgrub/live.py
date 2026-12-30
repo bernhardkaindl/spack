@@ -38,6 +38,7 @@ from spack.spec import Spec
 BINARY = pathlib.Path(__file__).parent / "target" / "release" / "spack-pubgrub-poc"
 MPI = "virtual:mpi"
 LANGUAGES = ("c", "cxx")
+CLANG = "builtin.llvm:compiler"
 BUILTIN_PROVIDERS = {"c": "gcc", "cxx": "gcc", "libc": "glibc", "iconv": "libiconv"}
 LIMIT = 4096
 
@@ -162,7 +163,9 @@ def active_conflicts(pkg, spec, compiled, recipes=None):
     for when, conflicts in pkg.conflicts.items():
         for constraint, message in conflicts:
             if recipes and any(
-                not compiled or edge.spec.name != "gcc" or pred != Spec(f"%{edge.spec}")
+                not compiled
+                or edge.spec.name not in ("gcc", "llvm")
+                or pred != Spec(f"%{edge.spec}")
                 for pred in (when, constraint)
                 for edge in pred.edges_to_dependencies()
             ):
@@ -218,6 +221,17 @@ def fixed_c_edges(template):
     return template.copy().edges_to_dependencies()
 
 
+def compiler_version_ranks(compilers):
+    """Honor configured version ranges, then prefer newer host releases."""
+    versions = sorted({s.version for s in compilers}, reverse=True)
+    preferences = spack.context.default().config.get(f"packages:{compilers[0].name}:version", [])
+    ordered = []
+    for preference in preferences:
+        constraint = spack.version.ver(str(preference))
+        ordered.extend(v for v in versions if v.satisfies(constraint))
+    return {v: i for i, v in enumerate(dict.fromkeys(ordered + versions))}
+
+
 class GccRuntime:
     """Recognize the GCC recipe's runtime rules for a single shared compiler."""
 
@@ -269,13 +283,13 @@ def host_toolchain(repo):
     if arch.platform != "linux":
         raise Unsupported("expected a Linux host with external GCC and glibc")
     cache = libraries.FileCompilerCache(context.misc_cache)
-    compilers = {}
+    compilers = {"builtin.gcc": {}, "builtin.llvm": {}}
     libcs = {}
     for compiler in spack.compilers.config.compilers_for_arch(
         arch, config=context.config, repo=repo
     ):
         if (
-            compiler.fullname != "builtin.gcc"
+            compiler.fullname not in compilers
             or compiler.architecture.os != arch.os
             or not compiler.external
             or not compiler.satisfies("c")
@@ -293,10 +307,18 @@ def host_toolchain(repo):
             {"spec": str(libc), "prefix": libc.external_path}, repo=repo
         )
         libcs[external.dag_hash()] = external
-        compilers[compiler.dag_hash()] = compiler
-    if not compilers or len(compilers) > LIMIT or len(libcs) != 1:
-        raise Unsupported("expected configured host GCC externals targeting one glibc")
-    return {"builtin.gcc": list(compilers.values()), "builtin.glibc": list(libcs.values())}
+        compilers[compiler.fullname][compiler.dag_hash()] = compiler
+    if (
+        not any(compilers.values())
+        or any(len(v) > LIMIT for v in compilers.values())
+        or len(libcs) != 1
+    ):
+        raise Unsupported("expected configured host GCC or LLVM externals targeting one glibc")
+    result = {
+        CLANG if k == "builtin.llvm" else k: list(v.values()) for k, v in compilers.items() if v
+    }
+    result["builtin.glibc"] = list(libcs.values())
+    return result
 
 
 class DomainChanged(Exception):
@@ -928,6 +950,26 @@ class Metadata:
         self.cache = cache or RecipeCache()
         self.repo = spack.repo.PATH
         self.roots = [Spec(text) for text in roots]
+        self.compiler_requests = {}
+        self.original_roots = list(self.roots)
+        for i, root in enumerate(self.roots):
+            edges = root.edges_to_dependencies()
+            if not edges or self.repo.repos[0].namespace != "builtin":
+                continue
+            for edge in edges:
+                if (
+                    not edge.direct
+                    or edge.spec.name not in ("gcc", "llvm")
+                    or edge.depflag not in (dt.NONE, dt.BUILD)
+                    or not set(edge.virtuals).issubset((*LANGUAGES, "fortran"))
+                    or (len(edges) > 1 and not edge.virtuals)
+                    or self.repo.is_virtual(root.name)
+                ):
+                    raise Unsupported(f"unsupported dependency constraint: {root}")
+                local(edge.spec)
+            key = self.repo.get_pkg_class(root.fullname).fullname
+            self.compiler_requests.setdefault(key, []).extend(edges)
+            self.roots[i] = root.copy(deps=False)
         self.scopes = [
             {n: v.values for n, v in root.propagated_variants.items()} for root in self.roots
         ]
@@ -939,7 +981,7 @@ class Metadata:
             self.scoped = any(scope != self.scopes[0] for scope in self.scopes)
             if not self.scoped:
                 self.propagated = self.scopes[0]
-            for root in self.roots:
+            for root in self.roots + self.original_roots:
                 root.propagated_variants.clear()
         for root in self.roots:
             local(root)
@@ -963,6 +1005,18 @@ class Metadata:
             self.virtuals.update(
                 {name: Spec(values[0]).name for name, values in defaults.items() if values}
             )
+            requested = {
+                key: {edge.spec.name for edge in edges
+                      if not edge.virtuals or set(LANGUAGES).intersection(edge.virtuals)}
+                for key, edges in self.compiler_requests.items()
+            }
+            families = set().union(*requested.values())
+            if len(families) > 1:
+                raise Unsupported("multiple C/C++ compiler families in one solve")
+            # Share a requested family with dependencies only for a uniform
+            # workload. Otherwise leave unconstrained clients at site defaults.
+            if len(requested) == len(self.roots) and all(requested.values()):
+                self.virtuals.update(dict.fromkeys(LANGUAGES, next(iter(families))))
             default_mpi = self.virtuals.pop("mpi", "openmpi")
             if providers is None:
                 providers = [default_mpi]
@@ -971,6 +1025,12 @@ class Metadata:
             self.recipes = RecipeDomains(
                 self.roots, {**self.virtuals, "mpi": providers[0]}, self.repo, self.cache
             )
+            for key, edges in self.compiler_requests.items():
+                pkg = self.repo.get_pkg_class(key)
+                required = {language for edge in edges for language in edge.virtuals}
+                for when, deps in pkg.dependencies.items():
+                    if required.intersection(deps) and not when.edges_to_dependencies():
+                        self.recipes.request(pkg, when)
             self.recipes.propagated = {n: v for scope in self.scopes for n, v in scope.items()}
         self.providers = list(
             dict.fromkeys(providers if providers is not None else ["multi-provider-mpi"])
@@ -1001,17 +1061,42 @@ class Metadata:
         self.expansion_s = 0.0
         self.ipc_bytes = 0
 
-    def supported_compilers(self, target):
-        if target not in self.cache.compiler_targets:
+    def compiler_for(self, key, language):
+        # C and C++ are provided together. Fortran may use a separate family.
+        group = LANGUAGES if language in LANGUAGES else ("fortran",)
+        families = {
+            edge.spec.name for edge in self.compiler_requests.get(key, ())
+            if not edge.virtuals or set(group).intersection(edge.virtuals)
+        }
+        if len(families) > 1:
+            raise Unsupported(f"{key}: conflicting compiler families for {group}")
+        family = next(iter(families), self.virtuals.get(language))
+        if family not in ("gcc", "llvm") or (language == "fortran" and family != "gcc"):
+            raise Unsupported(f"{key}: unsupported {language} provider {family}")
+        return family
+
+    def dependency_domain(self, parent, request):
+        if self.recipes and parent != "root" and request.name in (*LANGUAGES, "fortran"):
+            family = self.compiler_for(parent, request.name)
+            key = self.domain(Spec(family), compiler=True)
+            if not any(s.satisfies(request.name) for s in self.domains[key]):
+                raise Unsupported(f"no configured {family} provides {request.name}")
+            return key
+        return self.domain(request)
+
+    def supported_compilers(self, key, target):
+        cache_key = (key, target)
+        if cache_key not in self.cache.compiler_targets:
             supported = set()
-            for i, compiler in enumerate(self.externals["builtin.gcc"]):
+            for i, compiler in enumerate(self.externals[key]):
                 try:
-                    target.optimization_flags("gcc", compiler.version.dotted_numeric_string)
+                    family = "clang" if compiler.name == "llvm" else "gcc"
+                    target.optimization_flags(family, compiler.version.dotted_numeric_string)
                 except (spack.vendor.archspec.cpu.UnsupportedMicroarchitecture, ValueError):
                     continue
                 supported.add(i)
-            self.cache.compiler_targets[target] = supported
-        return self.cache.compiler_targets[target]
+            self.cache.compiler_targets[cache_key] = supported
+        return self.cache.compiler_targets[cache_key]
 
     def index_reuse(self, factory):
         from spack.externals_config import external_config_with_implicit_externals
@@ -1059,12 +1144,13 @@ class Metadata:
         # independently, even when a previous round offered its whole closure.
         return () if key == "builtin.compiler-wrapper" else self.inventory.get(key, ())
 
-    def domain(self, request):
+    def domain(self, request, *, compiler=False):
         local(request)
         if not request.name:
             raise Unsupported(f"unnamed request: {request}")
         # Version ranges filter the resulting domain, not the provider lookup.
-        simple = not (request.namespace or request.variants or request.architecture)
+        clang = compiler and request.name == "llvm"
+        simple = not (clang or request.namespace or request.variants or request.architecture)
         if simple and request.name in self.domain_keys:
             return self.domain_keys[request.name]
         if request.name == "mpi":
@@ -1107,16 +1193,21 @@ class Metadata:
         if self.repo.is_virtual_safe(request.fullname):
             raise Unsupported(f"unmodeled virtual: {request}")
         pkg = self.repo.get_pkg_class(request.fullname)
-        key = pkg.fullname
+        # An external Clang and an independently built libllvm can coexist.
+        key = CLANG if clang else pkg.fullname
         if self.recipes and request.variants:
             self.recipes.request(pkg, request)
         if key not in self.domains:
             self.packages[key] = pkg
             if (
-                key in ("builtin.gcc", "builtin.glibc", "builtin.gcc-runtime")
+                key in ("builtin.gcc", CLANG, "builtin.glibc", "builtin.gcc-runtime")
                 and not self.externals
             ):
                 self.externals.update(host_toolchain(self.repo))
+            if key in ("builtin.gcc", CLANG) and key not in self.externals:
+                raise Unsupported(f"no configured host compiler for {key}")
+            if key == "builtin.gcc-runtime" and "builtin.gcc" not in self.externals:
+                raise Unsupported("GCC runtime requires configured GCC")
             if key in self.externals:
                 self.domains[key] = self.externals[key]
             elif key == "builtin.gcc-runtime":
@@ -1149,6 +1240,9 @@ class Metadata:
                             "libgfortran",
                         } or not all(runtime.satisfies(s) for s in required.values()):
                             raise Unsupported(f"unmodeled GCC Fortran ABI for {runtime}")
+                if self.inventory:
+                    # A projection can constrain a fresh runtime without requiring one.
+                    self.new_domains["@runtime"] = list(range(len(self.domains[key]) + 1))
             elif self.recipes:
                 for scope in self.scopes if self.scoped else (self.propagated,):
                     for name, values in scope.items():
@@ -1296,14 +1390,16 @@ class Metadata:
         if compiled:
             if any(r.flags != dt.BUILD for r in languages):
                 raise Unsupported(f"{key}: expected build-only compiler dependencies")
-            origin = f"{parent} built with GCC"
+            families = {self.compiler_for(key, r.spec.name) for r in languages}
+            origin = f"{parent} built with {', '.join(sorted(families))}"
             rules.extend(
                 [
                     Rule(Spec("compiler-wrapper"), dt.BUILD, f"{origin} needs compiler-wrapper"),
-                    Rule(Spec("gcc-runtime"), dt.LINK, f"{origin} links gcc-runtime"),
                     Rule(Spec("libc"), dt.LINK, f"{origin} links the detected libc"),
                 ]
             )
+            if "gcc" in families:
+                rules.append(Rule(Spec("gcc-runtime"), dt.LINK, f"{origin} links gcc-runtime"))
             if self.recipes and any(r.spec.name == "fortran" for r in languages):
                 for capability in ("fortran-rt", "libgfortran"):
                     rules.append(Rule(Spec(capability), dt.LINK, f"{origin} links {capability}"))
@@ -1368,9 +1464,11 @@ class Metadata:
             domain = self.domains[child]
             origin = f"{spec} requires {dep}"
             if dep.fullname == "builtin.gcc-runtime":
-                # Do not introduce a fresh runtime into a binary-only solution.
-                if not all(s.version >= dep.version for s in domain):
-                    raise Unsupported(f"multiple or incompatible host runtime versions: {origin}")
+                allowed = {i for i, s in enumerate(domain) if s.version >= dep.version}
+                if len(allowed) != len(domain):
+                    # The final ID is available only when no fresh runtime is selected.
+                    requires["@runtime"] = allowed | {len(domain)}
+                    self.origins[key, index, "@runtime"] = [origin]
                 continue
             elif "libc" in edge.virtuals:
                 allowed = {i for i, s in enumerate(domain) if libc_is_compatible(s, dep)}
@@ -1439,6 +1537,16 @@ class Metadata:
                 if (key, index) not in self.rejected:
                     cache[index] = (rules, self.compiler_conflicts.get((key, index), ()))
             self.rules[key, index] = rules
+            compiler_requests = self.compiler_requests.get(key, ())
+            if compiler_requests:
+                languages = {
+                    r.spec.name for r in rules if r.spec.name in (*LANGUAGES, "fortran")
+                }
+                if not languages or any(
+                    not languages.issuperset(edge.virtuals) for edge in compiler_requests
+                ):
+                    self.rejected[key, index] = f"{key}: requested compiler language not active"
+                    rules = []
             for position, rule in enumerate(rules):
                 if rule.spec.name == "c" and self.c_edges:
                     if (
@@ -1473,7 +1581,7 @@ class Metadata:
                                 self.recipes.matches_cache.pop(real, None)
                                 self.recipes.rules_cache.pop(real, None)
                                 raise DomainChanged(real)
-                child = self.domain(rule.spec)
+                child = self.dependency_domain(key, rule.spec)
                 if child == key:
                     raise Unsupported(f"self dependency: {rule.origin}")
                 flags[child] = flags.get(child, dt.NONE) | rule.flags
@@ -1487,6 +1595,13 @@ class Metadata:
                         i for i, s in enumerate(domain) if s.satisfies(rule.spec)
                     }
                 allowed = matching[rule.spec]
+                if key == "root" and child in self.compiler_requests:
+                    allowed = {
+                        i
+                        for i in allowed
+                        if not domain[i].concrete
+                        or domain[i].satisfies(self.original_roots[position])
+                    }
                 if self.recipes and rule.flags & (dt.LINK | dt.RUN):
                     parent = self.domains[key][index].architecture.target
                     compatible = [parent, *parent.ancestors]
@@ -1520,10 +1635,21 @@ class Metadata:
                         for i in requires[child]
                         if self.recipes.matches(domain[i], i, rule.guards)
                     }
-                if child == "builtin.gcc" and rule.spec.name in LANGUAGES:
+                if compiler_requests and rule.spec.name in (*LANGUAGES, "fortran"):
+                    for edge in compiler_requests:
+                        if edge.spec.name != domain[0].name:
+                            continue
+                        matches = {i for i, s in enumerate(domain) if s.satisfies(edge.spec)}
+                        if not matches:
+                            raise Unsupported(f"no configured host compiler matches {edge.spec}")
+                        requires[child] &= matches
+                        self.origins[key, index, child].append(f"{key} requires %{edge.spec}")
+                if child in ("builtin.gcc", CLANG) and rule.spec.name in (
+                    *LANGUAGES, "fortran"
+                ):
                     if self.recipes and key != "root":
                         target = self.domains[key][index].architecture.target
-                        requires[child] &= self.supported_compilers(target)
+                        requires[child] &= self.supported_compilers(child, target)
                     for constraint, reason in self.compiler_conflicts.get((key, index), ()):
                         excluded = {i for i in requires[child] if domain[i].satisfies(constraint)}
                         if excluded:
@@ -1547,7 +1673,7 @@ class Metadata:
                 for position, rule in enumerate(rules):
                     if not rule.spec.variants or not self.recipes:
                         continue
-                    child = self.domain(rule.spec)
+                    child = self.dependency_domain(key, rule.spec)
                     route = self.routes.get((key, index, child))
                     if route:
                         sources = [
@@ -1562,6 +1688,9 @@ class Metadata:
                             for value in variant.values:
                                 source_key = (slot, (name, value))
                                 self.imposed.setdefault(source_key, set()).add((source, choice))
+        if key == "builtin.gcc-runtime" and self.inventory:
+            requires["@runtime"] = {index}
+            self.origins[key, index, "@runtime"] = [f"fresh runtime {self.domains[key][index]}"]
         return {
             "domains": self.new_domains,
             "requires": [(k, sorted(ids)) for k, ids in requires.items()],
@@ -1657,7 +1786,7 @@ class Metadata:
                 reasons.append(f"reuse {spec}")
 
         def visit(request, parent="root"):
-            key = self.domain(request)
+            key = self.dependency_domain(parent, request)
             route = self.routes.get((parent, selected[parent], key))
             if route:
                 key, allowed = self.choices[route, selected[route]]
@@ -1718,7 +1847,7 @@ class Metadata:
                         accepted = propagated_values(pkg, name, values, node)
                         if accepted and set(node.variants[name].values) != set(accepted):
                             raise Unsupported(f"{node.name}: propagation mismatch for {name}")
-        for root, abstract in zip(roots, requests):
+        for root, abstract in zip(roots, requests if self.partial else self.original_roots):
             if not root.satisfies(abstract):
                 raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")
         for key, node in nodes.items():
@@ -1993,7 +2122,7 @@ def reachable_discounts(metadata, unseen, groups):
         if key in metadata.externals:
             continue
         for i, node in enumerate(metadata.domains[key]):
-            edges = set()
+            edges = {"gcc"} if pkg.name == "gcc-runtime" else set()
             discounts = set()
             for when, deps in pkg.dependencies.items():
                 if not node.satisfies(when, deps=False):
@@ -2007,7 +2136,12 @@ def reachable_discounts(metadata, unseen, groups):
                     else:
                         edges.add(metadata.virtuals.get(child, child))
                     if child in (*LANGUAGES, "fortran"):
-                        edges.update(("compiler-wrapper", "gcc-runtime"))
+                        edges.update(
+                            ("compiler-wrapper", "gcc-runtime", metadata.virtuals["libc"])
+                        )
+                    if child == "fortran":
+                        for capability in ("fortran-rt", "libgfortran"):
+                            edges.add(metadata.virtuals.get(capability, capability))
                     for name, variant in dep.spec.variants.items():
                         discounts.update((child, (name, v)) for v in variant.values)
             direct[key, i] = discounts, edges
@@ -2037,8 +2171,9 @@ def reachable_discounts(metadata, unseen, groups):
     return [sources.get(target, []) for target in targets]
 
 
-def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplete,
-                    metadata=None, groups=None):
+def hidden_imposers(
+    encoding, packages, prices, roles, variants, cost, incomplete, metadata=None, groups=None
+):
     """Bound the benefit of any as-yet unseen directives in the current domains."""
     unseen = [
         (key, i)
@@ -2071,13 +2206,6 @@ def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplet
     pending = [(k, i) for k, i in unseen if bound["selected"].get(k) == i]
     if not pending:
         raise RuntimeError("variant bound improved without an unexplored selection")
-    # Amortize cold verification across sibling alternatives of a witness.
-    witnesses = {k for k, _ in pending}
-    for candidate in unseen:
-        if len(pending) >= 16:
-            break
-        if candidate[0] in witnesses and candidate not in pending:
-            pending.append(candidate)
     return pending
 
 
@@ -2152,7 +2280,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 if child == MPI:
                     for entry, (provider, candidate) in zip(packages[child], metadata.proxies):
                         entry["requires"] = [(provider, [candidate])]
-                elif child.startswith(("@compiler:", "@input:")):
+                elif child == "@runtime" or child.startswith(("@compiler:", "@input:")):
                     for entry in packages[child]:
                         choice = metadata.choices.get((child, entry["id"]))
                         entry["requires"] = [(choice[0], sorted(choice[1]))] if choice else []
@@ -2166,8 +2294,14 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                             objectives[-2][child, entry["id"]] = number
                         if penalty:
                             objectives[-1][child, entry["id"]] = penalty
-                elif metadata.inventory and child == "builtin.gcc":
-                    compiler_ties.update({(child, i): i for i in ids if i})
+                elif child in ("builtin.gcc", CLANG):
+                    domain = metadata.domains[child]
+                    ranks = compiler_version_ranks(domain)
+                    penalties = compiler_ties if metadata.inventory else objectives[0]
+                    ordered = sorted(ids, key=lambda i: ranks[domain[i].version])
+                    for rank, i in enumerate(ordered):
+                        if rank:
+                            penalties[child, i] = rank
                 else:
                     pkg = metadata.packages[child]
                     if price_targets and child not in metadata.externals:
@@ -2226,13 +2360,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                                 guard_ties[child, i] = n
                         if metadata.inventory or metadata.partial:
                             builds.update({(child, i): 1 for i in range(len(costs))})
-                    elif child == "builtin.gcc-runtime" and price_targets:
-                        versions = list(dict.fromkeys(s.version for s in metadata.domains[child]))
-                        for i, candidate in enumerate(metadata.domains[child]):
-                            rank = versions.index(candidate.version)
-                            if rank:
-                                objectives[0][child, i] = rank
-                    else:
+                    elif child != "builtin.gcc-runtime":
+                        # The runtime's matching compiler already carries its version cost.
                         objectives[0].update({(child, i): i for i in ids if i})
                     if child in metadata.slots:
                         objectives[-3].update({(child, i): 1 for i in ids})
@@ -2524,6 +2653,7 @@ def solve_round(
     *,
     seed_versions=None,
     sparse=False,
+    native=False,
 ):
     start = time.perf_counter()
     if engine == "maxsat-target-first":
@@ -2588,6 +2718,8 @@ def solve_round(
         if metadata.recipes:
             metadata.recipes.sparse = sparse
         if inventory is not None:
+            if metadata.compiler_requests:
+                raise Unsupported("direct compiler constraints require unified roots")
             metadata.partial = True
             metadata.inventory = inventory
             metadata.root_pins = {i: spec.dag_hash() for i, spec in retained.items()}
@@ -2600,7 +2732,11 @@ def solve_round(
         elif duplicates != "none":
             raise Unsupported(f"duplicate strategy: {duplicates}")
         inventory_start = time.perf_counter()
-        if reuse or (
+        if native:
+            metadata.index_reuse(specs_factory)
+            if any(not s.external for group in metadata.inventory.values() for s in group):
+                raise Unsupported("mandatory environment reuse")
+        elif reuse or (
             metadata.recipes and engine.startswith("maxsat") and metadata.cache.selector is None
         ):
             if engine == "pubgrub":
@@ -2673,6 +2809,8 @@ def solve_round(
                 metadata.levels = previous.levels
                 metadata.root_conflicts = previous.root_conflicts
         result["total_rounds"] = metadata.rounds
+        if result["status"] == "unsat" and CLANG in metadata.domains:
+            raise Unsupported("restricted LLVM provider choices cannot prove unsatisfiability")
         if engine != "pubgrub":
             result["worker_s"] = metadata.worker_s
             result["levels"] = metadata.levels
@@ -2688,6 +2826,14 @@ def solve_round(
             return {"status": "sat", "wall_s": time.perf_counter() - start}
         if result["status"] == "sat":
             specs, result["reasons"] = metadata.reconstruct(result["selected"])
+            if native:
+                return {
+                    "status": "sat",
+                    "specs": specs,
+                    "cost": result["objective_costs"],
+                    "rounds": metadata.rounds,
+                    "restarts": restarts,
+                }
             result["roots"] = [s.dag_hash() for s in specs]
             result["nodes"] = {
                 s.dag_hash(): {

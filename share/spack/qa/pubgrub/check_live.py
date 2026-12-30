@@ -11,6 +11,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from typing import Dict, List
 from unittest.mock import patch
 
@@ -19,10 +20,12 @@ import spack.config
 import spack.context
 import spack.deptypes as dt
 import spack.environment as ev
+import spack.externals
 import spack.paths
 import spack.repo
 import spack.solver.asp as asp
 import spack.spec_filter
+import spack.traverse
 import spack.variant
 from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
 from spack.spec import Spec
@@ -47,6 +50,24 @@ def reference(roots, provider=None, *, duplicates="none"):
 
 
 class MockRecipes(unittest.TestCase):
+    def test_transitive_discounts(self):
+        def recipe(name, child, when="", flags=dt.LINK):
+            dep = SimpleNamespace(spec=Spec(child), depflag=flags)
+            return SimpleNamespace(name=name, dependencies={Spec(when): {child: dep}})
+
+        metadata = SimpleNamespace(
+            packages={
+                "a": recipe("a", "b", "@2:", dt.BUILD),
+                "b": recipe("b", "lib+shared", flags=dt.RUN),
+                "lib": recipe("lib", "a", flags=dt.TEST),
+            },
+            domains={"a": [Spec("a@=1"), Spec("a@=2")], "b": [Spec("b")], "lib": [Spec("lib")]},
+            externals={}, virtuals={},
+        )
+        groups = [(0, "lib", "lib", ("shared", value), 1) for value in (True, False)]
+        unseen = [("a", 0), ("a", 1), ("lib", 0)]
+        self.assertEqual(live["reachable_discounts"](metadata, unseen, groups), [[("a", 1)], []])
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_hidden_variant_sources_against_enumeration(self):
         encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
@@ -314,6 +335,62 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    def test_native_solver_guards(self):
+        from spack.solver import maxsat
+
+        with spack.config.CONFIG.override("concretizer:solver", "maxsat"), (
+            spack.config.CONFIG.override("concretizer:reuse", False)
+        ), patch.object(asp.Solver, "solve_with_stats") as fallback, patch.object(
+            maxsat.Solver, "_run", side_effect=AssertionError("unexpected worker invocation")
+        ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            self.assertIsInstance(solver, maxsat.Solver)
+            inputs = [Spec("m4")]
+            solver.solve_with_stats(inputs, tests=True)
+            self.assertTrue(fallback.call_args.kwargs["tests"])
+            with spack.config.CONFIG.override("packages:m4:require", "~sigsegv"):
+                solver.solve_with_stats(inputs)
+            with patch.object(maxsat, "_WORKER", pathlib.Path("missing-worker")):
+                solver.solve_with_stats(inputs)
+            self.assertEqual(fallback.call_count, 3)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_solver_and_environment(self):
+        roots = ["zlib-ng", "m4"]
+        expected = [s.dag_hash() for s in reference(roots, duplicates="minimal")]
+        with contextlib.ExitStack() as stack:
+            for key, value in (
+                ("solver", "maxsat"),
+                ("reuse", False),
+                ("duplicates:strategy", "minimal"),
+                ("unify", True),
+            ):
+                stack.enter_context(spack.config.CONFIG.override(f"concretizer:{key}", value))
+            stack.enter_context(
+                patch.object(
+                    asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                )
+            )
+            solver = spack.solver.create_solver(context=spack.context.default())
+            inputs = [Spec(root) for root in roots]
+            result, timer, stats = solver.solve_with_stats(inputs)
+            self.assertIsNotNone(timer)
+            self.assertGreater(stats["rounds"], 0)
+            self.assertFalse(result.unsolved_specs)
+            self.assertIsNone(result.optimal)
+            self.assertEqual([result.specs_by_input[s].dag_hash() for s in inputs], expected)
+            self.assertEqual(spack.concretize.concretize_one(inputs[0]).dag_hash(), expected[0])
+            self.assertTrue(all(not s.concrete for s in inputs))
+
+            directory = stack.enter_context(tempfile.TemporaryDirectory())
+            env = ev.create_in_dir(directory, with_view=False)
+            for root in roots:
+                env.add(root)
+            env.concretize(force=False)
+            env.write()
+            locked = dict(ev.Environment(directory).concretized_specs())
+            self.assertEqual([locked[s].dag_hash() for s in inputs], expected)
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_boolean_propagation(self):
         for root in ("m4++sigsegv", "libpng~~shared"):
@@ -893,6 +970,144 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertEqual({c["root"] for c in trial["direct_conflicts"]}, {3})
         self.assertEqual({c["root"] for c in trial["conditional_conflicts"]}, {1, 2})
         self.assertNotIn("m4", str(trial["reasons"]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_configured_compiler_families(self):
+        externals = live["host_toolchain"](spack.repo.PATH)
+        if not externals.get(live["CLANG"]) or not externals.get("builtin.gcc"):
+            self.skipTest("requires configured Clang and GCC")
+        for family in ("builtin.gcc", live["CLANG"]):
+            for compiler in externals[family]:
+                if not compiler.satisfies("cxx"):
+                    continue
+                roots = [f"zlib-ng %{compiler.name}@={compiler.version}"]
+                with self.subTest(roots=roots):
+                    trial = resolve(roots)
+                    self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                    self.assertEqual(trial["roots"], [reference(roots)[0].dag_hash()])
+                    self.assertEqual(
+                        "builtin.gcc-runtime" in trial["selected"], family == "builtin.gcc"
+                    )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_distinct_llvm_compiler_and_library(self):
+        externals = live["host_toolchain"](spack.repo.PATH)
+        if not any(s.satisfies("@18") for s in externals.get(live["CLANG"], ())):
+            self.skipTest("requires configured Clang 18")
+        roots = ["zlib-ng %llvm@18", "py-llvmlite"]
+        trial = resolve(roots, duplicates="minimal")
+        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+        llvm = [n for n in trial["nodes"].values() if n["package"] == "llvm"]
+        self.assertCountEqual([n["external"] for n in llvm], [True, False])
+        # Unpinned dependencies may choose a different compiler. Compare the
+        # release inventory and the two LLVM roles independently of DAG hashes.
+        expected = list(spack.traverse.traverse_nodes(reference(roots, duplicates="minimal")))
+        nodes = trial["nodes"]
+        self.assertEqual(
+            {(nodes[h]["external"], virtuals) for node in nodes.values()
+             for h, _, virtuals in node["edges"] if nodes[h]["package"] == "llvm"},
+            {(True, ("c", "cxx")), (False, ("libllvm",))},
+        )
+        self.assertCountEqual(
+            [(n["package"], n["version"], n["external"]) for n in nodes.values()],
+            [(s.name, str(s.version), s.external) for s in expected],
+        )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_clang_with_gnu_fortran(self):
+        externals = live["host_toolchain"](spack.repo.PATH)
+        clang = [s.version for s in externals.get(live["CLANG"], ()) if s.satisfies("cxx")]
+        gcc = [s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("fortran")]
+        if not clang or not gcc:
+            self.skipTest("requires configured Clang and GNU Fortran")
+        roots = [f"hdf5~mpi+fortran %c,cxx=llvm@={min(clang)} %fortran=gcc@={max(gcc)}"]
+        trial = resolve(roots)
+        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+        self.assertEqual(trial["roots"], [reference(roots)[0].dag_hash()])
+        nodes = trial["nodes"]
+        edges = {
+            nodes[child]["package"]: virtuals
+            for child, _, virtuals in nodes[trial["roots"][0]]["edges"]
+        }
+        self.assertEqual(edges["llvm"], ("c", "cxx"))
+        self.assertEqual(edges["gcc"], ("fortran",))
+        self.assertEqual(set(edges["gcc-runtime"]), {"libgfortran", "fortran-rt"})
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_gcc_version_and_runtime_selection(self):
+        externals = live["host_toolchain"](spack.repo.PATH)
+        host = max(externals["builtin.gcc"], key=lambda s: s.version)
+        if host.satisfies("@:12"):
+            self.skipTest("requires a host compiler newer than the synthetic GCC 12")
+        older = spack.externals.external_spec(
+            {
+                "spec": "gcc@12.3.0",
+                "prefix": host.external_path,
+                "extra_attributes": host.extra_attributes,
+            },
+            repo=spack.repo.PATH,
+        )
+        externals["builtin.gcc"] = [older, host]
+
+        def solve(roots, **kwargs):
+            cache = live["RecipeCache"]()
+            cache.externals.update(externals)
+            trial = resolve(roots, cache=cache, **kwargs)
+            self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+            return trial["selected"]
+
+        with spack.config.CONFIG.override("packages:gcc:version", []):
+            latest = solve(["zlib-ng"])
+            self.assertEqual(latest["builtin.gcc"], 1)
+            self.assertEqual(latest["builtin.gcc-runtime"], 1)
+            pinned = solve(["zlib-ng %c,cxx=gcc@12"])
+            self.assertEqual(pinned["builtin.gcc"], 0)
+            self.assertEqual(pinned["builtin.gcc-runtime"], 0)
+        with spack.config.CONFIG.override("packages:gcc:version", ["12"]):
+            self.assertEqual(solve(["zlib-ng"])["builtin.gcc"], 0)
+
+        installed = reference(["libsigsegv"])[0]
+
+        def factory(is_usable, configuration):
+            return [spack.spec_filter.SpecFilter(lambda: [installed], is_usable)]
+
+        binary = solve(["libsigsegv"], reuse=True, specs_factory=factory)
+        self.assertNotIn("builtin.gcc-runtime", binary)
+        mixed = solve(["libsigsegv", "zlib-ng %gcc@12"], reuse=True, specs_factory=factory)
+        self.assertEqual(mixed["builtin.gcc-runtime"], 0)
+        self.assertNotEqual(binary["builtin.libsigsegv"], mixed["builtin.libsigsegv"])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_fortran_compiler_capability(self):
+        cache = live["RecipeCache"]()
+        cache.externals.update(live["host_toolchain"](spack.repo.PATH))
+        compilers = cache.externals["builtin.gcc"]
+        if not any(s.satisfies("fortran") for s in compilers):
+            self.skipTest("requires a configured GCC with Fortran")
+        compilers.sort(key=lambda s: s.satisfies("fortran"))
+        roots = ["netcdf-fortran %fortran=gcc"]
+        trial = resolve(roots, cache=cache)
+        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+        self.assertTrue(compilers[trial["selected"]["builtin.gcc"]].satisfies("fortran"))
+        self.assertEqual(trial["roots"], [reference(roots)[0].dag_hash()])
+
+    def test_direct_gcc_requests(self):
+        compiler = reference(["zlib-ng"])[0]["gcc"]
+        for constraint in ("%gcc", f"%c=gcc@={compiler.version}"):
+            roots = [f"zlib-ng {constraint}"]
+            with self.subTest(constraint=constraint):
+                trial = resolve(roots)
+                self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                self.assertEqual(trial["roots"], [reference(roots)[0].dag_hash()])
+
+        missing = resolve(["zlib-ng %gcc@99"])
+        self.assertEqual(missing["status"], "unsupported")
+        self.assertIn("no configured host compiler", missing["diagnostic"])
+        self.assertEqual(resolve(["zlib-ng ^gcc"])["status"], "unsupported")
+        self.assertEqual(resolve(["zlib-ng %c=llvm %cxx=gcc"])["status"], "unsupported")
+        conflict = resolve(["libiconv@1.14 %gcc@5:"])
+        self.assertEqual(conflict["status"], "unsat")
+        self.assertIn("conflicts(@1.14) when %gcc@5:", str(conflict["reasons"]))
 
     def test_compiler_conflict_and_exact_libs(self):
         trial = resolve(["libiconv@1.14 libs:=static", "gcc@5:"])
