@@ -2787,3 +2787,22 @@ matching DAGs: ordinary HPC 100 38.45 / 19.51, frozen reuse 41.42 / 22.66,
 factored mixed targets with frozen reuse 42.38 / 32.57, `when_possible`
 37.25 / 25.53 and its serial HDF5 split 53.55 / 27.70. Concurrent load
 varied. These are not proofs of global preference equivalence.
+
+### P3.17: scoped propagation and verification cost (experimental)
+
+Distinct root requests use auxiliary domains that follow selected dependencies
+and require the same candidate IDs as the underlying graph. Identical scopes
+retain the direct filter. Reconstruction checks each requested closure.
+Builtin comparisons matched clingo for mixed `libpng~~shared` and `gzip`,
+and for `libiconv libs==static` and `libs==shared,static`. Conflicting
+`libpng~~shared` and `zlib-ng++shared` were rejected. Conditional definitions,
+overlapping multi-value requests and reuse still need broader coverage.
+
+Single in-process measurements, normal MaxSAT first, verification second:
+HPC 10 without duplicates took 2.77 / 2.73 s (5 / 8 rounds, matching root
+hashes). HPC 100 without duplicates failed early in both modes (0.84 / 0.60 s,
+py-pytest build conflict). With minimal duplicates HPC 100 solved in 19.00 s
+normally; verification was stopped after more than 160 s without a result.
+Skipping recipes without non-test edges still leaves a broad optimistic
+discount for other unexplored candidates. Keep verification opt-in pending
+transitive, value-specific bounds; no verified HPC 100 quality claim.

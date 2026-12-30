@@ -63,6 +63,24 @@ class Rule(NamedTuple):
     guards: tuple = ()
 
 
+def propagated_values(pkg, name, values, node=None):
+    if not pkg.has_variant(name):
+        return ()
+    for when, definition in pkg.variant_definitions(name):
+        if node is not None and not node.satisfies(when, deps=False):
+            continue
+        possible = definition.possible_values(when=node)
+        accepted = tuple(
+            v for v in values
+            if (v in possible if possible is not None else definition.single_value_validator(v))
+        )
+        if accepted:
+            if not definition.multi and len(accepted) > 1:
+                raise Unsupported(f"{pkg.name}: multiple propagated values for {name}")
+            return accepted
+    return ()
+
+
 def local(spec):
     if (
         spec.edges_to_dependencies()
@@ -910,17 +928,17 @@ class Metadata:
         self.cache = cache or RecipeCache()
         self.repo = spack.repo.PATH
         self.roots = [Spec(text) for text in roots]
+        self.scopes = [
+            {n: v.values for n, v in root.propagated_variants.items()} for root in self.roots
+        ]
         self.propagated = {}
+        self.scoped = False
         if any(s.propagated_variants for s in self.roots):
             if self.repo.repos[0].namespace != "builtin":
                 raise Unsupported("propagation requires builtin recipes")
-            for root in self.roots:
-                values = {n: v.values for n, v in root.propagated_variants.items()}
-                if values != {n: v.values for n, v in self.roots[0].propagated_variants.items()}:
-                    raise Unsupported("different propagation scopes require per-edge propagation")
-                if any(len(v) != 1 or not isinstance(v[0], bool) for v in values.values()):
-                    raise Unsupported("only boolean propagation is modeled")
-                self.propagated = values
+            self.scoped = any(scope != self.scopes[0] for scope in self.scopes)
+            if not self.scoped:
+                self.propagated = self.scopes[0]
             for root in self.roots:
                 root.propagated_variants.clear()
         for root in self.roots:
@@ -953,7 +971,7 @@ class Metadata:
             self.recipes = RecipeDomains(
                 self.roots, {**self.virtuals, "mpi": providers[0]}, self.repo, self.cache
             )
-            self.recipes.propagated = self.propagated
+            self.recipes.propagated = {n: v for scope in self.scopes for n, v in scope.items()}
         self.providers = list(
             dict.fromkeys(providers if providers is not None else ["multi-provider-mpi"])
         )
@@ -1132,9 +1150,13 @@ class Metadata:
                         } or not all(runtime.satisfies(s) for s in required.values()):
                             raise Unsupported(f"unmodeled GCC Fortran ABI for {runtime}")
             elif self.recipes:
-                for name, values in self.propagated.items():
-                    if pkg.has_variant(name):
-                        self.recipes.request(pkg, Spec(("+" if values[0] else "~") + name))
+                for scope in self.scopes if self.scoped else (self.propagated,):
+                    for name, values in scope.items():
+                        accepted = propagated_values(pkg, name, values)
+                        if accepted:
+                            options = self.recipes.axes.setdefault(key, {}).setdefault(name, [])
+                            if accepted not in options:
+                                options.append(accepted)
                 self.domains[key] = self.recipes.domain(pkg)
                 if self.reusable_candidates(key):
                     # Keep cached recipe IDs stable, including after a domain restart.
@@ -1387,10 +1409,8 @@ class Metadata:
         self.requests.append((key, index))
         requires = {}
         flags: Dict[str, dt.DepFlag] = {}
-        if self.propagated and key in self.packages and any(
-            name in self.domains[key][index].variants
-            and self.domains[key][index].variants[name].values != values
-            for name, values in self.propagated.items()
+        if self.propagated and key in self.packages and not self.accepts(
+            key, index, self.propagated
         ):
             self.rejected[key, index] = f"{key}: incompatible propagated variant"
         elif (key, index) in self.choices:
@@ -1548,10 +1568,21 @@ class Metadata:
             "unavailable": self.rejected.get((key, index)),
         }
 
+    def accepts(self, key, index, scope):
+        node = self.domains[key][index]
+        for name, values in scope.items():
+            if name in node.variants:
+                accepted = propagated_values(self.packages[key], name, values, node)
+                if accepted and set(node.variants[name].values) != set(accepted):
+                    return False
+        return True
+
     def explain(self, causes):
         origins = []
         for key, index, child in causes:
-            if child in self.cuts:
+            if key.startswith("@scope:") or (child and child.startswith("@scope:")):
+                origins.append(f"propagated variant constraint: {key} -> {child}")
+            elif child in self.cuts:
                 origins.append(self.cuts[child])
             elif key == MPI:
                 provider = self.domains[key][index]
@@ -1673,11 +1704,20 @@ class Metadata:
         for root in roots:
             spack.spec._inject_patches_variant(root, repo=self.repo)
         spack.spec.assign_hashes(roots, repo=self.repo)
-        if self.propagated:
-            for node in spack.traverse.traverse_nodes(roots):
-                for name, values in self.propagated.items():
-                    if name in node.variants and node.variants[name].values != values:
-                        raise Unsupported(f"{node.name}: propagation mismatch for {name}")
+        scopes = [
+            scope for i, scope in enumerate(self.scopes)
+            if not self.partial or selected[f"@input:{i}"] == 0
+        ]
+        for root, scope in zip(roots, scopes):
+            if not scope:
+                continue
+            for node in root.traverse():
+                for name, values in scope.items():
+                    if name in node.variants:
+                        pkg = self.repo.get_pkg_class(node.fullname)
+                        accepted = propagated_values(pkg, name, values, node)
+                        if accepted and set(node.variants[name].values) != set(accepted):
+                            raise Unsupported(f"{node.name}: propagation mismatch for {name}")
         for root, abstract in zip(roots, requests):
             if not root.satisfies(abstract):
                 raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")
@@ -1898,7 +1938,107 @@ def cut_unification(metadata, packages, selected):
     return True
 
 
-def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplete):
+def propagate_scopes(metadata, packages, offsets):
+    """Mirror selected paths, not every syntactically reachable recipe edge."""
+    domains = [
+        key for key in packages
+        if key in metadata.domains or key.startswith(("@route:", "@target:"))
+    ]
+    for position, scope in enumerate(metadata.scopes):
+        if not scope:
+            continue
+        prefix = f"@scope:{position}:"
+        if prefix not in offsets:
+            source = f"@input:{position}" if metadata.partial else "root"
+            child = metadata.domain(metadata.roots[position])
+            allowed = list(range(len(packages[child])))
+            packages[source][0]["requires"].append((prefix + child, allowed))
+            offsets[prefix] = []
+        for key in domains:
+            shadow = prefix + key
+            if shadow in packages:
+                continue
+            offsets[shadow] = [0] * len(packages[key])
+            packages[shadow] = []
+            for i in range(len(packages[key])):
+                valid = key not in metadata.packages or metadata.accepts(key, i, scope)
+                packages[shadow].append({"id": i, "requires": [(key, [i] if valid else [])]})
+                if valid and key in metadata.packages:
+                    for name, values in scope.items():
+                        for value in values:
+                            sources = metadata.imposed.setdefault((key, (name, value)), set())
+                            sources.add((shadow, i))
+        for key in domains:
+            shadow = prefix + key
+            for i, candidate in enumerate(packages[key]):
+                edges = candidate.get("requires", ())
+                for child, allowed in edges[offsets[shadow][i]:]:
+                    if prefix + child in packages:
+                        packages[shadow][i]["requires"].append((prefix + child, allowed))
+                offsets[shadow][i] = len(edges)
+
+
+def reachable_discounts(metadata, unseen, groups):
+    """Overapproximate reachable directives, merging duplicate slots by recipe name."""
+    targets = [
+        (metadata.packages[child].name, variant)
+        for _, _, child, variant, _ in groups
+    ]
+    all_targets = set(targets)
+    reachable = {}
+    paths = {}
+    direct = {}
+    for key, pkg in metadata.packages.items():
+        reachable.setdefault(pkg.name, set())
+        if key in metadata.externals:
+            continue
+        for i, node in enumerate(metadata.domains[key]):
+            edges = set()
+            discounts = set()
+            for when, deps in pkg.dependencies.items():
+                if not node.satisfies(when, deps=False):
+                    continue
+                for dep in deps.values():
+                    if not dep.depflag & ~dt.TEST:
+                        continue
+                    child = dep.spec.name
+                    if child == "mpi":
+                        edges.update(metadata.providers)
+                    else:
+                        edges.add(metadata.virtuals.get(child, child))
+                    if child in (*LANGUAGES, "fortran"):
+                        edges.update(("compiler-wrapper", "gcc-runtime"))
+                    for name, variant in dep.spec.variants.items():
+                        discounts.update((child, (name, v)) for v in variant.values)
+            direct[key, i] = discounts, edges
+            reachable[pkg.name].update(discounts & all_targets)
+            paths.setdefault(pkg.name, set()).update(edges)
+
+    # Unknown domains can introduce arbitrary new paths. Iterate to a fixed
+    # point because the union of alternative recipes need not be acyclic.
+    changed = True
+    while changed:
+        changed = False
+        for parent, edges in paths.items():
+            before = len(reachable[parent])
+            for child in edges:
+                reachable[parent].update(reachable.get(child, all_targets))
+            changed |= before != len(reachable[parent])
+    sources = {}
+    for candidate in unseen:
+        if candidate not in direct:
+            possible = all_targets
+        else:
+            possible, edges = direct[candidate]
+            for child in edges:
+                possible.update(reachable.get(child, all_targets))
+        for target in possible & all_targets:
+            sources.setdefault(target, []).append(candidate)
+    return [sources.get(target, []) for target in targets]
+
+
+def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplete,
+                    metadata=None, groups=None):
     """Bound the benefit of any as-yet unseen directives in the current domains."""
     unseen = [
         (key, i)
@@ -1908,13 +2048,18 @@ def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplet
     ]
     if not unseen or not any(cost[level] for level, *_ in variants):
         return []
-    if len(unseen) * len(variants) > 1_000_000:
+    discounts = (
+        reachable_discounts(metadata, unseen, groups)
+        if metadata is not None and not metadata.scoped
+        else [unseen] * len(variants)
+    )
+    if not any(discounts):
+        return []
+    if sum(map(len, discounts)) > 1_000_000:
         raise Unsupported("variant verification exceeds the small-graph budget")
-    # Overestimate the discount: a single unexplored selection could waive
-    # every conditional charge, even through a not-yet-discovered dependency.
     optimistic = [
-        (level, name, ids, sources + unseen, weight)
-        for level, name, ids, sources, weight in variants
+        (level, name, ids, sources + extra, weight)
+        for (level, name, ids, sources, weight), extra in zip(variants, discounts)
     ]
     bound = encoding["maxsat"](
         packages, prices, price_roles=roles, variant_prices=optimistic, lazy_cycle_checks=True
@@ -1926,6 +2071,13 @@ def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplet
     pending = [(k, i) for k, i in unseen if bound["selected"].get(k) == i]
     if not pending:
         raise RuntimeError("variant bound improved without an unexplored selection")
+    # Amortize cold verification across sibling alternatives of a witness.
+    witnesses = {k for k, _ in pending}
+    for candidate in unseen:
+        if len(pending) >= 16:
+            break
+        if candidate[0] in witnesses and candidate not in pending:
+            pending.append(candidate)
     return pending
 
 
@@ -1939,6 +2091,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
     price_roles = {}
     variant_groups = {}
     source_count = 0
+    scope_offsets = {}
     inputs_by_key: Dict[str, Dict[str, Spec]] = {}
     builds: Dict[Tuple[str, int], int] = {}
     compiler_ties: Dict[Tuple[str, int], int] = {}
@@ -2055,7 +2208,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                                 if rank:
                                     penalties[level][name, i] = rank
                                 for variant, weight, missing in changes:
-                                    if metadata.propagated.get(variant[0]) == (variant[1],):
+                                    if variant[1] in metadata.propagated.get(variant[0], ()):
                                         continue
                                     priority = penalties[level + 1]
                                     if missing:
@@ -2131,6 +2284,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
 
         if changed:
             raise DomainChanged
+        if metadata.scoped:
+            propagate_scopes(metadata, packages, scope_offsets)
         if engine == "pubgrub":
             result = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
         else:
@@ -2258,7 +2413,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
             if engine == "maxsat-verify" and metadata.recipes:
                 pending = hidden_imposers(
                     encoding, packages, [*prices, guard_ties], price_roles,
-                    variant_prices, result["cost"], metadata.incomplete,
+                    variant_prices, result["cost"], metadata.incomplete, metadata, variant_groups,
                 )
                 if pending:
                     continue

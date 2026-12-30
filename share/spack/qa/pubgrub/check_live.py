@@ -321,7 +321,17 @@ class BuiltinRecipes(unittest.TestCase):
             trial = resolve([root])
             self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
             self.assertEqual(trial["roots"], [expected.dag_hash()])
-        self.assertEqual(resolve(["m4++sigsegv", "gzip"])["status"], "unsupported")
+        for roots in (
+            ["m4++sigsegv", "gzip"],
+            ["libpng~~shared", "gzip"],
+            ["libiconv libs==static"],
+            ["libiconv libs==shared,static"],
+        ):
+            with self.subTest(roots=roots):
+                trial = resolve(roots)
+                self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                self.assertEqual(trial["roots"], [s.dag_hash() for s in reference(roots)])
+        self.assertEqual(resolve(["libpng~~shared", "zlib-ng++shared"])["status"], "unsat")
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_explicit_and_imposed_root_variants(self):
