@@ -555,6 +555,72 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assert_variant_parity(expected, actual)
                 self.assertEqual(expected[0].dag_hash(), actual[0].dag_hash())
 
+    def check_native_preferences(self, request, settings, *, reuse=False):
+        with contextlib.ExitStack() as stack:
+            config = spack.config.CONFIG
+            stack.enter_context(config.override("concretizer:solver", "maxsat"))
+            stack.enter_context(config.override("concretizer:reuse", reuse))
+            stack.enter_context(config.override("concretizer:concretization_cache:enable", False))
+            for path, value in settings.items():
+                stack.enter_context(config.override(f"packages:{path}", value))
+            context = spack.context.default()
+            expected = asp.Solver(context=context).solve([Spec(request)]).specs
+            solver = spack.solver.create_solver(context=context)
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                result, _, stats = solver.solve_with_stats([Spec(request)])
+            self.assert_variant_parity(expected, result.specs)
+            self.assertEqual(result.specs[0].dag_hash(), expected[0].dag_hash())
+            self.assertEqual(list(result.specs_by_input), [Spec(request)])
+            return result.specs[0], stats
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_version_preferences(self):
+        root, _ = self.check_native_preferences(
+            "m4",
+            {
+                "m4:version": ["1.4.17:1.4.19", "1.4.19:"],
+                "libsigsegv:version": ["2.12:2.14", "2.14:"],
+            },
+        )
+        self.assertTrue(root.satisfies("@1.4.19 ^libsigsegv@2.14"))
+        root, _ = self.check_native_preferences(
+            "m4@1.4.20:",
+            {
+                "m4:version": ["1.4.19", "1.4.20"],
+                "m4:prefer": [{"spec": "~sigsegv", "when": "@1.4.20"}],
+            },
+        )
+        self.assertTrue(root.satisfies("@1.4.20~sigsegv"))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_strong_preferences(self):
+        for settings in (
+            {"m4:version": ["1.4.20"], "m4:prefer": ["@1.4.19"]},
+            {"m4:prefer": [{"spec": "@1.4.19", "when": "+sigsegv"}]},
+            {"m4:prefer": ["~sigsegv", "+sigsegv"]},
+            {"libsigsegv:prefer": ["@9"]},
+        ):
+            with self.subTest(settings=settings):
+                self.check_native_preferences("m4", settings)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_preference_fallback(self):
+        for path, value in (
+            ("m4:version", ["999"]),
+            ("m4:prefer", ["%gcc"]),
+            ("mpi:prefer", ["mpich"]),
+        ):
+            with self.subTest(path=path), spack.config.CONFIG.override(
+                "concretizer:solver", "maxsat"
+            ), spack.config.CONFIG.override(f"packages:{path}", value), patch.object(
+                asp.Solver, "solve_with_stats"
+            ) as fallback:
+                solver = spack.solver.create_solver(context=spack.context.default())
+                solver.solve_with_stats([Spec("m4")])
+                fallback.assert_called_once()
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_reused_variant_parity(self):
         artifact = reference(["m4~sigsegv"])[0]

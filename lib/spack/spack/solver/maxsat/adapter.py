@@ -220,15 +220,27 @@ def fixed_c_edges(template):
     return template.copy().edges_to_dependencies()
 
 
-def compiler_version_ranks(compilers):
-    """Honor configured version ranges, then prefer newer host releases."""
-    versions = sorted({s.version for s in compilers}, reverse=True)
-    preferences = spack.context.default().config.get(f"packages:{compilers[0].name}:version", [])
+def preferred_versions(name, versions, preferences):
+    """Expand each packages.yaml range newest first, then keep the recipe order."""
     ordered = []
     for preference in preferences:
-        constraint = spack.version.ver(str(preference))
-        ordered.extend(v for v in versions if v.satisfies(constraint))
-    return {v: i for i, v in enumerate(dict.fromkeys(ordered + versions))}
+        constraint = spack.version.ver(preference)
+        if isinstance(constraint, spack.version.GitVersion):
+            raise Unsupported(f"{name}: Git version preference {preference}")
+        matches = sorted((v for v in versions if v.satisfies(constraint)), reverse=True)
+        if not matches:
+            # Clingo may know additional reusable versions, or diagnose a config error.
+            raise Unsupported(f"{name}: no known release matches preference {preference}")
+        ordered.extend(matches)
+    return tuple(dict.fromkeys([*ordered, *versions]))
+
+
+def compiler_version_ranks(compilers):
+    """Honor configured version ranges, then prefer newer host releases."""
+    name = compilers[0].name
+    versions = sorted({s.version for s in compilers}, reverse=True)
+    preferences = spack.context.default().config.get(f"packages:{name}:version", [])
+    return {v: i for i, v in enumerate(preferred_versions(name, versions, preferences))}
 
 
 class GccRuntime:
@@ -329,6 +341,7 @@ class RecipeCache:
 
     def __init__(self):
         self.versions = {}
+        self.version_preferences = {}
         self.externals = {}
         self.selector = None
         self.nonbuildable = set()
@@ -342,11 +355,28 @@ class RecipeCache:
     def read_package_rules(self, context):
         from spack.solver.requirements import RequirementParser
 
-        entries = {
-            name: entry
-            for name, entry in context.config.get("packages", {}).items()
-            if entry.get("require") or entry.get("conflict")
-        }
+        entries = {}
+        for name, entry in context.config.get("packages", {}).items():
+            if entry.get("version"):
+                if (
+                    name in ("glibc", "gcc-runtime")
+                    or not context.repo.exists(name)
+                    or context.repo.is_virtual_safe(name)
+                    or context.repo.get_pkg_class(name).name != name
+                ):
+                    raise Unsupported(f"unsupported version policy for {name}")
+                self.version_preferences[name] = entry["version"]
+            if entry.get("require") or entry.get("conflict") or entry.get("prefer"):
+                # The default iconv preference is already the sole modeled provider.
+                if (
+                    name == "iconv"
+                    and entry.get("prefer") == ["libiconv"]
+                    and not entry.get("require")
+                    and not entry.get("conflict")
+                    and context.config.get("packages:all:providers:iconv", [])[:1] == ["libiconv"]
+                ):
+                    continue
+                entries[name] = entry
         if not entries:
             return
         parser = RequirementParser(configuration=context.config, repo=context.repo)
@@ -387,7 +417,11 @@ class RecipeCache:
     def load_rules(self, parser, pkg):
         from spack.solver.requirements import RequirementKind
 
-        rules = parser.rules_from_require(pkg) + parser.rules_from_conflict(pkg)
+        rules = (
+            parser.rules_from_require(pkg)
+            + parser.rules_from_prefer(pkg)
+            + parser.rules_from_conflict(pkg)
+        )
         self.package_rules[pkg.name] = []
         for rule in rules:
             predicates = (rule.condition, *rule.requirements)
@@ -472,6 +506,7 @@ class RecipeDomains:
         self.preferred = {}
         self.definitions = {}
         self.releases = cache.versions
+        self.version_preferences = cache.version_preferences
         self.version_filter = cache.version_filter
         self.package_rules = cache.package_rules
         self.family_choices = {}
@@ -709,7 +744,9 @@ class RecipeDomains:
             versions = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)
             if not versions:
                 raise Unsupported(f"{pkg.fullname}: no declared versions")
-            self.releases[pkg.fullname] = tuple(versions)
+            self.releases[pkg.fullname] = preferred_versions(
+                pkg.name, versions, self.version_preferences.get(pkg.name, ())
+            )
         return self.releases[pkg.fullname]
 
     @staticmethod
@@ -733,14 +770,33 @@ class RecipeDomains:
                     weight = order.index(value) + 1 if value in order else 100
                     yield (name, value), weight, False
 
+    def variant_changes(self, spec, active):
+        changes = tuple(self.variant_costs(spec, active))
+        rules = self.package_rules.get(spec.name)
+        if not changes or not rules:
+            return changes
+        # A satisfied member imposes its values, but the group's guard does not.
+        imposed = {
+            (name, value)
+            for rule in rules
+            if spec.satisfies(rule.condition)
+            for option in rule.requirements
+            if spec.satisfies(option)
+            for name, variant in option.variants.items()
+            for value in variant.values
+        }
+        return tuple(change for change in changes if change[0] not in imposed)
+
     def candidate_cost(self, pkg, spec):
         versions = self.versions(pkg)
+        if pkg.name in self.version_preferences and spec.version not in versions:
+            raise Unsupported(f"{pkg.name}: preferred release order includes undeclared versions")
         rank = versions.index(spec.version) if spec.version in versions else len(versions)
         active = {}
         for when, definitions in self.definitions[pkg.fullname]:
             if spec.satisfies(when):
                 active.update((name, variant) for name, variant, _ in definitions)
-        return rank, tuple(self.variant_costs(spec, active))
+        return rank, self.variant_changes(spec, active)
 
     def condition(self, when):
         # Direct build-tool conditions are rechecked against the selected graph.
@@ -806,6 +862,9 @@ class RecipeDomains:
                     self.alternatives(pkg, option)
         # Keep alternatives that disable an otherwise conflicting root requirement.
         for when, deps in pkg.dependencies.items():
+            # Avoiding a dependency can save a high-priority preference penalty.
+            if any(self.package_rules.get(name) for name in deps):
+                self.alternatives(pkg, when)
             for name in sorted(deps.keys() & self.by_name.keys()):
                 if any(not root.intersects(deps[name].spec) for root in self.by_name[name]):
                     self.alternatives(pkg, when)
@@ -903,7 +962,7 @@ class RecipeDomains:
                             raise Unsupported(f"{key}: conditional value budget exceeded")
                         pending.extend({**choices, invalid: (v,)} for v in options)
                     continue
-                changes = tuple(self.variant_costs(node, active))
+                changes = self.variant_changes(node, active)
                 groups = {}
                 for when, predicate in guarded:
                     if node.satisfies(when, deps=False):
@@ -2468,6 +2527,12 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
     scope_offsets = {}
     inputs_by_key: Dict[str, Dict[str, Spec]] = {}
     builds: Dict[Tuple[str, int], int] = {}
+    price_builds = (
+        metadata.partial
+        or metadata.inventory
+        or metadata.cache.package_rules
+        or metadata.cache.default_rules
+    )
     compiler_ties: Dict[Tuple[str, int], int] = {}
     family_costs: Dict[Tuple[str, int], int] = {}
     if metadata.inventory:
@@ -2618,7 +2683,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                 n += not candidate.satisfies(guard)
                             if n:
                                 guard_ties[child, i] = n
-                        if metadata.inventory or metadata.partial:
+                        if price_builds:
                             builds.update({(child, i): 1 for i in range(len(costs))})
                     elif child != "builtin.gcc-runtime":
                         # The runtime's matching compiler already carries its version cost.
@@ -2685,7 +2750,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
             result = encoding.solve(packages, measure=True, lazy_cycle_checks=True)
         else:
             prices = objectives
-            if metadata.partial and not metadata.inventory:
+            if price_builds and not metadata.inventory:
                 prices = [*objectives[:4], builds, *objectives[4:]]
             if metadata.inventory:
                 prices = [
@@ -2720,7 +2785,15 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 # Keep levels stable across frames, including empty missing-default levels.
                 expanded = []
                 for price in prices:
+                    if price is objectives[2] or price is installed[2]:
+                        continue
                     expanded.append(price)
+                    # Only roots rank releases before non-default variants. For
+                    # dependencies, release weight falls between the variant levels.
+                    if price is objectives[3]:
+                        expanded.append(objectives[2])
+                    elif price is installed[3]:
+                        expanded.append(installed[2])
                     if id(price) in missing_defaults:
                         expanded.append(missing_defaults[id(price)])
                 prices = expanded
