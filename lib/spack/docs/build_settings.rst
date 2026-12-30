@@ -78,9 +78,11 @@ of exceptions, the backend checks compiler identity per language across
 the root unification set. Restricted mixing with installed artifacts,
 partial rounds, or additional externals still requires clingo.
 
-MaxSAT handles ``require`` (including ordered ``one_of`` and ``any_of``)
-and ``conflict`` rules on versions and Boolean variants, including local
-``when`` conditions and applicable ``packages:all`` defaults. For ordinary
+MaxSAT handles ``require`` (including ordered ``one_of`` and ``any_of``),
+``prefer`` and ``conflict`` rules on versions and Boolean variants, including
+local ``when`` conditions and applicable ``packages:all`` defaults. It
+supports ordered release ranges and package variant defaults. Complex
+conditions, ambiguous defaults and Git preferences use clingo. For ordinary
 virtual dependencies it can require a single named provider, such as
 ``zlib-api: {require: zlib}``. MPI also supports an ordered list of
 provider alternatives. Compiler virtual policies, conditional provider

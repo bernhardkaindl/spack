@@ -147,7 +147,16 @@ class Solver(asp.Solver):
         if any(repo.namespace != "builtin" for repo in self.context.repo.repos):
             return "non-builtin repository"
         for name, entry in config.get("packages", {}).items():
-            if entry.get("variants"):
+            if (
+                entry.get("variants")
+                and name != "all"
+                and (
+                    name in ("gcc", "llvm", "glibc", "gcc-runtime")
+                    or not self.context.repo.exists(name)
+                    or self.context.repo.is_virtual_safe(name)
+                    or self.context.repo.get_pkg_class(name).name != name
+                )
+            ):
                 return f"package policy for {name}"
             if entry.get("buildable") is False and (
                 name == "all" or self.context.repo.is_virtual_safe(name)
