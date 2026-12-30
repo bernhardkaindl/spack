@@ -84,3 +84,33 @@ Ran the QA driver with `bin/spack -m python`, `--expect 5.5.0`, first
   10/9/10 nodes, 23/18/23 edges and 18/16/18 variant entries.
 * Existing `check_clingo_incremental.py`: **4/4 passed in 2.535 s**,
   including its expected conflicts. Real versioned m4 still pending.
+
+## 2026-12-31 - real m4 and version invalidation at `00ded6dfba24`
+
+One serial pair of `nice -n 19` factory runs, stock first, with the
+[versioned inputs](lib/spack/docs/solver/clingo-incremental.md#versioned-root-check-p334).
+Local `spack-packages` `9bf2c8fb3753`, GCC 13.3.0, empty isolated store,
+5.5.0 LEGACY `clingo.Control`. Unified solves, no answer cache or installed
+spec reuse, no retries. Times are seconds, **stock / selected**; stock
+grounded at call 0 on every request.
+
+| m4 request | Selected route / call | Ground | Search | Wall |
+| --- | --- | --- | --- | --- |
+| `@1.4.20+sigsegv` | initial / 0 | 4.508 / 4.055 | 4.360 / 3.832 | 13.309 / 11.752 |
+| `@1.4.20~sigsegv` | reuse / 1 | 4.772 / none | 4.049 / 0.754 | 12.234 / 2.776 |
+| `@1.4.20+sigsegv` | reuse / 2 | 4.385 / none | 4.123 / 0.465 | 10.764 / 2.158 |
+| `@1.4.19~sigsegv` | fresh / 0 | 4.217 / 4.121 | 4.085 / 3.977 | 10.571 / 10.552 |
+| `@1.4.20+sigsegv` | initial / 0 | 4.292 / 4.332 | 3.916 / 3.863 | 10.540 / 10.820 |
+
+* All five complete outcomes matched stock, including the 37 costs, criteria,
+  requested versions, ordered root and dependency hashes, edges and actual
+  variants. Three distinct ASP inputs; all three `@1.4.20+sigsegv` outcomes
+  were identical. The Boolean and libsigsegv dependency both toggled on/off
+  as requested. Nodes / edges / variant entries: 9/29/26 on, 8/23/25 off
+  at 1.4.20 and 8/23/26 off at 1.4.19.
+* The edits spent 1.548 / 1.290 s in setup and 0.131 / 0.107 s reassigning
+  guards. Changing the version discarded the previous control; returning
+  to the original version started a new one, not a saved answer.
+* Ready for opt-in evaluation only. One correlated sequence on a busy
+  host, not a throughput or cold-start claim. No broader benchmark, proof
+  about tied optima or support for editing versions or partial rounds.

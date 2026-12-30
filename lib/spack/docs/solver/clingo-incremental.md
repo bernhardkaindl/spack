@@ -29,8 +29,9 @@ facts, rules and costs. This does not prove identical choices among tied
 optima.
 
 Each request gets a new selector, setup, callback, spec reconstruction and
-post-processing. Only the grounded control and its immutable program description
-can carry over. The driver compares the fixed sorted ASP (except `% Spec:`
+post-processing. The session retains the grounded control, its program
+description, the native call count and the previous request's required
+facts. The driver compares the fixed sorted ASP (except `% Spec:`
 comments), the full set of guardable facts and the exact rule text. It
 checks that the requested facts are present, and that the opposite reason
 and imposed constraints are absent. Recipes may supply either effect message
@@ -72,6 +73,22 @@ a `reuse` must increment the actual native call counter without another
 ground. The comparison includes the chosen `hash` attributes, not just DAG
 hashes that could also be obtained by rebuilding. It visits dependencies of
 reused nodes even when clingo assigns them no separate node ID.
+
+### Versioned root check (p334)
+
+Use both factory commands above with these roots and edits instead:
+
+```bash
+'m4@1.4.20+sigsegv' --edit 'm4@1.4.20~sigsegv' \
+  --edit 'm4@1.4.20+sigsegv' --edit 'm4@1.4.19~sigsegv'
+```
+
+With the automatic final restore, the selected routes were `initial`,
+`reuse`, `reuse`, `fresh`, `initial` (native calls 0/1/2/0/0). Only the
+two Boolean changes at the same version avoided grounding. All five
+outcomes matched stock, including the absence and return of libsigsegv.
+See the [p334 log](../../../../dev-log-p334-incremental-edits.md) for the
+paired timings, version invalidation and versioned conflict checks.
 
 ### 5.5.0 factory results
 
