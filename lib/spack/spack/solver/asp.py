@@ -101,7 +101,7 @@ from .requirements import RequirementKind, RequirementOrigin, RequirementParser,
 from .result import Answer, Result, SpecDict, build_criteria_names
 from .reuse import ReusableSpecsSelector, SpecFiltersFactory
 from .runtimes import COMPILER_WRAPPER_LANGUAGES, RuntimePropertyRecorder
-from .versions import Provenance
+from .versions import Provenance, version_ranges
 
 if TYPE_CHECKING:
     import spack.concretize
@@ -500,6 +500,8 @@ class ErrorHandler:
         self.input_specs = input_specs
         self.full_model = None
         self.refused_deprecations = refused_deprecations
+        self._condition_reasons: Dict[str, str] = {}
+        self._parents: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
 
     def multiple_values_error(self, attribute, pkg):
         return f'Cannot select a single "{attribute}" for package "{pkg}"'
@@ -519,12 +521,7 @@ class ErrorHandler:
         return f"{text}; {entry.msg}" if entry.msg else text
 
     def _get_cause_tree(
-        self,
-        cause: Tuple[str, str],
-        conditions: Dict[str, str],
-        condition_causes: List[Tuple[Tuple[str, str], Tuple[str, str]]],
-        seen: Set,
-        indent: str = "        ",
+        self, cause: Tuple[str, str], seen: Set, indent: str = "        "
     ) -> List[str]:
         """
         Implementation of recursion for self.get_cause_tree. Much of this operates on tuples
@@ -532,15 +529,13 @@ class ErrorHandler:
         the former held in the condition set represented by the latter.
         """
         seen.add(cause)
-        parents = [c for e, c in condition_causes if e == cause and c not in seen]
-        local = f"required because {conditions[cause[0]]} "
+        parents = [c for c in self._parents.get(cause, ()) if c not in seen]
+        local = f"required because {self._condition_reasons[cause[0]]} "
 
         return [indent + local] + [
             c
             for parent in parents
-            for c in self._get_cause_tree(
-                parent, conditions, condition_causes, seen, indent=indent + "  "
-            )
+            for c in self._get_cause_tree(parent, seen, indent=indent + "  ")
         ]
 
     def get_cause_tree(self, cause: Tuple[str, str]) -> List[str]:
@@ -553,12 +548,13 @@ class ErrorHandler:
         Returns:
             A list of strings describing the causes, formatted to display tree structure.
         """
-        conditions: Dict[str, str] = dict(extract_args(self.full_model, "condition_reason"))
-        condition_causes: List[Tuple[Tuple[str, str], Tuple[str, str]]] = [
-            ((Effect, EID), (Cause, CID))
-            for Effect, EID, Cause, CID in extract_args(self.full_model, "condition_cause")
-        ]
-        return self._get_cause_tree(cause, conditions, condition_causes, set())
+        # All causes refer to the same diagnostic model. Index it once in model order,
+        # but start a fresh traversal for each explanation.
+        if not self._condition_reasons:
+            self._condition_reasons = dict(extract_args(self.full_model, "condition_reason"))
+            for effect, eid, parent, pid in extract_args(self.full_model, "condition_cause"):
+                self._parents.setdefault((effect, eid), []).append((parent, pid))
+        return self._get_cause_tree(cause, set())
 
     def handle_error(self, msg, *args):
         """Handle an error state derived by the solver."""
@@ -2242,23 +2238,8 @@ class SpackSolverSetup:
             possible_versions = sorted_versions.get(pkg_name)
             if possible_versions is None:
                 continue
-            for versions in sorted(set_of_versions):
-                # Look for contiguous ranges of versions that satisfy the constraint
-                start_idx = None
-                for current_idx, v in enumerate(possible_versions):
-                    if v.satisfies(versions):
-                        if start_idx is None:
-                            start_idx = current_idx
-                    elif start_idx is not None:
-                        # End of a contiguous satisfying range found
-                        version_range = fn.version_range(versions, start_idx, current_idx - 1)
-                        self.gen.pkg_fact(pkg_name, version_range)
-                        start_idx = None
-                if start_idx is not None:
-                    version_range = fn.version_range(
-                        versions, start_idx, len(possible_versions) - 1
-                    )
-                    self.gen.pkg_fact(pkg_name, version_range)
+            for versions, start, end in version_ranges(possible_versions, sorted(set_of_versions)):
+                self.gen.pkg_fact(pkg_name, fn.version_range(versions, start, end))
             self.gen.newline()
 
     def collect_virtual_constraints(self):
@@ -2509,9 +2490,15 @@ class SpackSolverSetup:
             )
         self._validate_input_specs(specs)
         self.gen = ProblemInstanceBuilder()
+        # Parsing compiler externals also computes package hashes. Share the result within
+        # this setup, before any compiler is excluded as a candidate for the solve.
+        configured_compilers = spack.compilers.config.all_compilers_from(
+            self.context.config, repo=self.context.repo
+        )
+        libcs = spack.externals_config.all_libcs(self.context, compilers=configured_compilers)
         self.clauses = SpecClauseGenerator(
             repo=self.context.repo,
-            libcs=sorted(spack.externals_config.all_libcs(self.context)),
+            libcs=sorted(libcs),
             explicitly_required_namespaces={
                 node.name: node.namespace
                 for node in traverse.traverse_nodes(specs)
@@ -2524,7 +2511,9 @@ class SpackSolverSetup:
         compilers_from_reuse = {
             x for x in reuse if x.name in supported_compilers and not x.external
         }
-        candidate_compilers = possible_compilers(context=self.context)
+        candidate_compilers = possible_compilers(
+            context=self.context, configured_compilers=configured_compilers
+        )
         # Compilers installed by Spack are candidates for the solve, no matter what
         # "concretizer:reuse" says. Their link and run dependencies are needed to impose a
         # reused compiler, but they must not become reusable specs on their own: that is up
@@ -2565,7 +2554,7 @@ class SpackSolverSetup:
                 self.gen.fact(fn.host_libc(libc.name, libc.version))
 
         self.gen.newline()
-        for pkg_name in spack.compilers.config.supported_compilers(repo=self.context.repo):
+        for pkg_name in supported_compilers:
             self.gen.fact(fn.compiler_package(pkg_name))
 
         # Calculate develop specs
@@ -3044,12 +3033,20 @@ class ProblemInstanceBuilder:
         self.asp_problem.append("")
 
 
-def possible_compilers(*, context: "spack.context.SpackContext") -> Set["spack.spec.Spec"]:
+def possible_compilers(
+    *,
+    context: "spack.context.SpackContext",
+    configured_compilers: Optional[Iterable[spack.spec.Spec]] = None,
+) -> Set["spack.spec.Spec"]:
     result = set()
 
     cache = FileCompilerCache(context.misc_cache)
     # Compilers defined in configuration
-    for c in spack.compilers.config.all_compilers_from(context.config, repo=context.repo):
+    if configured_compilers is None:
+        configured_compilers = spack.compilers.config.all_compilers_from(
+            context.config, repo=context.repo
+        )
+    for c in configured_compilers:
         detector = CompilerPropertyDetector(c, repo=context.repo, cache=cache)
         if spack.platforms.using_libc_compatibility() and not c_compiler_runs(detector):
             try:

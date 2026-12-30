@@ -43,6 +43,7 @@ import spack.solver.core
 import spack.solver.input_analysis
 import spack.solver.result
 import spack.solver.reuse
+import spack.solver.versions
 import spack.spec
 import spack.spec_filter
 import spack.store
@@ -1659,6 +1660,25 @@ spack:
         s = Spec(spec_str)
         with pytest.raises(vt.UnknownVariantError):
             s = spack.concretize.concretize_one(s)
+
+    def test_multiple_conflicts_share_condition_data(self, monkeypatch):
+        """Decode the error model once, but explain both roots for each conflict."""
+        extract = spack.solver.asp.extract_args
+        predicates = []
+
+        def record_extraction(model, predicate_name):
+            predicates.append(predicate_name)
+            return extract(model, predicate_name)
+
+        monkeypatch.setattr(spack.solver.asp, "extract_args", record_extraction)
+        solver = spack.solver.asp.Solver(context=spack.context.default())
+        specs = [Spec("mpileaks+debug+opt"), Spec("mpileaks~debug~opt")]
+        with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as exc:
+            solver.solve(specs)
+
+        for spec in specs:
+            assert str(exc.value).count(f"required because {spec} requested explicitly") == 2
+        assert predicates.count("condition_reason") == predicates.count("condition_cause") == 1
 
     @pytest.mark.regression("22533")
     @pytest.mark.parametrize(
@@ -3354,6 +3374,30 @@ def test_reusable_externals_different_spec(mock_packages, tmp_path: pathlib.Path
         local=False,
         repo=spack.repo.PATH,
     )
+
+
+@pytest.mark.parametrize(
+    "candidates,constraints,expected",
+    [
+        (
+            ["1", "1.2rc1", "1.2", "1.2.1", "1.3", "2"],
+            ["1.2", "=1.2", "=1.1", "=3", "3:", ":1.2", "1.3:"],
+            [("1.2", 2, 3), ("=1.2", 2, 2), (":1.2", 0, 3), ("1.3:", 4, 5)],
+        ),
+        (["1", "3", "4", "5"], ["1,3,5"], [("1,3,5", 0, 1), ("1,3,5", 3, 3)]),
+        (
+            ["1", "git.dev=1", "2", "git.dev=3:"],
+            ["1", "=1", "git.dev"],
+            [("1", 0, 1), ("=1", 0, 0), ("git.dev", 1, 1), ("git.dev", 3, 3)],
+        ),
+    ],
+)
+def test_version_ranges(candidates, constraints, expected):
+    """Range facts must be maximal, inclusive and in constraint order."""
+    ranges = spack.solver.versions.version_ranges(
+        sorted(Version(v) for v in candidates), [VersionList(c) for c in constraints]
+    )
+    assert [(str(c), start, end) for c, start, end in ranges] == expected
 
 
 def test_concretization_version_order():
@@ -6107,6 +6151,23 @@ def test_concrete_input_specs_skip_the_dependency_precheck(mock_packages, config
 
     # the concrete one is not
     spack.solver.asp.SpackSolverSetup(context=spack.context.default()).setup([spec])
+
+
+def test_compiler_configuration_is_read_once_per_setup(config, mock_packages, monkeypatch):
+    """Libc detection and compiler selection share a snapshot, but not across solve rounds."""
+    context = spack.context.default()
+    packages = spack.externals_config.external_config_with_implicit_externals(context)
+    compilers = spack.compilers.config.all_compilers_from(context.config, repo=context.repo)
+    snapshots = iter([compilers, []])
+    monkeypatch.setattr(
+        spack.compilers.config, "all_compilers_from", lambda config, *, repo: next(snapshots)
+    )
+
+    setup = spack.solver.asp.SpackSolverSetup(context=context)
+    setup.setup([Spec("brillig")], packages_with_externals=packages)
+    assert setup.possible_compilers
+    setup.setup([Spec("brillig")], packages_with_externals=packages)
+    assert not setup.possible_compilers
 
 
 #: conftest.py disables compiler detection for every test, the tests below need the real one

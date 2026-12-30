@@ -4,7 +4,7 @@
 """Helpers to build an ExternalSpecsParser from Spack configuration."""
 
 import itertools
-from typing import TYPE_CHECKING, Any, Dict, Set
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Set
 
 import spack.compilers.config
 import spack.compilers.libraries
@@ -74,13 +74,18 @@ def external_config_with_implicit_externals(
     return packages_yaml
 
 
-def all_libcs(context: "spack.context.SpackContext") -> Set[spack.spec.Spec]:
+def all_libcs(
+    context: "spack.context.SpackContext", *, compilers: Optional[Iterable[spack.spec.Spec]] = None
+) -> Set[spack.spec.Spec]:
     """Return a set of all libc specs targeted by any configured compiler. If none, fall back to
-    libc determined from the current Python process if dynamically linked.
+    libc determined from the current Python process if dynamically linked. Pass ``compilers``
+    to reuse the configured compiler specs when they have already been parsed.
     """
+    if compilers is None:
+        compilers = spack.compilers.config.all_compilers_from(context.config, repo=context.repo)
     cache = spack.compilers.libraries.FileCompilerCache(context.misc_cache)
     libcs = set()
-    for c in spack.compilers.config.all_compilers_from(context.config, repo=context.repo):
+    for c in compilers:
         candidate = spack.compilers.libraries.CompilerPropertyDetector(
             c, repo=context.repo, cache=cache
         ).default_libc()
