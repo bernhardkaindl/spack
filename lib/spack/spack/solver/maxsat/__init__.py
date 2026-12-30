@@ -79,6 +79,9 @@ def _result(
 
 
 def _worker_failure(exc: Exception) -> None:
+    if isinstance(exc, json.JSONDecodeError):
+        # Worker decoding errors are wrapped at the transport boundary.
+        raise exc
     if isinstance(exc, OSError) and not isinstance(exc, BrokenPipeError):
         if exc.filename != str(encoding.BINARY):
             raise exc

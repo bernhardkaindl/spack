@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import spack.paths
 
 MAXSAT_PROTOCOL = 1
+WORKER_EXIT_TIMEOUT = 2
 BINARY = pathlib.Path(__file__).parent / "worker" / "target" / "release" / "spack-maxsat"
 if not BINARY.is_file():
     BINARY = pathlib.Path(spack.paths.opt_path) / "maxsat" / "bin" / "spack-maxsat"
@@ -36,34 +37,58 @@ class SearchTimeout(Exception):
 
 
 @contextlib.contextmanager
-def maxsat_worker(deadline=None):
-    """Stream independent fixtures or the successive deltas of one live graph."""
-    with subprocess.Popen(
-        [str(BINARY), "--maxsat-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    ) as proc:
-        timer = None
-        if deadline is not None:
-            timer = threading.Timer(deadline - time.monotonic(), proc.kill)
-            timer.start()
+def _worker_process(command):
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError as exc:
+        raise subprocess.SubprocessError(f"could not start worker: {exc}") from exc
+    with proc:
         try:
             yield proc
-            assert proc.stdin is not None
-            proc.stdin.close()
-            if proc.wait():
-                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            # Popen.__exit__ would flush pending writes to a dead child and
+            # replace the original exception (including a deadline) with EPIPE.
+            if proc.stdin is not None and not proc.stdin.closed:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+
+
+@contextlib.contextmanager
+def maxsat_worker(deadline=None):
+    """Stream independent fixtures or the successive deltas of one live graph."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise SearchTimeout
+    with _worker_process([str(BINARY), "--maxsat-stream"]) as proc:
+        timer = None
+        try:
+            if deadline is not None:
+                timer = threading.Timer(deadline - time.monotonic(), proc.kill)
+                timer.start()
+            yield proc
+            try:
+                proc.stdin.close()
+                # No request is outstanding. Even without a search deadline,
+                # a worker ignoring EOF must not hang the caller at shutdown.
+                if proc.wait(timeout=WORKER_EXIT_TIMEOUT):
+                    raise subprocess.CalledProcessError(proc.returncode, proc.args)
+                if proc.stdout.read(1):
+                    raise subprocess.SubprocessError("unexpected extra MaxSAT reply")
+            except (OSError, ValueError) as exc:
+                raise subprocess.SubprocessError(f"MaxSAT worker shutdown failed: {exc}") from exc
             if deadline is not None and time.monotonic() >= deadline:
                 raise SearchTimeout
-        except (BrokenPipeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        except (BrokenPipeError, subprocess.SubprocessError) as exc:
             if deadline is not None and time.monotonic() >= deadline:
                 raise SearchTimeout from exc
             raise
         finally:
             if timer:
                 timer.cancel()
-                timer.join()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+                if timer.ident is not None:
+                    timer.join()
 
 
 def _delta(packages, sent):
@@ -289,20 +314,22 @@ def _worker(payload, mode, worker=None):
     encoded = time.perf_counter()
     if worker is not None:
         launched = encoded
-        worker.stdin.write(request + b"\n")
-        worker.stdin.flush()
-        response = worker.stdout.readline()
-        if not response:
-            raise subprocess.SubprocessError("MaxSAT worker exited without an answer")
+        try:
+            if worker.stdin.write(request + b"\n") != len(request) + 1:
+                raise subprocess.SubprocessError("incomplete MaxSAT request")
+            worker.stdin.flush()
+            response = worker.stdout.readline()
+        except (OSError, ValueError) as exc:
+            raise subprocess.SubprocessError(f"MaxSAT worker I/O failed: {exc}") from exc
+        if not isinstance(response, bytes) or not response.endswith(b"\n"):
+            raise subprocess.SubprocessError("MaxSAT worker exited without a complete answer")
     else:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        with _worker_process(command) as proc:
             launched = time.perf_counter()
             try:
                 response, _ = proc.communicate(request)
-            except BaseException:
-                # A caller's deadline must not leave the search running.
-                proc.kill()
-                raise
+            except (OSError, ValueError) as exc:
+                raise subprocess.SubprocessError(f"worker I/O failed: {exc}") from exc
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, command, output=response)
     received = time.perf_counter()

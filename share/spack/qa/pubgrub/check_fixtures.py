@@ -8,11 +8,14 @@ import io
 import itertools
 import json
 import subprocess
+import sys
+import time
 import unittest
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set
 from unittest.mock import patch
 
+from spack.solver import maxsat
 from spack.solver.maxsat import encoding
 from spack.solver.maxsat.encoding import BINARY, bounded, guard, minimize, solve
 
@@ -61,6 +64,9 @@ class TestMaxSATReplies(unittest.TestCase):
         ):
             with self.subTest(frame=frame[:20]), self.assertRaises(subprocess.SubprocessError):
                 self.replay(frame)
+        complete = json.dumps(encoding.maxsat(self.packages, self.prices)).encode()
+        with self.assertRaises(subprocess.SubprocessError):
+            self.replay(complete)  # EOF without the stream delimiter
 
     def test_bad_verdict_or_statistics(self):
         valid = encoding.maxsat(self.packages, self.prices)
@@ -137,6 +143,97 @@ class TestMaxSATReplies(unittest.TestCase):
             self.replay(reply)
         with self.assertRaises(subprocess.SubprocessError):
             self.replay({"protocol": 1, "status": "unsat", "reason": "hard"})
+
+
+class TestWorkerTransport(unittest.TestCase):
+    packages = {"root": [{"id": 0}]}
+
+    def faulty_worker(self, script):
+        start = subprocess.Popen
+
+        def launch(command, **kwargs):
+            proc = start([sys.executable, "-c", script], **kwargs)
+            self.addCleanup(lambda: self.assertIsNotNone(proc.returncode))
+            return proc
+
+        return patch.object(subprocess, "Popen", side_effect=launch)
+
+    def test_worker_failures(self):
+        for script in ("raise SystemExit(5)", "print('not JSON')", "pass"):
+            with self.subTest(script=script), self.faulty_worker(script):
+                with self.assertRaises(subprocess.SubprocessError):
+                    encoding.maxsat(self.packages, [{}])
+                with self.assertRaises(subprocess.SubprocessError):
+                    with encoding.maxsat_worker() as proc:
+                        encoding.maxsat(self.packages, [{}], worker=proc)
+        with patch.object(subprocess, "Popen", side_effect=OSError("no file descriptors")):
+            with self.assertRaises(subprocess.SubprocessError):
+                encoding.maxsat(self.packages, [{}])
+
+    def test_failed_exit_overrides_complete_reply(self):
+        reply = json.dumps(encoding.maxsat(self.packages, [{}]))
+        script = f"import sys; sys.stdin.readline(); print({reply!r}); raise SystemExit(7)"
+        with self.faulty_worker(script):
+            with self.assertRaises(subprocess.CalledProcessError):
+                encoding.maxsat(self.packages, [{}])
+            with self.assertRaises(subprocess.CalledProcessError):
+                with encoding.maxsat_worker() as proc:
+                    encoding.maxsat(self.packages, [{}], worker=proc)
+
+    def test_pipe_errors(self):
+        for pipe in ("stdin", "stdout"):
+            worker = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+            getattr(worker, pipe).close()
+            with self.subTest(pipe=pipe), self.assertRaises(subprocess.SubprocessError):
+                encoding.maxsat(self.packages, [{}], worker=worker)
+
+    def test_internal_errors_are_not_transport_failures(self):
+        with self.assertRaises(TypeError):
+            encoding.maxsat({"root": object()}, [{}])
+        with self.assertRaises(json.JSONDecodeError):
+            maxsat._worker_failure(json.JSONDecodeError("internal", "", 0))
+
+    def test_stalled_worker(self):
+        with self.faulty_worker("import time; time.sleep(5)"):
+            with self.assertRaises(encoding.SearchTimeout), encoding.maxsat_worker(
+                time.monotonic() + 0.1
+            ) as proc:
+                encoding.maxsat(self.packages, [{}], worker=proc)
+            self.assertIsNotNone(proc.returncode)
+            with patch.object(encoding, "WORKER_EXIT_TIMEOUT", 0.1):
+                with self.assertRaises(subprocess.TimeoutExpired), encoding.maxsat_worker():
+                    pass
+
+    def test_deadline_between_requests(self):
+        with self.assertRaises(encoding.SearchTimeout), encoding.maxsat_worker(
+            time.monotonic() + 0.1
+        ) as proc:
+            proc.wait(timeout=3)
+            # A failed flush must not turn a timeout into a broken-pipe fallback.
+            encoding.maxsat(self.packages, [{}], worker=proc)
+        self.assertIsNotNone(proc.returncode)
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("late launch")):
+            with self.assertRaises(encoding.SearchTimeout), encoding.maxsat_worker(0):
+                self.fail("expired worker yielded")
+
+    def test_interrupted_with_pending_write(self):
+        for error in (KeyboardInterrupt, RuntimeError):
+            with self.subTest(error=error), self.assertRaises(error):
+                with encoding.maxsat_worker() as proc:
+                    proc.stdin.write(b"pending")
+                    raise error
+            self.assertIsNotNone(proc.returncode)
+
+    def test_interrupted_cold_worker(self):
+        with patch.object(subprocess.Popen, "communicate", side_effect=KeyboardInterrupt):
+            with self.faulty_worker("import time; time.sleep(5)"):
+                with self.assertRaises(KeyboardInterrupt):
+                    encoding.maxsat(self.packages, [{}])
+
+    def test_unexpected_extra_reply(self):
+        with self.faulty_worker("print('extra')"), self.assertRaises(subprocess.SubprocessError):
+            with encoding.maxsat_worker():
+                pass
 
 
 def solutions(packages):
