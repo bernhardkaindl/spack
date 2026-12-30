@@ -37,3 +37,29 @@ versioned requests. No new solver changes or measurements yet.
   `node_version_satisfies` facts stayed fixed, with `=1.0` and `1.0`
   distinct. Spack's `{name}{@versions}` formatter preserves that distinction.
   This supports a narrow extension; parity and guard validation are pending.
+
+## 2026-12-31 - guarded versioned literals and mock parity
+
+* Extended the opt-in domain to single standard prefixes and exact versions.
+  Generate both literal strings from the canonical name and versions, but
+  never guard `node_version_satisfies`. Check the requested facts and reject
+  an opposing reason or imposed Boolean constraint. A recipe may contribute
+  both messages or possible values. Missing expected facts, including for
+  an additional definition, conservatively force a fresh solve. The control
+  remembers the last checked request so an unchanged input is not an edit.
+* `bin/spack python -m pytest` on `core.py` and `errors.py` with
+  `-k 'test_incremental_ or test_solver_result_contract or test_error_messages'`:
+  **18 passed, 641 deselected in 19.88 s**. Both ordinary and versioned
+  FFTW / Quantum ESPRESSO requests changed both flags, reversed input order,
+  diagnosed a mixed conflict and restored the original. Calls 0/1/2/3 with
+  one ground; ordered hashes, graph, variants, SAT criteria and costs and
+  conflict text matched stock. A versioned root also selected, rejected and
+  reselected the offered FFTW hash.
+* Changing `@1.0` to `@2.0` or `@=1.0`, changing a fixed libelf version,
+  and repeating the input all gave `fresh`, call 0 with grounding. A stale
+  effect ID on one of two roots did not reach guard assignment. A wider
+  range and a dependency constraint were ineligible. Cache/rollback,
+  lifetime, rule change, lost guard and partial-round checks still passed.
+* Ruff lint/format, Python 3.8 grammar, project mypy on both changed Python
+  files and whitespace checks passed. The editor Pylance calls timed out.
+  This is mock evidence only; separate production-factory QA is next.

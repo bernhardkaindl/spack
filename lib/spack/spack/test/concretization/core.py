@@ -5994,7 +5994,10 @@ def _check_incremental_result(expected, actual):
         assert spec.to_dict() == old[key].to_dict()
 
 
-def test_incremental_edits_and_conflict(incremental_context, break_globals):
+@pytest.mark.parametrize(
+    "fftw,espresso", [("fftw", "quantum-espresso"), ("fftw@1.0", "quantum-espresso@=1.0")]
+)
+def test_incremental_edits_and_conflict(incremental_context, break_globals, fftw, espresso):
     """Use production callbacks, including an optimal error model, on one native control."""
     from spack.solver import incremental
 
@@ -6004,7 +6007,7 @@ def test_incremental_edits_and_conflict(incremental_context, break_globals):
         for call, sigil in enumerate(("+", "~", None, "+")):
             stock = spack.solver.asp.Solver(context=incremental_context)
             if sigil is None:
-                specs = [Spec("fftw~mpi"), Spec("quantum-espresso+invino")]
+                specs = [Spec(f"{fftw}~mpi"), Spec(f"{espresso}+invino")]
                 with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as expected:
                     stock.solve(specs)
                 with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as conflict:
@@ -6012,14 +6015,58 @@ def test_incremental_edits_and_conflict(incremental_context, break_globals):
                 assert solver.route == "reuse"
                 assert str(conflict.value) == str(expected.value)
                 continue
-            specs = [Spec(f"fftw{sigil}mpi"), Spec(f"quantum-espresso{sigil}invino")]
+            fft, qe = Spec(f"{fftw}{sigil}mpi"), Spec(f"{espresso}{sigil}invino")
+            specs = [qe, fft] if call == 1 else [fft, qe]
             result, timer, stats = solver.solve_with_stats(specs)
             assert solver.route == ("reuse" if call else "initial")
             assert stats["summary"]["call"] == call
             assert ("ground" in timer.phases) == (call == 0)
-            assert result.specs[0].variants["mpi"].value is (sigil == "+")
-            assert result.specs[1].variants["invino"].value is (sigil == "+")
+            assert [s.name for s in result.specs] == [s.name for s in specs]
+            assert result.specs_by_input[fft].variants["mpi"].value is (sigil == "+")
+            assert result.specs_by_input[qe].variants["invino"].value is (sigil == "+")
             _check_incremental_result(stock.solve(specs), result)
+
+
+@pytest.mark.parametrize(
+    "request_specs,reason",
+    [
+        (("fftw@1.0+mpi", "libelf@0.8.12"), "unchanged"),
+        (("fftw@2.0~mpi", "libelf@0.8.12"), "fixed ASP"),
+        (("fftw@=1.0~mpi", "libelf@0.8.12"), "fixed ASP"),
+        (("fftw@1.0~mpi", "libelf@0.8.13"), "fixed ASP"),
+    ],
+)
+def test_incremental_requires_boolean_edit(incremental_context, request_specs, reason):
+    solver = spack.solver.create_solver(context=incremental_context)
+    solver.solve([Spec("fftw@1.0+mpi"), Spec("libelf@0.8.12")])
+    assert solver.route == "initial"
+    specs = [Spec(s) for s in request_specs]
+    result, timer, stats = solver.solve_with_stats(specs)
+    assert solver.route == "fresh" and reason in solver.fallback_reason
+    assert stats["summary"]["call"] == 0 and "ground" in timer.phases
+    _check_incremental_result(
+        spack.solver.asp.Solver(context=incremental_context).solve(specs), result
+    )
+
+
+def test_incremental_missing_literal_facts(incremental_context, monkeypatch):
+    """A second, valid edit domain must not conceal a mismatched literal ID."""
+    asp = spack.solver.asp
+    emit = asp.SpackSolverSetup.literal_specs
+
+    def wrong_effect(setup, specs):
+        emit(setup, specs)
+        root, condition, _ = setup.literal_ids[0]
+        setup.literal_ids[0] = (root, condition, -1)
+
+    specs = [Spec("fftw@1.0+mpi"), Spec("hdf5+mpi")]
+    expected = asp.Solver(context=incremental_context).solve(specs)
+    monkeypatch.setattr(asp.SpackSolverSetup, "literal_specs", wrong_effect)
+    solver = spack.solver.create_solver(context=incremental_context)
+    result, timer, stats = solver.solve_with_stats(specs)
+    assert solver.route == "fresh" and "missing" in solver.fallback_reason
+    assert stats["summary"]["call"] == 0 and "assign" not in timer.phases
+    _check_incremental_result(expected, result)
 
 
 def test_incremental_changed_inputs_and_rounds(incremental_context):
@@ -6044,7 +6091,8 @@ def test_incremental_changed_inputs_and_rounds(incremental_context):
     assert solver.route == "initial"
 
 
-def test_incremental_reused_dependency(incremental_context, monkeypatch):
+@pytest.mark.parametrize("root", ["quantum-espresso", "quantum-espresso@1.0"])
+def test_incremental_reused_dependency(incremental_context, monkeypatch, root):
     """Observe hash decisions, not just a rebuilt spec with the same hash."""
     asp = spack.solver.asp
     fftw = asp.Solver(context=incremental_context).solve([Spec("fftw@1.0~mpi")]).specs[0]
@@ -6065,7 +6113,7 @@ def test_incremental_reused_dependency(incremental_context, monkeypatch):
     for call, sigil in enumerate(("~", "+", "~", "~")):
         if call == 3:
             inventory.clear()
-        specs = [Spec(f"quantum-espresso{sigil}invino")]
+        specs = [Spec(f"{root}{sigil}invino")]
         selected.clear()
         expected = asp.Solver(context=incremental_context, specs_factory=source).solve(specs)
         expected_hashes = sorted(selected)
@@ -6152,8 +6200,9 @@ def test_incremental_unsupported_and_lost_guard(incremental_context):
     from spack.solver import incremental
 
     solver = spack.solver.create_solver(context=incremental_context)
-    solver.solve([Spec("hdf5")])
-    assert solver.route == "fresh" and "Boolean" in solver.fallback_reason
+    for request in ("hdf5", "fftw@1.0:2.0+mpi", "fftw@1.0+mpi ^mpich"):
+        solver.solve([Spec(request)])
+        assert solver.route == "fresh" and "Boolean" in solver.fallback_reason
     solver.solve([Spec("hdf5+mpi")])
     assert solver.route == "initial"
 
