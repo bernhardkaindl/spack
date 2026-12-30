@@ -63,3 +63,24 @@ versioned requests. No new solver changes or measurements yet.
 * Ruff lint/format, Python 3.8 grammar, project mypy on both changed Python
   files and whitespace checks passed. The editor Pylance calls timed out.
   This is mock evidence only; separate production-factory QA is next.
+
+## 2026-12-31 - independent mock factory runs at `365f00b6d586`
+
+Ran the QA driver with `bin/spack -m python`, `--expect 5.5.0`, first
+`--factory clingo` then `--factory clingo-incremental --reference ...`:
+
+```bash
+'fftw@1.0+mpi' 'quantum-espresso@=1.0+invino' \
+  --edit 'quantum-espresso@=1.0~invino' 'fftw@1.0~mpi' \
+  --edit 'fftw@1.0~mpi'
+```
+
+* Three distinct ASP inputs and an identical restore. `clingo.Control`
+  calls 0/0/0/0 vs 0/1/2/3, one selected ground, no retry or cache hits.
+  Strict equality of the four complete outcome objects, including all 37
+  costs and the 446-byte conflict diagnostic (error cost 1000). Both
+  versions were 1.0. Checked the ordered hashes against the actual input
+  order and both flags in each SAT result. On/off/restored counts:
+  10/9/10 nodes, 23/18/23 edges and 18/16/18 variant entries.
+* Existing `check_clingo_incremental.py`: **4/4 passed in 2.535 s**,
+  including its expected conflicts. Real versioned m4 still pending.
