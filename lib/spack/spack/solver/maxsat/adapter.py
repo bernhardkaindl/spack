@@ -480,6 +480,7 @@ class RecipeDomains:
         self.costs = {}
         self.changed_variants = {}
         self.optional_guards = {}
+        self.imposer_guards = {}
         self.matches_cache = {}
         self.rules_cache = {}
         self.cross_conflicts = {}
@@ -639,6 +640,82 @@ class RecipeDomains:
                 if len(value.values) == 1 and isinstance(value.values[0], bool):
                     self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
 
+    @staticmethod
+    def local_conflicts(pkg, spec):
+        return [
+            (trigger, constraint)
+            for trigger, conflicts in pkg.conflicts.items()
+            for constraint, _ in conflicts
+            if not trigger.edges_to_dependencies()
+            and not constraint.edges_to_dependencies()
+            and spec.satisfies(trigger)
+            and spec.satisfies(constraint)
+        ]
+
+    def competing_variant_edge(self, domains, roots, pkg, when, required, *, partial):
+        """Check for a conflicting default and a possible transfer of its repair cost."""
+        target, preferred = roots[required.name]
+        imposed = preferred.copy()
+        imposed.variants.update(required.variants)
+        conflicts = self.local_conflicts(target, imposed)
+        if not conflicts or not partial:
+            return bool(conflicts)
+
+        optional = any(
+            name not in root.variants for root in self.by_name[pkg.name] for name in when.variants
+        )
+        repairs = {
+            (name, not value.values[0])
+            for pair in conflicts
+            for predicate in pair
+            for name, value in predicate.variants.items()
+            if name not in required.variants and value.values in ((True,), (False,))
+        }
+        mandatory = None
+        trigger, constraint = conflicts[0]
+        reason = (
+            f"{pkg.name} when {when} imposes {required}; "
+            f"{target.name} conflicts({constraint}) when {trigger}"
+        )
+        for peer, _ in roots.values():
+            for guard, deps in peer.dependencies.items():
+                edge = deps.get(required.name)
+                if not edge or not edge.depflag & (dt.LINK | dt.RUN):
+                    continue
+                if not any(
+                    name in edge.spec.variants and edge.spec.variants[name].values == (value,)
+                    for name, value in repairs
+                ):
+                    continue
+                requests = self.by_name[peer.name]
+                if not any(root.intersects(guard) for root in requests):
+                    continue
+                if not all(root.satisfies(guard) for root in requests):
+                    # Even a pinned primary guard can tie with an unselected
+                    # peer guard that would waive the child's non-default cost.
+                    optional = True
+                    reason += f"; {peer.name} when {guard} can impose {edge.spec}"
+                    continue
+                # A required link/run edge can settle a single Boolean repair.
+                # Historical parents need not carry today's recipe edge.
+                if (
+                    len(edge.spec.variants) != 1
+                    or guard.edges_to_dependencies()
+                    or not imposed.versions.satisfies(edge.spec.versions)
+                    or any(s.concrete for p in (pkg, peer, target) for s in domains[p.fullname])
+                ):
+                    continue
+                repaired = imposed.copy()
+                repaired.variants.update(edge.spec.variants)
+                if not self.local_conflicts(target, repaired):
+                    (value,) = edge.spec.variants.values()
+                    mandatory = (peer.fullname, target.fullname, (value.name, value.values[0]))
+        if optional:
+            if not mandatory:
+                raise Unsupported(f"ambiguous partial variant choice: {reason}")
+            self.imposer_guards[mandatory] = reason
+        return True
+
     def competing_edges(self, packages, domains, *, partial):
         """Two default roots can require incompatible ranges of a third package."""
         if self.checked_roots:
@@ -667,27 +744,9 @@ class RecipeDomains:
                         elif target and dep.spec.variants and not target[1].satisfies(dep.spec):
                             # A guarded dependency may force extra non-default variants
                             # on another root, changing coverage or reuse preferences.
-                            imposed = target[1].copy()
-                            imposed.variants.update(dep.spec.variants)
-                            if any(
-                                imposed.satisfies(trigger) and imposed.satisfies(constraint)
-                                for trigger, conflicts in target[0].conflicts.items()
-                                for constraint, _ in conflicts
-                                if not trigger.edges_to_dependencies()
-                                and not constraint.edges_to_dependencies()
+                            if self.competing_variant_edge(
+                                domains, preferred_roots, pkg, when, dep.spec, partial=partial
                             ):
-                                # In partial solves the cost of changing this guard can
-                                # tie the cost of changing the other root. Clingo can
-                                # resolve that tie differently as unrelated inputs change.
-                                if partial and any(
-                                    name not in root.variants
-                                    for root in self.by_name[pkg.name]
-                                    for name in when.variants
-                                ):
-                                    raise Unsupported(
-                                        f"ambiguous partial variant choice: {pkg.name} "
-                                        f"when {when} imposes {dep.spec}"
-                                    )
                                 self.optional_guards.setdefault(pkg.fullname, set()).add(when)
                                 alternatives.append((pkg, when))
         for entries in incoming.values():
@@ -2820,6 +2879,15 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
             if "requires" not in packages[key][index] or (key, index) in metadata.incomplete
         ]
         if not pending and not cut_unification(metadata, packages, selected):
+            if recipes and recipes.imposer_guards:
+                # Do not infer a discount from a possibly deferred request.
+                # Check the actual selected edge, coverage and fresh root charge.
+                deferred = any(selected[proxy] for proxy, _ in skipped)
+                root_charge = result["cost"][priorities[id(objectives[1])]]
+                for (parent, child, variant), reason in recipes.imposer_guards.items():
+                    sources = metadata.imposed.get((child, variant), ())
+                    if deferred or root_charge or (parent, selected.get(parent)) not in sources:
+                        raise Unsupported(f"unproven partial variant choice: {reason}")
             if engine == "maxsat-verify" and metadata.recipes:
                 pending = hidden_imposers(
                     encoding,

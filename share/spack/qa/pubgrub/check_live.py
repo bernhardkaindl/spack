@@ -390,7 +390,7 @@ class BuiltinRecipes(unittest.TestCase):
             asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
         ):
             solver = spack.solver.create_solver(context=spack.context.default())
-            inputs = [Spec("axom+mpi+umpire"), Spec("chai"), Spec("umpire")]
+            inputs = [Spec("axom+mpi+umpire"), Spec("chai~mpi"), Spec("umpire")]
             (result,) = solver.solve_in_rounds(inputs)
             axom, _, umpire = result.specs
             self.assertTrue(axom.satisfies("+umpire+mpi+openmp"))
@@ -400,6 +400,49 @@ class BuiltinRecipes(unittest.TestCase):
             (result,) = solver.solve_in_rounds(inputs)
             self.assertTrue(result.specs[0].satisfies("~umpire"))
             self.assertTrue(result.specs[1].satisfies("+mpi"))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_partial_variant_imposers(self):
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            directory
+        ), spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", True), spack.config.CONFIG.override(
+            "concretizer:duplicates:strategy", "minimal"
+        ), spack.config.CONFIG.override("concretizer:concretization_cache:enable", False):
+            context = spack.context.default()
+            solver = spack.solver.create_solver(context=context)
+            # Pinning only the first guard still lets Chai and Umpire exchange
+            # a weight-2 charge. The default Chai candidate has no imposing edge.
+            with patch.object(encoding, "maxsat", side_effect=AssertionError("search")):
+                for axom in ("axom", "axom+mpi+umpire"):
+                    inputs = [Spec(axom), Spec("chai"), Spec("umpire")]
+                    trial = solver._run_round(inputs, solver._cache(), {})
+                    self.assertEqual(trial["status"], "unsupported")
+                    self.assertIn("chai when +mpi can impose umpire+mpi", trial["diagnostic"])
+
+            # In the other direction Chai requires the repair. No Axom pin needed.
+            inputs = [Spec("axom"), Spec("chai+mpi"), Spec("umpire")]
+            (expected,) = asp.Solver(context=context).solve_in_rounds(inputs)
+            with patch.object(
+                asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+            ):
+                (actual,) = solver.solve_in_rounds(inputs)
+            self.assertEqual(len(actual.specs), len(inputs))
+            self.assert_variant_parity(expected.specs, actual.specs)
+
+            # The provisional proof cannot survive deferral or a reusable donor.
+            with patch.object(asp.Solver, "solve_in_rounds", return_value=iter(["clingo"])) as run:
+                split = inputs + [Spec("m4+sigsegv"), Spec("m4~sigsegv")]
+                self.assertEqual(list(solver.solve_in_rounds(split)), ["clingo"])
+                self.assertEqual(run.call_args.args[0], split)
+            with patch(
+                "spack.solver.reuse._specs_from_store", return_value=[expected.specs[1]]
+            ), patch.object(encoding, "maxsat", side_effect=AssertionError("search")):
+                solver = spack.solver.create_solver(context=context)
+                trial = solver._run_round(inputs, solver._cache(), {})
+                self.assertEqual(trial["status"], "unsupported")
+                self.assertIn("ambiguous partial variant choice", trial["diagnostic"])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_jupyter_variant_parity(self):
