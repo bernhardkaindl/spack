@@ -8,6 +8,7 @@ import bisect
 import collections
 import contextlib
 import json
+import math
 import pathlib
 import subprocess
 import threading
@@ -17,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import spack.paths
 
 MAXSAT_PROTOCOL = 1
+WORKER_EXIT_TIMEOUT = 2
 BINARY = pathlib.Path(__file__).parent / "worker" / "target" / "release" / "spack-maxsat"
 if not BINARY.is_file():
     BINARY = pathlib.Path(spack.paths.opt_path) / "maxsat" / "bin" / "spack-maxsat"
@@ -35,34 +37,58 @@ class SearchTimeout(Exception):
 
 
 @contextlib.contextmanager
-def maxsat_worker(deadline=None):
-    """Stream independent fixtures or the successive deltas of one live graph."""
-    with subprocess.Popen(
-        [str(BINARY), "--maxsat-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    ) as proc:
-        timer = None
-        if deadline is not None:
-            timer = threading.Timer(deadline - time.monotonic(), proc.kill)
-            timer.start()
+def _worker_process(command):
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError as exc:
+        raise subprocess.SubprocessError(f"could not start worker: {exc}") from exc
+    with proc:
         try:
             yield proc
-            assert proc.stdin is not None
-            proc.stdin.close()
-            if proc.wait():
-                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            # Popen.__exit__ would flush pending writes to a dead child and
+            # replace the original exception (including a deadline) with EPIPE.
+            if proc.stdin is not None and not proc.stdin.closed:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+
+
+@contextlib.contextmanager
+def maxsat_worker(deadline=None):
+    """Stream independent fixtures or the successive deltas of one live graph."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise SearchTimeout
+    with _worker_process([str(BINARY), "--maxsat-stream"]) as proc:
+        timer = None
+        try:
+            if deadline is not None:
+                timer = threading.Timer(deadline - time.monotonic(), proc.kill)
+                timer.start()
+            yield proc
+            try:
+                proc.stdin.close()
+                # No request is outstanding. Even without a search deadline,
+                # a worker ignoring EOF must not hang the caller at shutdown.
+                if proc.wait(timeout=WORKER_EXIT_TIMEOUT):
+                    raise subprocess.CalledProcessError(proc.returncode, proc.args)
+                if proc.stdout.read(1):
+                    raise subprocess.SubprocessError("unexpected extra MaxSAT reply")
+            except (OSError, ValueError) as exc:
+                raise subprocess.SubprocessError(f"MaxSAT worker shutdown failed: {exc}") from exc
             if deadline is not None and time.monotonic() >= deadline:
                 raise SearchTimeout
-        except (BrokenPipeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        except (BrokenPipeError, subprocess.SubprocessError) as exc:
             if deadline is not None and time.monotonic() >= deadline:
                 raise SearchTimeout from exc
             raise
         finally:
             if timer:
                 timer.cancel()
-                timer.join()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+                if timer.ident is not None:
+                    timer.join()
 
 
 def _delta(packages, sent):
@@ -84,6 +110,126 @@ def _delta(packages, sent):
                 additions.setdefault(key, []).append({"id": i, "requires": edges[offsets[i] :]})
                 offsets[i] = len(edges)
     return sizes, additions
+
+
+def _unique_object(pairs):
+    # A duplicate candidate key would silently discard one of the choices.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate MaxSAT reply field")
+    return obj
+
+
+def _uint(value):
+    # In particular, JSON true and false must not stand in for 1 and 0.
+    return type(value) is int and 0 <= value < 1 << 64
+
+
+def _seconds(value):
+    return (type(value) is float and 0 <= value < math.inf) or _uint(value)
+
+
+def _check_reply(result, priorities, first_limit):
+    """Check v1 verdicts and the statistics consumed by the live adapter."""
+    if (
+        not isinstance(result, dict)
+        or not _uint(result.get("protocol"))
+        or result["protocol"] != MAXSAT_PROTOCOL
+    ):
+        raise subprocess.SubprocessError("incompatible MaxSAT protocol; rebuild the worker")
+    if "error" in result:
+        raise subprocess.SubprocessError("MaxSAT worker reported an error")
+    status = result.get("status")
+    if status == "optimal":
+        selected = result.get("selected")
+        cost = result.get("cost")
+        if (
+            "reason" in result
+            or "lower" in result
+            or not isinstance(selected, dict)
+            or selected.get("root") != 0
+            or not all(map(_uint, selected.values()))
+            or not isinstance(cost, list)
+            or len(cost) != priorities
+            or not all(map(_uint, cost))
+        ):
+            raise subprocess.SubprocessError("invalid MaxSAT optimum")
+    elif status == "unsat":
+        reason = result.get("reason")
+        if (
+            "selected" in result
+            or "cost" in result
+            or reason not in ("hard", "cap")
+            or (reason == "hard" and "lower" in result)
+            or (
+                reason == "cap"
+                and (
+                    first_limit is None
+                    or not _uint(result.get("lower"))
+                    or result["lower"] <= first_limit
+                )
+            )
+        ):
+            raise subprocess.SubprocessError("invalid MaxSAT conflict")
+    else:
+        raise subprocess.SubprocessError("invalid MaxSAT status")
+
+    levels = result.get("levels")
+    if (
+        not isinstance(levels, list)
+        or not levels
+        or len(levels) != (priorities if status == "optimal" else 1)
+        or not _seconds(result.get("encode_s"))
+        or not _seconds(result.get("optimize_s"))
+        or not _uint(result.get("peak_rss_kib"))
+        or not _uint(result.get("sat_calls"))
+        or not _uint(result.get("cores"))
+        or not _uint(result.get("shrink_probes"))
+        or not _uint(result.get("largest_core"))
+        or not _uint(result.get("removed"))
+        or not _uint(result.get("variables"))
+        or not isinstance(result.get("solver"), str)
+        or not result["solver"]
+    ):
+        raise subprocess.SubprocessError("invalid MaxSAT statistics")
+    calls = cores = probes = 0
+    for level in levels:
+        if (
+            not isinstance(level, dict)
+            or not _seconds(level.get("seconds"))
+            or not _uint(level.get("retained"))
+            or not _uint(level.get("calls"))
+            or not level["calls"]
+            or not _uint(level.get("cores"))
+            or not _uint(level.get("shrink_probes"))
+        ):
+            raise subprocess.SubprocessError("invalid MaxSAT priority statistics")
+        calls += level["calls"]
+        cores += level["cores"]
+        probes += level["shrink_probes"]
+    if (calls, cores, probes) != (result["sat_calls"], result["cores"], result["shrink_probes"]):
+        raise subprocess.SubprocessError("inconsistent MaxSAT call counts")
+
+
+def _check_selection(packages, selected):
+    # Match the worker's parent-support clauses. The live adapter cuts cycles
+    # separately, including disconnected cycles in intermediate snapshots.
+    supported = {"root"}
+    for name, value in selected.items():
+        domain = packages.get(name, ())
+        if value < len(domain) and domain[value]["id"] == value:
+            candidate = domain[value]
+        else:
+            # Only offline fixtures can use sparse or out-of-order IDs.
+            candidate = next((c for c in domain if c["id"] == value), None)
+            if candidate is None:
+                raise subprocess.SubprocessError("unknown MaxSAT candidate")
+        for child, allowed in candidate.get("requires", ()):
+            if selected.get(child) not in allowed:
+                raise subprocess.SubprocessError("unsatisfied MaxSAT dependency")
+            supported.add(child)
+    if len(supported) != len(selected):
+        raise subprocess.SubprocessError("unsupported MaxSAT selection")
 
 
 def maxsat(
@@ -135,12 +281,11 @@ def maxsat(
     if lazy_cycle_checks:
         request["fixture"]["lazy_cycle_checks"] = True
     result = _worker(request, "--maxsat", worker)
+    _check_reply(result, len(objectives), first_limit)
     if trace is not None:
         trace.append({k: v for k, v in result.items() if k != "selected"})
     if result["status"] == "unsat":
         return result
-    if result["status"] != "optimal":
-        raise RuntimeError(f"unexpected MaxSAT response: {result}")
     selected = result["selected"]
     totals = [sum(prices.get(item, 0) for item in selected.items()) for prices in objectives]
     for level, name, ids, sources, weight in variant_prices:
@@ -148,13 +293,14 @@ def maxsat(
             totals[level] += weight
     cost = tuple(totals)
     if cost != tuple(result["cost"]) or (first_limit is not None and cost[0] > first_limit):
-        raise RuntimeError(f"MaxSAT objective disagrees with the selected candidates: {result}")
+        raise subprocess.SubprocessError("MaxSAT objective disagrees with the selected candidates")
     for key, (root, dep, inputs) in (price_roles or {}).items():
-        active = any(selected[name] == 0 for name in inputs)
+        active = any(selected.get(name) == 0 for name in inputs)
         actual = selected.pop(root, None), selected.pop(dep, None)
         candidate = selected.get(key)
         if actual != ((candidate, None) if active else (None, candidate)):
-            raise RuntimeError(f"incorrect price role for {key}")
+            raise subprocess.SubprocessError(f"incorrect price role for {key}")
+    _check_selection(packages, selected)
     result["cost"] = cost
     return result
 
@@ -168,28 +314,34 @@ def _worker(payload, mode, worker=None):
     encoded = time.perf_counter()
     if worker is not None:
         launched = encoded
-        worker.stdin.write(request + b"\n")
-        worker.stdin.flush()
-        response = worker.stdout.readline()
-        if not response:
-            raise subprocess.SubprocessError("MaxSAT worker exited without an answer")
+        try:
+            if worker.stdin.write(request + b"\n") != len(request) + 1:
+                raise subprocess.SubprocessError("incomplete MaxSAT request")
+            worker.stdin.flush()
+            response = worker.stdout.readline()
+        except (OSError, ValueError) as exc:
+            raise subprocess.SubprocessError(f"MaxSAT worker I/O failed: {exc}") from exc
+        if not isinstance(response, bytes) or not response.endswith(b"\n"):
+            raise subprocess.SubprocessError("MaxSAT worker exited without a complete answer")
     else:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        with _worker_process(command) as proc:
             launched = time.perf_counter()
             try:
                 response, _ = proc.communicate(request)
-            except BaseException:
-                # A caller's deadline must not leave the search running.
-                proc.kill()
-                raise
+            except (OSError, ValueError) as exc:
+                raise subprocess.SubprocessError(f"worker I/O failed: {exc}") from exc
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, command, output=response)
     received = time.perf_counter()
-    result = json.loads(response)
-    if mode == "--maxsat" and (
-        not isinstance(result, dict) or result.get("protocol") != MAXSAT_PROTOCOL
-    ):
-        raise subprocess.SubprocessError("incompatible MaxSAT protocol; rebuild the worker")
+    if mode == "--maxsat":
+        try:
+            result = json.loads(response.decode(), object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError) as exc:
+            raise subprocess.SubprocessError("invalid MaxSAT JSON reply") from exc
+        if not isinstance(result, dict):
+            raise subprocess.SubprocessError("expected a MaxSAT reply object")
+    else:
+        result = json.loads(response)
     if mode:
         result.update(
             loads_s=time.perf_counter() - received,

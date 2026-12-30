@@ -4,7 +4,6 @@
 
 """Opt-in MaxSAT concretizer for Linux with clingo fallback."""
 
-import json
 import os
 import pprint
 import subprocess
@@ -247,7 +246,7 @@ class Solver(asp.Solver):
                 try:
                     with timer.measure("maxsat"):
                         model = self._run_round(remaining, cache, inventory)
-                except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+                except (subprocess.SubprocessError, OSError) as exc:
                     _worker_failure(exc)
                     reason = "worker failure"
                     break
@@ -292,7 +291,7 @@ class Solver(asp.Solver):
             try:
                 with timer.measure("maxsat"):
                     model = self._run(specs)
-            except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+            except (subprocess.SubprocessError, OSError) as exc:
                 _worker_failure(exc)
                 reason = "worker failure"
             else:

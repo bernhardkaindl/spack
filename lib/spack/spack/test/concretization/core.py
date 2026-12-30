@@ -5930,6 +5930,20 @@ def test_maxsat_respects_injected_context(injected_context, break_globals):
         assert result.specs[0].concrete
 
 
+def test_maxsat_internal_error_is_not_a_worker_failure(injected_context, monkeypatch):
+    from spack.solver import maxsat
+
+    def run(specs):
+        raise json.JSONDecodeError("internal", "", 0)
+
+    solver = maxsat.Solver(context=injected_context)
+    monkeypatch.setattr(solver, "_unsupported", lambda specs: None)
+    monkeypatch.setattr(solver, "_run", run)
+    with pytest.raises(json.JSONDecodeError, match="internal"):
+        solver.solve([Spec("libelf")])
+    assert solver.fallback_reason is None
+
+
 @pytest.mark.parametrize("verdict", ["unsat", "unsupported", "bad_model", "worker_exit"])
 def test_maxsat_fallback_preserves_inputs(injected_context, monkeypatch, verdict):
     """An incomplete domain or failed worker must not become a Spack UNSAT verdict."""
