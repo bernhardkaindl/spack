@@ -5977,7 +5977,7 @@ def test_maxsat_respects_injected_context(injected_context, break_globals):
 def test_maxsat_internal_error_is_not_a_worker_failure(injected_context, monkeypatch):
     from spack.solver import maxsat
 
-    def run(specs):
+    def run(specs, *, tests):
         raise json.JSONDecodeError("internal", "", 0)
 
     solver = maxsat.Solver(context=injected_context)
@@ -5995,7 +5995,7 @@ def test_maxsat_fallback_preserves_inputs(injected_context, monkeypatch, verdict
 
     attempted = []
 
-    def run(specs):
+    def run(specs, *, tests):
         attempted.append(specs)
         if verdict == "worker_exit":
             raise BrokenPipeError("worker exited")

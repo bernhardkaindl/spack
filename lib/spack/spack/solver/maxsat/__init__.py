@@ -109,6 +109,11 @@ def _report(timer: Timer, metrics: Dict, *, timers: bool, stats: bool) -> None:
         pprint.pprint(metrics)
 
 
+def _test_selector(tests: "TestsType") -> "TestsType":
+    """Keep one-shot selectors available for every round and any clingo retry."""
+    return tests if isinstance(tests, (bool, str)) else tuple(tests)
+
+
 class Solver(asp.Solver):
     """Use Spack's selector and result contract for unified and partial solves."""
 
@@ -167,8 +172,6 @@ class Solver(asp.Solver):
                 return f"concrete dependency or hash constraint: {node.name}"
             if node.compiler_flags:
                 return f"compiler flags: {node.name}"
-            if node.propagated_variants:
-                return f"propagated variants: {node.name}"
             if any(str(e.when) for e in node.edges_to_dependencies()):
                 return f"conditional input edge: {node.name}"
             if any(isinstance(v, spack.version.GitVersion) for v in node.versions):
@@ -177,10 +180,10 @@ class Solver(asp.Solver):
             return "release worker unavailable"
         return None
 
-    def _cache(self) -> "adapter.RecipeCache":
+    def _cache(self, tests: "TestsType" = False) -> "adapter.RecipeCache":
         from . import adapter
 
-        cache = adapter.RecipeCache()
+        cache = adapter.RecipeCache(tests=tests)
         # Use exactly the selector constructed for this solver, including the
         # environment's filters, mirror indexes and dependency-only policy.
         cache.selector = self.selector
@@ -191,8 +194,8 @@ class Solver(asp.Solver):
         }
         return cache
 
-    def _run(self, specs: Sequence[Spec]) -> Dict:
-        return self._run_round(specs, self._cache(), None)
+    def _run(self, specs: Sequence[Spec], tests: "TestsType" = False) -> Dict:
+        return self._run_round(specs, self._cache(tests), None)
 
     def _run_round(
         self,
@@ -236,18 +239,15 @@ class Solver(asp.Solver):
         self.fallback_reason = None
         if not specs:
             return
-        reason = (
-            "tests or ASP program requested"
-            if tests or out is not None
-            else self._unsupported(specs)
-        )
+        tests = _test_selector(tests)
+        reason = "ASP program requested" if out is not None else self._unsupported(specs)
         if not reason and self.context.config.get("concretizer:splice:explicit"):
             # The inventory passed to the next round must contain the spliced DAG.
             reason = "concretizer:splice:explicit in partial rounds"
         if not reason:
             remaining = list(specs)
             inventory: Dict[str, List[Spec]] = {}
-            cache = self._cache()
+            cache = self._cache(tests)
             rounds = []
             while remaining:
                 timer = Timer()
@@ -289,16 +289,15 @@ class Solver(asp.Solver):
         setup_only: bool = False,
     ) -> Tuple[Result, Optional[Timer], Optional[Dict]]:
         self.fallback_reason = None
+        tests = _test_selector(tests)
         reason = (
-            "tests or ASP program requested"
-            if tests or out is not None or setup_only
-            else self._unsupported(specs)
+            "ASP program requested" if out is not None or setup_only else self._unsupported(specs)
         )
         if not reason:
             timer = Timer()
             try:
                 with timer.measure("maxsat"):
-                    model = self._run(specs)
+                    model = self._run(specs, tests=tests)
             except (subprocess.SubprocessError, OSError) as exc:
                 _worker_failure(exc)
                 reason = "worker failure"

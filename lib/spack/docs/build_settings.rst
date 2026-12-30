@@ -78,7 +78,13 @@ and ``conflict`` rules on versions and Boolean variants, including local
 virtual dependencies it can require a single named provider, such as
 ``zlib-api: {require: zlib}``. MPI also supports an ordered list of
 provider alternatives. Compiler virtual policies, conditional provider
-requirements, test dependencies and automatic splicing still use clingo.
+requirements and automatic splicing still use clingo.
+
+Test dependencies can be enabled for all packages or for selected packages.
+The selection applies to the package declaring the dependency. Root variant
+propagation such as ``libpng~~shared`` is supported for simple definitions.
+Ambiguous combinations of explicit and propagated values or incompatible
+test dependencies in an existing artifact cause a retry with clingo.
 
 The native backend uses Spack's selected externals, including the configured
 completion mode. On Linux, as with clingo, reuse depends on libc compatibility

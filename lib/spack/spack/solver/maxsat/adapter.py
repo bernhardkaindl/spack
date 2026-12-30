@@ -40,6 +40,7 @@ LANGUAGES = ("c", "cxx")
 CLANG = "builtin.llvm:compiler"
 BUILTIN_PROVIDERS = {"c": "gcc", "cxx": "gcc", "libc": "glibc", "iconv": "libiconv"}
 LIMIT = 4096
+NON_BUILD = dt.LINK | dt.RUN | dt.TEST
 
 
 def local_reuse(reuse, factory):
@@ -66,20 +67,33 @@ class Rule(NamedTuple):
 def propagated_values(pkg, name, values, node=None):
     if not pkg.has_variant(name):
         return ()
-    for when, definition in pkg.variant_definitions(name):
-        if node is not None and not node.satisfies(when, deps=False):
-            continue
-        possible = definition.possible_values(when=node)
-        accepted = tuple(
-            v
-            for v in values
-            if (v in possible if possible is not None else definition.single_value_validator(v))
-        )
-        if accepted:
-            if not definition.multi and len(accepted) > 1:
-                raise Unsupported(f"{pkg.name}: multiple propagated values for {name}")
-            return accepted
-    return ()
+    definitions = pkg.variant_definitions(name)
+    when, definition = definitions[0]
+    if (
+        len(definitions) != 1
+        or when.edges_to_dependencies()
+        or definition.sticky
+        or definition.group_validator
+        or not definition.values
+        or not all(isinstance(v, (bool, str)) for v in definition.values)
+    ):
+        raise Unsupported(f"{pkg.name}: unsupported propagation for {name}")
+    if node is not None and not node.satisfies(when, deps=False):
+        return ()
+    accepted = tuple(v for v in values if v in definition.values)
+    if not definition.multi and len(accepted) > 1:
+        raise Unsupported(f"{pkg.name}: multiple propagated values for {name}")
+    return accepted
+
+
+def accepts_propagation(pkg, node, scope):
+    for name, values in scope.items():
+        accepted = propagated_values(pkg, name, values, node)
+        if accepted and (
+            name not in node.variants or set(node.variants[name].values) != set(accepted)
+        ):
+            return False
+    return True
 
 
 def local(spec):
@@ -352,7 +366,8 @@ class DomainChanged(Exception):
 class RecipeCache:
     """Root-independent facts for one request with fixed config, repo and providers."""
 
-    def __init__(self):
+    def __init__(self, *, tests=False):
+        self.tests = tests
         self.versions = {}
         self.externals = {}
         self.selector = None
@@ -363,6 +378,12 @@ class RecipeCache:
         self.compiler_targets = {}
         self.version_filter = {}
         self.target_first = False
+
+    def deptypes(self, package):
+        """Select test dependencies by the declaring package, not by the child."""
+        if self.tests is True or (self.tests and package in self.tests):
+            return dt.ALL
+        return dt.ALL & ~dt.TEST
 
     def read_package_rules(self, context):
         from spack.solver.requirements import RequirementParser
@@ -486,6 +507,7 @@ class RecipeDomains:
                 self.targets.append(matches[0])
             self.requested_targets.setdefault(root.name, set()).add(matches[0])
         self.repo = repo
+        self.deptypes = cache.deptypes
         self.roots = roots
         self.by_name: Dict[str, list] = {}
         for root in roots:
@@ -557,7 +579,7 @@ class RecipeDomains:
             if not release.satisfies(when):
                 continue
             for dep in deps.values():
-                if not dep.depflag & ~dt.TEST:
+                if not dep.depflag & self.deptypes(pkg.name):
                     continue
                 bounds = self.release_bounds(dep.spec)
                 if not bounds or not bounds[2]:
@@ -565,7 +587,11 @@ class RecipeDomains:
                 child, possible, _, _ = bounds
                 for guard, children in child.dependencies.items():
                     back = children.get(pkg.name)
-                    if back and back.depflag & ~dt.TEST and possible.satisfies(guard):
+                    if (
+                        back
+                        and back.depflag & self.deptypes(child.name)
+                        and possible.satisfies(guard)
+                    ):
                         return f"{release} -> {dep.spec} -> {back.spec}"
         return None
 
@@ -684,7 +710,7 @@ class RecipeDomains:
                 if when.edges_to_dependencies() or not preferred.satisfies(when):
                     continue
                 for dep in deps.values():
-                    if dep.depflag & (dt.LINK | dt.RUN):
+                    if dep.depflag & self.deptypes(pkg.name) & NON_BUILD:
                         incoming.setdefault(dep.spec.name, []).append((pkg, when, dep.spec))
                         target = preferred_roots.get(dep.spec.name)
                         if target and not target[1].versions.satisfies(dep.spec.versions):
@@ -830,12 +856,20 @@ class RecipeDomains:
                 if rule.policy == "one_of" and len(rule.requirements) > 1:
                     self.alternatives(pkg, option)
         # Keep alternatives that disable an otherwise conflicting root requirement.
+        mask = self.deptypes(pkg.name)
         for when, deps in pkg.dependencies.items():
             for name in sorted(deps.keys() & self.by_name.keys()):
-                if any(not root.intersects(deps[name].spec) for root in self.by_name[name]):
+                if deps[name].depflag & mask and any(
+                    not root.intersects(deps[name].spec) for root in self.by_name[name]
+                ):
                     self.alternatives(pkg, when)
         versions = self.versions(pkg)
-        possible = {name for deps in pkg.dependencies.values() for name in deps}
+        possible = {
+            name
+            for deps in pkg.dependencies.values()
+            for name, dep in deps.items()
+            if dep.depflag & mask
+        }
         if possible.intersection((*LANGUAGES, "fortran")):
             possible.update(("compiler-wrapper", "gcc-runtime", "libc"))
         possible.update({self.providers[n] for n in possible if n in self.providers})
@@ -866,7 +900,7 @@ class RecipeDomains:
             edges = when.edges_to_dependencies()
             if not edges or when in impossible or any(e.virtuals for e in edges):
                 continue
-            if any(d.depflag & ~dt.TEST for d in deps.values()):
+            if any(d.depflag & mask for d in deps.values()):
                 guarded.append((when, tuple((e.spec, e.direct) for e in edges)))
         combinations = 1
         for options in axes.values():
@@ -1110,6 +1144,26 @@ class Metadata:
             self.scoped = any(scope != self.scopes[0] for scope in self.scopes)
             if not self.scoped:
                 self.propagated = self.scopes[0]
+            for root in self.roots:
+                if not root.propagated_variants:
+                    continue
+                if self.repo.is_virtual_safe(root.fullname):
+                    raise Unsupported(f"propagation from virtual root: {root}")
+                pkg = self.repo.get_pkg_class(root.fullname)
+                for name, value in root.propagated_variants.items():
+                    if (
+                        not value.values
+                        or ("none" in value.values and len(value.values) > 1)
+                        or name in spack.variant.RESERVED_NAMES
+                        or name in root.variants
+                    ):
+                        raise Unsupported(f"{root.name}: unsupported propagation for {name}")
+                    # Clingo also imposes the value locally if the source declares
+                    # the variant, even when its definition is conditional.
+                    if pkg.has_variant(name):
+                        if propagated_values(pkg, name, value.values) != value.values:
+                            raise Unsupported(f"{root.name}: invalid propagated {name}")
+                        root.variants.set(value.copy())
             for root in self.roots + self.original_roots:
                 root.propagated_variants.clear()
         for root in self.roots:
@@ -1172,7 +1226,16 @@ class Metadata:
                 for when, deps in pkg.dependencies.items():
                     if required.intersection(deps) and not when.edges_to_dependencies():
                         self.recipes.request(pkg, when)
-            self.recipes.propagated = {n: v for scope in self.scopes for n, v in scope.items()}
+            self.recipes.propagated = {}
+            for scope in self.scopes:
+                for name, values in scope.items():
+                    previous = self.recipes.propagated.setdefault(name, values)
+                    # Independent exact tests cannot express a union of values
+                    # where two multi-valued sources share a dependency.
+                    if previous != values and not (
+                        isinstance(previous[0], bool) and isinstance(values[0], bool)
+                    ):
+                        raise Unsupported(f"combining propagated values for {name}")
         self.providers = list(
             dict.fromkeys(providers if providers is not None else ["multi-provider-mpi"])
         )
@@ -1494,8 +1557,9 @@ class Metadata:
         rules = []
         parent = label(spec)
         guards = self.recipes.guards.get((pkg.fullname, index), {}) if self.recipes else {}
+        mask = self.cache.deptypes(pkg.name)
         for when, deps in pkg.dependencies.items():
-            if not any(d.depflag & ~dt.TEST for d in deps.values()):
+            if not any(d.depflag & mask for d in deps.values()):
                 continue
             active = (
                 self.recipes.active(spec, when, guards)
@@ -1505,7 +1569,7 @@ class Metadata:
             if not active:
                 continue
             for dep in deps.values():
-                flags = dep.depflag & ~dt.TEST
+                flags = dep.depflag & mask
                 if flags:
                     origin = f"{parent} depends_on({dep.spec})"
                     if str(when):
@@ -1605,7 +1669,9 @@ class Metadata:
         from spack.solver.clauses import libc_is_compatible
 
         spec = self.domains[key][index]
-        for edge in spec.edges_to_dependencies(depflag=dt.LINK | dt.RUN):
+        # Concrete edges are historical facts: pin every non-build dependency
+        # rather than applying the current request's test selector to the artifact.
+        for edge in spec.edges_to_dependencies(depflag=NON_BUILD):
             dep = edge.spec
             child = self.domain(Spec(dep.name))
             if child != dep.fullname:
@@ -1631,7 +1697,7 @@ class Metadata:
                 return
             requires.setdefault(child, allowed).intersection_update(allowed)
             self.reuse_pins[key, index, child] = requires[child]
-            flags[child] = flags.get(child, dt.NONE) | (edge.depflag & (dt.LINK | dt.RUN))
+            flags[child] = flags.get(child, dt.NONE) | (edge.depflag & NON_BUILD)
             self.origins.setdefault((key, index, child), []).append(origin)
         for edge in spec.edges_to_dependencies(depflag=dt.BUILD):
             if edge.depflag != dt.BUILD or not {"c", "cxx", "fortran"}.intersection(edge.virtuals):
@@ -1701,6 +1767,14 @@ class Metadata:
                     self.rejected[key, index] = f"{key}: requested compiler language not active"
                     rules = []
             for position, rule in enumerate(rules):
+                if self.recipes and self.recipes.propagated:
+                    # Explicit assignments can extend or override a propagated
+                    # value set. Exact scope checks could split a viable round.
+                    for name in rule.spec.variants.keys() & self.recipes.propagated.keys():
+                        if key == "root" and name in self.scopes[position]:
+                            continue
+                        if not isinstance(self.recipes.propagated[name][0], bool):
+                            raise Unsupported(f"{rule.spec.name}: explicit and propagated {name}")
                 if rule.spec.name == "c" and self.c_edges:
                     if (
                         str(rule.spec) != "c"
@@ -1715,7 +1789,7 @@ class Metadata:
                     and not key.startswith("builtin.")
                 ):
                     raise Unsupported(f"no fixed toolchain for {rule.origin}")
-                if self.recipes and self.recipes.sparse and rule.flags & (dt.LINK | dt.RUN):
+                if self.recipes and self.recipes.sparse and rule.flags & NON_BUILD:
                     parent = self.domains[key][index].architecture.target
                     if parent != self.recipes.targets[0] and not self.recipes.full_targets:
                         names = (
@@ -1765,7 +1839,7 @@ class Metadata:
                             or families == {self.recipes.families[child, i]}
                         )
                     }
-                if self.recipes and rule.flags & (dt.LINK | dt.RUN):
+                if self.recipes and rule.flags & NON_BUILD:
                     parent = self.domains[key][index].architecture.target
                     compatible = [parent, *parent.ancestors]
                     allowed = {i for i in allowed if domain[i].architecture.target in compatible}
@@ -1858,13 +1932,7 @@ class Metadata:
         }
 
     def accepts(self, key, index, scope):
-        node = self.domains[key][index]
-        for name, values in scope.items():
-            if name in node.variants:
-                accepted = propagated_values(self.packages[key], name, values, node)
-                if accepted and set(node.variants[name].values) != set(accepted):
-                    return False
-        return True
+        return accepts_propagation(self.packages[key], self.domains[key][index], scope)
 
     def explain(self, causes):
         origins = []
@@ -1908,7 +1976,7 @@ class Metadata:
 
     def proven_root_conflict(self, reusable):
         """Follow only mandatory link/run edges, never a preferred candidate."""
-        if self.partial or self.root_pins or len(self.roots) < 2:
+        if self.partial or self.root_pins or any(self.scopes) or len(self.roots) < 2:
             return None
         targets: Dict[str, list] = {}
         for root in self.roots:
@@ -2011,6 +2079,12 @@ class Metadata:
                 spec = self.domains[key][index]
                 if not spec.concrete:
                     continue
+                if not self.cache.deptypes(spec.name) & dt.TEST and spec.edges_to_dependencies(
+                    depflag=dt.TEST
+                ):
+                    # Without tests clingo may omit the old test closure from its
+                    # possible graph entirely. Never silently publish it anyway.
+                    raise Unsupported(f"{spec.name}: unrequested historical test dependencies")
                 for child in self.edges[key, index]:
                     if selected[child] not in self.reuse_pins[key, index, child]:
                         raise RuntimeError(f"installed dependency changed: {spec} -> {child}")
@@ -2085,16 +2159,21 @@ class Metadata:
             for i, scope in enumerate(self.scopes)
             if not self.partial or selected[f"@input:{i}"] == 0
         ]
+        imposed = {}
         for root, scope in zip(roots, scopes):
             if not scope:
                 continue
+            # Opposing Boolean sources can be split across partial rounds, but
+            # clingo also checks sources meeting at nodes without the variant.
+            if any(imposed.setdefault(n, v) != v for n, v in scope.items()):
+                raise Unsupported("opposing propagation sources in the same round")
             for node in root.traverse():
-                for name, values in scope.items():
-                    if name in node.variants:
-                        pkg = self.repo.get_pkg_class(node.fullname)
-                        accepted = propagated_values(pkg, name, values, node)
-                        if accepted and set(node.variants[name].values) != set(accepted):
-                            raise Unsupported(f"{node.name}: propagation mismatch for {name}")
+                try:
+                    pkg = self.repo.get_pkg_class(node.fullname)
+                except spack.repo.UnknownEntityError as exc:
+                    raise Unsupported(f"unknown propagation target: {node.fullname}") from exc
+                if not accepts_propagation(pkg, node, scope):
+                    raise Unsupported(f"{node.name}: propagation mismatch from {root.name}")
         for root, abstract in zip(roots, requests if self.partial else self.original_roots):
             if not root.satisfies(abstract):
                 raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")
@@ -2104,8 +2183,9 @@ class Metadata:
             if self.recipes and key not in self.externals:
                 self.recipes.validate(self.packages[key], node)
                 guards = self.recipes.guards.get((node.fullname, selected[key]), {})
+                mask = self.cache.deptypes(node.name)
                 for when, deps in self.packages[key].dependencies.items():
-                    if not any(d.depflag & ~dt.TEST for d in deps.values()):
+                    if not any(d.depflag & mask for d in deps.values()):
                         continue
                     if when.edges_to_dependencies() and node.satisfies(
                         when
@@ -2229,7 +2309,7 @@ def cut_cycle(metadata, packages, selected):
 
 
 def unification_problem(metadata, selected, nodes=None):
-    """Check root and sibling build sets, including their link/run closures."""
+    """Check root and sibling build sets, including their link/run/test closures."""
     if metadata.partial and metadata.compiler_requests:
         for i, request in enumerate(metadata.original_roots):
             proxy = f"@input:{i}"
@@ -2296,7 +2376,7 @@ def unification_problem(metadata, selected, nodes=None):
             seen[child] = (slot, path)
             children = metadata.edges.get((slot, selected[slot]), {})
             pending.extend(
-                (slot, name, path) for name, flag in children.items() if flag & (dt.LINK | dt.RUN)
+                (slot, name, path) for name, flag in children.items() if flag & NON_BUILD
             )
         if not metadata.recipes:
             continue
@@ -2395,6 +2475,7 @@ def reachable_discounts(metadata, unseen, groups):
         reachable.setdefault(pkg.name, set())
         if key in metadata.externals:
             continue
+        mask = metadata.cache.deptypes(pkg.name)
         for i, node in enumerate(metadata.domains[key]):
             edges = {"gcc"} if pkg.name == "gcc-runtime" else set()
             discounts = set()
@@ -2402,7 +2483,7 @@ def reachable_discounts(metadata, unseen, groups):
                 if not node.satisfies(when, deps=False):
                     continue
                 for dep in deps.values():
-                    if not dep.depflag & ~dt.TEST:
+                    if not dep.depflag & mask:
                         continue
                     child = dep.spec.name
                     if child == "mpi":
@@ -2663,10 +2744,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 parent = metadata.domains[key][index].architecture.target
                 for position, (child, allowed) in enumerate(requires):
                     flags = metadata.edges[key, index].get(child, dt.NONE)
-                    if not flags & (dt.LINK | dt.RUN) or child in (
-                        "builtin.gcc-runtime",
-                        "builtin.glibc",
-                    ):
+                    if not flags & NON_BUILD or child in ("builtin.gcc-runtime", "builtin.glibc"):
                         continue
                     groups = [[], [], []]
                     for i in allowed:
@@ -3041,11 +3119,11 @@ def solve_round(
             metadata.inventory = inventory
         if retained:
             metadata.root_pins = {i: spec.dag_hash() for i, spec in retained.items()}
-            # Keep the locked link/run closure, but do not expose historical build
+            # Keep the locked non-build closure, but do not expose historical build
             # tools as new reuse candidates outside the configured selector.
             metadata.add_inventory(
                 spack.traverse.traverse_nodes(
-                    list(retained.values()), deptype=("link", "run") if native else "all"
+                    list(retained.values()), deptype=("link", "run", "test") if native else "all"
                 )
             )
         if duplicates == "minimal":
