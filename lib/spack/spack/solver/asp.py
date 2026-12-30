@@ -100,7 +100,7 @@ from .requirements import RequirementKind, RequirementOrigin, RequirementParser,
 from .result import Answer, Result, SpecDict, build_criteria_names
 from .reuse import ReusableSpecsSelector, SpecFiltersFactory
 from .runtimes import COMPILER_WRAPPER_LANGUAGES, RuntimePropertyRecorder
-from .versions import Provenance
+from .versions import Provenance, version_ranges
 
 if TYPE_CHECKING:
     import spack.concretize
@@ -2240,23 +2240,8 @@ class SpackSolverSetup:
             possible_versions = sorted_versions.get(pkg_name)
             if possible_versions is None:
                 continue
-            for versions in sorted(set_of_versions):
-                # Look for contiguous ranges of versions that satisfy the constraint
-                start_idx = None
-                for current_idx, v in enumerate(possible_versions):
-                    if v.satisfies(versions):
-                        if start_idx is None:
-                            start_idx = current_idx
-                    elif start_idx is not None:
-                        # End of a contiguous satisfying range found
-                        version_range = fn.version_range(versions, start_idx, current_idx - 1)
-                        self.gen.pkg_fact(pkg_name, version_range)
-                        start_idx = None
-                if start_idx is not None:
-                    version_range = fn.version_range(
-                        versions, start_idx, len(possible_versions) - 1
-                    )
-                    self.gen.pkg_fact(pkg_name, version_range)
+            for versions, start, end in version_ranges(possible_versions, sorted(set_of_versions)):
+                self.gen.pkg_fact(pkg_name, fn.version_range(versions, start, end))
             self.gen.newline()
 
     def collect_virtual_constraints(self):

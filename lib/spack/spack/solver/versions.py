@@ -2,6 +2,10 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 import enum
+from bisect import bisect_left
+from typing import Iterable, Iterator, Sequence, Tuple
+
+import spack.version as vn
 
 
 class Provenance(enum.IntEnum):
@@ -30,3 +34,39 @@ class Provenance(enum.IntEnum):
 
     def __str__(self):
         return f"{self._name_.lower()}"
+
+
+def version_ranges(
+    candidates: Sequence[vn.ConcreteVersion], constraints: Iterable[vn.VersionType]
+) -> Iterator[Tuple[vn.VersionType, int, int]]:
+    """Yield constraints and their inclusive index ranges in sorted, unique candidates."""
+    standard = all(isinstance(v, vn.StandardVersion) for v in candidates)
+    for versions in constraints:
+        # Most constraints are a single range or exact version. Locate its boundaries once
+        # instead of testing every candidate against the same constraint.
+        if standard and isinstance(versions, vn.VersionList) and len(versions) == 1:
+            constraint = versions[0]
+            if isinstance(constraint, vn.ClosedOpenRange):
+                start = bisect_left(candidates, constraint.lo)
+                stop = bisect_left(candidates, constraint.hi, start)
+                if start < stop:
+                    yield versions, start, stop - 1
+                continue
+            if isinstance(constraint, vn.StandardVersion):
+                idx = bisect_left(candidates, constraint)
+                if idx < len(candidates) and candidates[idx] == constraint:
+                    yield versions, idx, idx
+                continue
+
+        # Git refs need not match in storage order. Disjoint constraints can also match
+        # adjacent candidates, which must still form one contiguous range.
+        first = None
+        for idx, candidate in enumerate(candidates):
+            if candidate.satisfies(versions):
+                if first is None:
+                    first = idx
+            elif first is not None:
+                yield versions, first, idx - 1
+                first = None
+        if first is not None:
+            yield versions, first, len(candidates) - 1

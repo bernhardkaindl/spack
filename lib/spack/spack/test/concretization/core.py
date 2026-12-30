@@ -43,6 +43,7 @@ import spack.solver.core
 import spack.solver.input_analysis
 import spack.solver.result
 import spack.solver.reuse
+import spack.solver.versions
 import spack.spec
 import spack.spec_filter
 import spack.store
@@ -3354,6 +3355,30 @@ def test_reusable_externals_different_spec(mock_packages, tmp_path: pathlib.Path
         local=False,
         repo=spack.repo.PATH,
     )
+
+
+@pytest.mark.parametrize(
+    "candidates,constraints,expected",
+    [
+        (
+            ["1", "1.2rc1", "1.2", "1.2.1", "1.3", "2"],
+            ["1.2", "=1.2", "=1.1", "=3", "3:", ":1.2", "1.3:"],
+            [("1.2", 2, 3), ("=1.2", 2, 2), (":1.2", 0, 3), ("1.3:", 4, 5)],
+        ),
+        (["1", "3", "4", "5"], ["1,3,5"], [("1,3,5", 0, 1), ("1,3,5", 3, 3)]),
+        (
+            ["1", "git.dev=1", "2", "git.dev=3:"],
+            ["1", "=1", "git.dev"],
+            [("1", 0, 1), ("=1", 0, 0), ("git.dev", 1, 1), ("git.dev", 3, 3)],
+        ),
+    ],
+)
+def test_version_ranges(candidates, constraints, expected):
+    """Range facts must be maximal, inclusive and in constraint order."""
+    ranges = spack.solver.versions.version_ranges(
+        sorted(Version(v) for v in candidates), [VersionList(c) for c in constraints]
+    )
+    assert [(str(c), start, end) for c, start, end in ranges] == expected
 
 
 def test_concretization_version_order():
