@@ -202,3 +202,27 @@ Both rounds matched ordered inputs, graphs, variants and reuse, no retry:
 | --- | ---: | ---: | ---: | ---: |
 | `rounds-variants` | 35.745 / 1.864 | 34.703 / 1.127 | 31.206 / 1.847 | 3 of 5 |
 | `rounds-split` | 35.452 / 4.085 | 34.531 / 3.195 | 33.601 / 3.422 | 8 of 60 |
+
+## P3.33 - Offline source installation and integration recheck
+
+Integrated `solver/p333-offline-build` through `e19f2f3a31f5`. See the
+[branch log](dev-log-p333-offline-build.md) for the prerequisites and
+isolation checks. Ran `python3 -IB share/spack/qa/pubgrub/check_offline_build.py
+--build` on the combined tree. The clingo 5.5.0 and native MaxSAT graphs
+matched. The network-denied child built the native GNU Make 4.4.1 result
+from verified cached sources, reopened the private database and ran a
+Makefile with the installed executable. This checks one real source build,
+not general installer coverage.
+
+The first combined live test invocation was interrupted; all 12 selected
+tests passed on rerun (174.394 s), covering splices, late rollback, compiler
+flags, provider preferences, conflict proofs and factory evidence. Targeted
+Ruff, formatting, mypy and whitespace checks passed. Repeated the two
+`when_possible` factory pairs at `7d7965c5c0d8` with the QA additions
+staged. Both matched the reference without retry. One pair each, seconds
+clingo / MaxSAT, not a speedup estimate:
+
+| Case | Process elapsed | API elapsed | Process tree CPU |
+| --- | ---: | ---: | ---: |
+| `rounds-variants` | 29.609 / 1.749 | 28.714 / 1.093 | 29.162 / 1.744 |
+| `rounds-split` | 32.167 / 2.978 | 31.304 / 2.315 | 31.670 / 2.930 |
