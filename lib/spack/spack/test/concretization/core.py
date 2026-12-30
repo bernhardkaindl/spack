@@ -5962,6 +5962,88 @@ def test_solver_result_contract(injected_context, solver_factory):
     assert timer is not None and stats is not None
 
 
+@pytest.fixture()
+def incremental_context(injected_context):
+    compat = spack.solver.compat
+    if (
+        compat.clingo_flavor() is not compat.ClingoFlavor.LEGACY
+        or compat.clingo().__version__ != "5.5.0"
+    ):
+        pytest.skip("incremental grounding requires legacy clingo 5.5.0")
+    config = injected_context.config
+    with config.override("concretizer:solver", "clingo-incremental"), config.override(
+        "concretizer:concretization_cache:enable", False
+    ), config.override("concretizer:reuse", False):
+        yield injected_context
+
+
+def _check_incremental_result(expected, actual):
+    assert actual.satisfiable == expected.satisfiable
+    assert actual.unsolved_specs == expected.unsolved_specs == []
+    assert actual.criteria == expected.criteria
+    assert [s.dag_hash() for s in actual.specs] == [s.dag_hash() for s in expected.specs]
+    old_cost, _, old = min(expected.answers)
+    cost, _, nodes = min(actual.answers)
+    assert cost == old_cost
+    assert nodes.keys() == old.keys()
+    for key, spec in nodes.items():
+        assert spec.dag_hash() == old[key].dag_hash()
+        assert {n: v.value for n, v in spec.variants.items()} == {
+            n: v.value for n, v in old[key].variants.items()
+        }
+        assert spec.to_dict() == old[key].to_dict()
+
+
+def test_incremental_edits_and_conflict(incremental_context, break_globals):
+    """Use production callbacks, including an optimal error model, on one native control."""
+    from spack.solver import incremental
+
+    with break_globals():
+        solver = spack.solver.create_solver(context=incremental_context)
+        assert isinstance(solver, incremental.Solver)
+        for call, sigil in enumerate(("+", "~", None, "+")):
+            stock = spack.solver.asp.Solver(context=incremental_context)
+            if sigil is None:
+                specs = [Spec("fftw~mpi"), Spec("quantum-espresso+invino")]
+                with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as expected:
+                    stock.solve(specs)
+                with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as conflict:
+                    solver.solve(specs)
+                assert solver.route == "reuse"
+                assert str(conflict.value) == str(expected.value)
+                continue
+            specs = [Spec(f"fftw{sigil}mpi"), Spec(f"quantum-espresso{sigil}invino")]
+            result, timer, stats = solver.solve_with_stats(specs)
+            assert solver.route == ("reuse" if call else "initial")
+            assert stats["summary"]["call"] == call
+            assert ("ground" in timer.phases) == (call == 0)
+            assert result.specs[0].variants["mpi"].value is (sigil == "+")
+            assert result.specs[1].variants["invino"].value is (sigil == "+")
+            _check_incremental_result(stock.solve(specs), result)
+
+
+def test_incremental_changed_inputs_and_rounds(incremental_context):
+    solver = spack.solver.create_solver(context=incremental_context)
+    solver.solve([Spec("mpileaks+debug")])
+    changed = [Spec("mpileaks~debug"), Spec("libelf@0.8.10")]
+    result, _, stats = solver.solve_with_stats(changed)
+    assert solver.route == "fresh" and "changed" in solver.fallback_reason
+    assert stats["summary"]["call"] == 0
+    _check_incremental_result(
+        spack.solver.asp.Solver(context=incremental_context).solve(changed), result
+    )
+
+    solver.solve([Spec("mpileaks~debug")])
+    assert solver.route == "initial"
+    rounds = []
+    for step in solver.solve_in_rounds([Spec("mpileaks+debug"), Spec("mpileaks~debug")]):
+        assert solver.route == "fresh" and solver.fallback_reason == "when_possible"
+        rounds.extend(s.variants["debug"].value for s in step.specs)
+    assert sorted(rounds) == [False, True]
+    solver.solve([Spec("mpileaks+debug")])
+    assert solver.route == "initial"
+
+
 def test_maxsat_respects_injected_context(injected_context, break_globals):
     """The non-builtin retry must use the injected resources, not the globals."""
     from spack.solver import maxsat

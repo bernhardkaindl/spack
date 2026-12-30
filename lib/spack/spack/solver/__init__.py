@@ -54,10 +54,16 @@ def create_solver(
     *, context: "SpackContext", specs_factory: Optional["SpecFiltersFactory"] = None
 ) -> Solver:
     """Construct the solver for this context without changing compiler configuration."""
-    if context.config.get("concretizer:solver", "clingo") == "maxsat":
+    backend = context.config.get("concretizer:solver", "clingo")
+    if backend == "maxsat":
         from spack.solver import maxsat
 
         return maxsat.Solver(context=context, specs_factory=specs_factory)
+
+    if backend == "clingo-incremental":
+        from spack.solver import incremental
+
+        return incremental.Solver(context=context, specs_factory=specs_factory)
 
     from spack.solver import asp
 

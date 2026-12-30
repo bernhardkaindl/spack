@@ -748,6 +748,30 @@ class PyclingoDriver:
             for atom in self.control.symbolic_atoms.by_signature(name, arity)
         ]
 
+    def _load_and_ground(
+        self,
+        setup: "SpackSolverSetup",
+        problem_str: str,
+        control_file_paths: List[str],
+        timer: spack.util.timer.Timer,
+    ) -> None:
+        """Prepare the control on a cache miss, before installing per-solve callbacks."""
+        self.control = self.control or default_clingo_control()
+        # We could just take the cache_key and add it to clingo (since it is the
+        # full problem representation), but we load control files separately as it
+        # makes clingo give us better, file-aware error messages.
+        with timer.measure("load"):
+            # Add the problem instance
+            self.control.add("base", [], problem_str)
+            # Load additional files
+            for path in control_file_paths:
+                self.control.load(path)
+
+        # Grounding is the first step in the solve -- it turns our facts
+        # and first-order logic rules into propositional logic.
+        with timer.measure("ground"):
+            self.control.ground([("base", [])])
+
     def _run_clingo(
         self,
         specs: List[spack.spec.Spec],
@@ -765,20 +789,7 @@ class PyclingoDriver:
             SolverError: if the problem is unsatisfiable
             UnsatisfiableSpecError: if the best model has errors
         """
-        # We could just take the cache_key and add it to clingo (since it is the
-        # full problem representation), but we load control files separately as it
-        # makes clingo give us better, file-aware error messages.
-        with timer.measure("load"):
-            # Add the problem instance
-            self.control.add("base", [], problem_str)
-            # Load additinoal files
-            for path in control_file_paths:
-                self.control.load(path)
-
-        # Grounding is the first step in the solve -- it turns our facts
-        # and first-order logic rules into propositional logic.
-        with timer.measure("ground"):
-            self.control.ground([("base", [])])
+        self._load_and_ground(setup, problem_str, control_file_paths, timer)
 
         # With a grounded program, we can run the solve.
         models = []  # stable models if things go well
@@ -947,7 +958,7 @@ class PyclingoDriver:
 
         # run the solver, delay import of clingo until after cache miss
         if answer is None:
-            self.control = control or default_clingo_control()
+            self.control = control
             tty.debug("Starting concretizer")
             answer = self._run_clingo(specs, setup, problem_str, control_file_paths, timer)
             concretization_stats = self.control.statistics
@@ -1169,6 +1180,7 @@ class SpackSolverSetup:
 
     gen: "ProblemInstanceBuilder"
     clauses: "SpecClauseGenerator"
+    literal_ids: List[Tuple[spack.spec.Spec, int, int]]
     possible_versions: Dict[str, Dict[vn.ConcreteVersion, List[Provenance]]]
 
     def __init__(
@@ -2743,6 +2755,7 @@ class SpackSolverSetup:
         return sorted(recorder.injected_dependencies)
 
     def literal_specs(self, specs):
+        self.literal_ids = []
         for spec in sorted(specs):
             self.gen.h2(f"Spec: {str(spec)}")
             condition_id = next(self._id_counter)
@@ -2786,6 +2799,7 @@ class SpackSolverSetup:
             requirements = [x for x in requirements if x.args[0] != "depends_on"]
             cache[imposed_spec_key] = (effect_id, requirements)
             self.gen.pkg_fact(spec.name, fn.condition_effect(condition_id, effect_id))
+            self.literal_ids.append((spec, condition_id, effect_id))
 
             # Create subcondition with any conditional dependencies
             # spec_clauses() does not do anything with conditional dependencies

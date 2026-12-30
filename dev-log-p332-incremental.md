@@ -49,3 +49,27 @@ measurements yet.
   IDs on the first invocation, use actual fact membership on every request,
   and check the fixed input before reassigning externals. No fresh reference
   solves should be needed to determine the domain.
+
+## 2026-12-30 - factory, grounding and first mock parity
+
+* Added `concretizer:solver:clingo-incremental` to the schema and factory.
+  Default `clingo` and `maxsat` selection are unchanged. The opt-in owns one
+  control for at most eight native calls, with at most 80 guarded facts.
+  Each solve reconstructs the normal ASP solver's request state. The first
+  call grounds both values without acquiring a second input. Subsequent
+  calls reassign every external after comparing the fixed ASP, rules and
+  domain. Normal clingo callbacks, error causation, model reconstruction
+  and input checks still run. Experimental cache entries are separate.
+* `bin/spack python -m pytest` on the two incremental tests, solver result
+  contract, MaxSAT context fallback and `errors.py::test_error_messages`:
+  **7 passed in 6.62 s**. The injected-context test disables globals, flips
+  both FFTW and Quantum ESPRESSO flags, triggers a mixed conflict and restores
+  them. Native calls reached 3 with no re-ground after call 0. Compared
+  concrete DAGs, costs, all returned variant values and exact error text to
+  stock 5.5.0. Adding a root produced a fresh call 0; incompatible partial
+  roots solved in separate ordinary rounds.
+* Ruff found two formatting issues; after formatting, lint, format and
+  Python 3.8 grammar checks passed on all five Python files. The editor
+  syntax service timed out. Still to check: invalidation after interruption,
+  cache and lifetime boundaries, concrete reuse and real workloads. The
+  host is busy, so heavy runs remain deferred.
