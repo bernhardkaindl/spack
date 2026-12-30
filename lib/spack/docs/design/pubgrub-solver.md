@@ -3169,7 +3169,16 @@ partial-round coverage and ordered graphs and checks the reference and
 native causal chains for the two expensive unified conflicts. An identical
 answer from a retry is **not** native success. The gate collects the
 remaining cases, omits medians for any failed case and exits nonzero on
-fallback, incomplete evidence, a timeout or a mismatch.
+fallback, incomplete evidence, a timeout or a mismatch. A solver process
+that crashes is recorded as a process failure with its exit status and
+stderr, never as UNSAT. The gate continues to the other cases.
+
+The `variants` field on each node is a mapping of names to Boolean,
+string or list values, not display text. This distinguishes a scalar
+`"x,y"` from a multi-valued `["x", "y"]`. In addition to elapsed time,
+`process_cpu_s` measures the CPU time of the Spack process and its
+waited-for children, including Rust workers. Do not equate CPU savings
+with wall-time savings on a busy host.
 
 ```console
 qa=share/spack/qa/pubgrub

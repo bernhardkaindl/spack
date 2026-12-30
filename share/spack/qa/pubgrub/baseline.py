@@ -163,7 +163,7 @@ def graph(concrete):
             "target": str(s.target),
             "package": s.name,
             "version": str(s.version),
-            "variants": str(s.variants),
+            "variants": dict(v.yaml_entry() for v in s.variants.values()),
             "edges": sorted(
                 (e.spec.dag_hash(), int(e.depflag), e.virtuals) for e in s.edges_to_dependencies()
             ),

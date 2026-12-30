@@ -1477,12 +1477,31 @@ class BuiltinRecipes(unittest.TestCase):
                 paired["same_dag"](graph("a", a), graph("b", b)), "variant regression: lib"
             )
 
+    def test_distinct_variant_values_with_same_display(self):
+        baseline = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+
+        def graph(kind, values):
+            spec = Spec("m4@=1.4.20 target=x86_64")
+            spec.variants.set(spack.variant.VariantValue(kind, "v", values))
+            return dict(root_hashes=[spec.dag_hash()], nodes=baseline["graph"]([spec]))
+
+        # Both display as "v=x,y"; a scalar must not compare equal to a set.
+        left = graph(spack.variant.VariantType.SINGLE, ("x,y",))
+        right = graph(spack.variant.VariantType.MULTI, ("x", "y"))
+        self.assertEqual(
+            paired["variant_regressions"](left, right), [("m4", {"v": "x,y"}, {"v": ["x", "y"]})]
+        )
+
     def test_factory_agreement_requires_native_evidence(self):
         paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
         agreement = paired["agreement"]
         reference = dict(
             status="sat",
+            backend="clingo",
             roots=["m4"],
+            eligible_hashes=[],
+            reused_hashes=[],
             settings={"unify": True},
             spack="test",
             recipes="test",
@@ -1490,10 +1509,15 @@ class BuiltinRecipes(unittest.TestCase):
             arch="test",
             clingo="test",
             root_hashes=["a"],
-            nodes={"a": dict(package="m4", edges=[], variants="+sigsegv")},
+            nodes={"a": dict(package="m4", edges=[], variants={"sigsegv": True})},
         )
         candidate = dict(reference, engine="maxsat-factory", backend="maxsat")
         self.assertEqual(agreement("m4", reference, candidate), "same DAG")
+        for field in ("eligible_hashes", "reused_hashes", "root_hashes"):
+            incomplete = candidate.copy()
+            del incomplete[field]
+            self.assertNotEqual(agreement("m4", reference, incomplete), "same DAG")
+        self.assertNotEqual(agreement("m4", candidate, candidate), "same DAG")
         candidate.update(backend="clingo", fallback_reason="worker failure")
         self.assertIn("clingo fallback", agreement("m4", reference, candidate))
         separate = dict(reference, settings={"unify": False}, results=[dict(reference, root="m4")])
@@ -1511,6 +1535,17 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertNotEqual(agreement("serial-hdf5", reference, candidate), "same conflict")
         candidate["diagnostic"] += " 'netcdf-c+mpi' requires 'hdf5+mpi' when +mpi."
         self.assertEqual(agreement("serial-hdf5", reference, candidate), "same conflict")
+
+    def test_factory_reports_process_failure(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+        with patch.object(subprocess, "Popen") as start:
+            process = start.return_value.__enter__.return_value
+            process.returncode = -11
+            process.communicate.return_value = ("", "failed during search")
+            crash = paired["trial"]("clingo", "hpc-100", "minimal")
+        self.assertEqual(crash["diagnostic"], "failed during search")
+        failure = paired["agreement"]("hpc-100", crash, {"status": "sat"})
+        self.assertEqual(failure, "clingo process failed: signal 11")
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_factored_targets(self):

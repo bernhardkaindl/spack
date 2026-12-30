@@ -9,6 +9,7 @@ import collections
 import json
 import os
 import pathlib
+import resource
 import statistics
 import subprocess
 import sys
@@ -137,6 +138,9 @@ def trial(
             command.extend(("--jupyter", case.split("-")[1]))
     else:
         command.extend(("--roots", *CASES[case]))
+    # Trials run serially. Include the Spack interpreter and its reaped worker
+    # descendants, not just the Python time inside the selected solver.
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
     peak = 0
     separate = unify == "false"
@@ -158,10 +162,18 @@ def trial(
                 elif engine != "clingo":
                     peak = max(peak, rust_rss(proc.pid))
         if proc.returncode:
-            raise RuntimeError(f"{engine} worker failed: {stderr}")
+            # A native solver can terminate the interpreter before it writes a verdict.
+            return {
+                "status": "process_error",
+                "engine": engine,
+                "returncode": proc.returncode,
+                "diagnostic": stderr,
+            }
     elapsed = time.perf_counter() - start
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
     record = json.loads(stdout)
     record["process_wall_s"] = elapsed
+    record["process_cpu_s"] = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
     record["tree_sampled_peak_pss_kib" if separate else "rust_sampled_peak_kib"] = peak
     return record
 
@@ -249,7 +261,7 @@ def same_factory_conflict(case, clingo, native):
         ]
     else:
         return False
-    reference, proof = clingo["diagnostic"], native["diagnostic"]
+    reference, proof = clingo.get("diagnostic", ""), native.get("diagnostic", "")
     return (
         all(f"{spec} requested explicitly" in reference for spec in (parent, root))
         and f"'{root}' was requested explicitly" in proof
@@ -280,7 +292,7 @@ def variant_regressions(left, right):
         for edge in x.keys() & y.keys():
             if len(x[edge]) == len(y[edge]) == 1:
                 pending.append((x[edge][0], y[edge][0]))
-    return sorted(differences)
+    return sorted(differences, key=lambda difference: difference[0])
 
 
 def consumer_edges(step, key):
@@ -398,7 +410,39 @@ def compare_quality(reference, candidate):
     return "inferior" if max(deltas) > 0 else "equivalent"
 
 
+def factory_problem(record, backend):
+    """One backend per solve, one graph and reuse trace per successful round."""
+    for step in record.get("results", [record]):
+        if "fallback_reason" in step:
+            return f"clingo fallback: {step['fallback_reason']}"
+        if step.get("backend") != backend:
+            return f"unverified {backend} backend"
+        for graph in step.get("passes", [step]):
+            if "eligible_hashes" not in graph:
+                return f"missing {backend} inventory"
+            if graph["status"] != "sat":
+                continue
+            count = (
+                len(graph.get("indices", record["roots"])) if record["settings"]["unify"] else 1
+            )
+            nodes = graph.get("nodes", {})
+            if (
+                not count
+                or len(graph.get("root_hashes", ())) != count
+                or not all(h in nodes for h in graph["root_hashes"])
+                or "reused_hashes" not in graph
+                or any(not isinstance(n.get("variants"), dict) for n in nodes.values())
+            ):
+                return f"incomplete {backend} evidence"
+    return None
+
+
 def agreement(case, clingo, pubgrub):
+    for record in (clingo, pubgrub):
+        if record["status"] == "process_error":
+            code = record["returncode"]
+            reason = f"signal {-code}" if code < 0 else f"exit code {code}"
+            return f"{record['engine']} process failed: {reason}"
     for status in ("timeout", "unsupported"):
         if status in (clingo["status"], pubgrub["status"]):
             return status
@@ -407,11 +451,9 @@ def agreement(case, clingo, pubgrub):
             return "different inputs"
     factory = pubgrub.get("engine") == "maxsat-factory"
     if factory:
-        for step in pubgrub.get("results", [pubgrub]):
-            if "fallback_reason" in step:
-                return f"clingo fallback: {step['fallback_reason']}"
-            if step.get("backend") != "maxsat":
-                return "unverified backend"
+        problem = factory_problem(pubgrub, "maxsat") or factory_problem(clingo, "clingo")
+        if problem:
+            return problem
     if clingo.get("eligible_hashes", []) != pubgrub.get("eligible_hashes", []):
         return "different inventories"
     if clingo["settings"]["unify"] == "when_possible":
@@ -420,7 +462,12 @@ def agreement(case, clingo, pubgrub):
         remaining = set(range(len(clingo["roots"])))
         for i, (left, right) in enumerate(zip(clingo["passes"], pubgrub["passes"])):
             indices = left["indices"]
-            if not indices or indices != right["indices"] or not remaining.issuperset(indices):
+            if (
+                not indices
+                or len(set(indices)) != len(indices)
+                or indices != right["indices"]
+                or not remaining.issuperset(indices)
+            ):
                 return f"round {i}: different coverage"
             remaining.difference_update(indices)
             check = same_dag(left, right)
@@ -597,7 +644,7 @@ def main():
         engines = ("clingo", "maxsat-factory")
     failed = []
     for case in args.case or DEFAULT_CASES:
-        times: Dict[str, List[Tuple[float, float]]] = {engine: [] for engine in engines}
+        times: Dict[str, List[Tuple[float, float, float]]] = {engine: [] for engine in engines}
         for i in range(args.pairs):
             order = engines if i % 2 == 0 else engines[::-1]
             results = {
@@ -648,16 +695,19 @@ def main():
                     continue
                 sys.exit(f"{case} pair {i + 1}: {checks}; not comparable")
             for engine, result in results.items():
-                times[engine].append((result["process_wall_s"], result["wall_s"]))
+                times[engine].append(
+                    (result["process_wall_s"], result["wall_s"], result["process_cpu_s"])
+                )
         if len(times["clingo"]) != args.pairs:
             continue
         print(case, check, file=sys.stderr)
         for engine, samples in times.items():
-            process, api = zip(*samples)
+            process, api, cpu = zip(*samples)
             print(
                 f"  {engine}: {statistics.median(process):.3f} s process median "
                 f"({min(process):.3f}–{max(process):.3f}), "
-                f"{statistics.median(api):.3f} s API median ({min(api):.3f}–{max(api):.3f})",
+                f"{statistics.median(api):.3f} s API median ({min(api):.3f}–{max(api):.3f}), "
+                f"{statistics.median(cpu):.3f} s process tree CPU median",
                 file=sys.stderr,
             )
     if failed:
