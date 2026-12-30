@@ -71,6 +71,7 @@ def maxsat(
     shrink=False,
     cardinality=False,
     price_roles=None,
+    variant_prices=(),
     worker=None,
     lazy_cycle_checks=False,
     sent=None,
@@ -102,6 +103,8 @@ def maxsat(
     }
     if roles:
         request["price_roles"] = roles
+    if variant_prices:
+        request["variant_prices"] = variant_prices
     if sizes is not None:
         request["new_domains"] = sizes
     if lazy_cycle_checks:
@@ -114,7 +117,11 @@ def maxsat(
     if result["status"] != "optimal":
         raise RuntimeError(f"unexpected MaxSAT response: {result}")
     selected = result["selected"]
-    cost = tuple(sum(prices.get(item, 0) for item in selected.items()) for prices in objectives)
+    totals = [sum(prices.get(item, 0) for item in selected.items()) for prices in objectives]
+    for level, name, ids, sources, weight in variant_prices:
+        if selected.get(name) in ids and not any(selected.get(k) == i for k, i in sources):
+            totals[level] += weight
+    cost = tuple(totals)
     if cost != tuple(result["cost"]) or (first_limit is not None and cost[0] > first_limit):
         raise RuntimeError(f"MaxSAT objective disagrees with the selected candidates: {result}")
     for key, (root, dep, inputs) in (price_roles or {}).items():

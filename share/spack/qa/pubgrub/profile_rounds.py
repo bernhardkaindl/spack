@@ -69,21 +69,30 @@ def replay(encoding, streams, roles, builds, omit=()):
     stats = collections.Counter()
     for frames in streams:
         with encoding["maxsat_worker"]() as worker:
+            mapping = {}
             for raw, cost, selected in frames:
                 request = json.loads(raw)
                 prices = request["objectives"]
                 for index in omit:
                     prices[index] = []
-                # Coverage, four fresh preferences, then build count. Keep
+                # Coverage, six fresh preferences, then build count. Keep
                 # the level even when empty so all other priorities stay put.
                 if not builds:
-                    prices[5] = []
+                    prices[7] = []
                 if not roles:
-                    mapping = request.pop("price_roles", {})
+                    if "root" in request.get("new_domains", {}):
+                        mapping.clear()
+                    mapping.update(request.pop("price_roles", {}))
                     roots = {root: key for key, (root, _, _) in mapping.items()}
                     deps = {dep for _, dep, _ in mapping.values()}
                     for level in prices:
                         level[:] = [(roots.get(k, k), i, w) for k, i, w in level if k not in deps]
+                    if "variant_prices" in request:
+                        request["variant_prices"] = [
+                            (level, roots.get(key, key), ids, sources, weight)
+                            for level, key, ids, sources, weight in request["variant_prices"]
+                            if key not in deps
+                        ]
                 start = time.perf_counter()
                 answer = encoding["_worker"](request, "--maxsat", worker)
                 stats["transport_and_worker_s"] += time.perf_counter() - start
@@ -97,7 +106,7 @@ def replay(encoding, streams, roles, builds, omit=()):
                     stats[field] += answer[field]
                 if not omit:
                     for field in ("calls", "cores", "seconds", "retained"):
-                        stats["build_" + field] += answer["levels"][5][field]
+                        stats["build_" + field] += answer["levels"][7][field]
     print(json.dumps(dict(roles=roles, builds=builds, omit=omit, **stats)), flush=True)
 
 

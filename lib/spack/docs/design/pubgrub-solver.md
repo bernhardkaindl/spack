@@ -2718,3 +2718,39 @@ directive-set variants from penalties; fully modeling that exemption
 remains work. Repeating P3.13's frozen `--factored --reuse true` checks
 matched both complete graphs: mixed 100 clingo / MaxSAT 45.93 / 34.19 s,
 ordinary 100 40.25 / 17.12 s. Single concurrent pairs, not stable medians.
+
+### P3.15: Conditional variant costs
+
+Group non-default values by package slot, root/dependency role and
+priority. The worker charges one unit exactly when a group member is
+selected and no selected source imposes that value. Sources are input
+choices, contributing parents or the selected build-slot route. Multiple
+sources exempt a value only once. Python independently recomputes the
+cost. Live frames replace the conditional price list because discovering
+new edges can remove a charge. Core replay is disabled for those levels.
+Ordinary prices still use deltas. A newly revealed source can lower the
+objective; the lazy search does not prove optimality over unseen sources.
+
+Consider disabling conflicting conditional edges between roots in all
+modes, not just mixed reuse. After higher priorities tie, prefer retaining
+default guarded features in one solve and fewer competing edges for
+closures carried into later rounds. This is a prototype tie policy, not
+a clingo rule. The Axom/Umpire combinations now agree on the measured
+workloads. This does not yet replicate clingo's full ordered value weights,
+multi-value missing-default costs or propagated variants.
+
+Single paired process times in seconds, minimal duplicates, matching
+ordered graphs and reuse decisions (concurrent load varied):
+
+| Case | clingo | MaxSAT |
+|---|---:|---:|
+| HPC 100 unified | 35.69 | 19.63 |
+| HPC 100 unified, frozen reuse | 38.32 | 19.15 |
+| Mixed 100 factored, frozen reuse | 40.54 | 30.71 |
+| HPC 100 when possible | 40.40 | 24.46 |
+| Serial HDF5 100 when possible | 49.06 | 25.20 |
+| HPC 100 when possible, frozen reuse | 47.74 | 23.41 |
+
+The small `independent-reuse` pair also matched with `--unify false
+--jobs 2`. Use `check_live.py --maxsat` under both `spack python` and
+`spack -m python` for explicit, imposed and changing-source tests.

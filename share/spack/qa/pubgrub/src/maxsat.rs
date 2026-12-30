@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Read, Write};
 use std::time::Instant;
 
+// Priority, priced domain, non-default candidates, and imposing selections.
+type VariantPrice = (usize, String, Vec<u32>, Vec<(String, u32)>, u64);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -20,6 +23,8 @@ struct Request {
     // Two price-only projections of a domain, conditioned on any input being solved.
     #[serde(default)]
     price_roles: BTreeMap<String, (String, String, Vec<String>)>,
+    #[serde(default)]
+    variant_prices: Vec<VariantPrice>,
     // Live frames declare only new dense domains. The fixture contains edge additions.
     new_domains: Option<BTreeMap<String, u32>>,
     first_limit: Option<u64>,
@@ -65,6 +70,7 @@ impl Request {
                 prices.extend(additions);
             }
             old.price_roles.extend(self.price_roles);
+            old.variant_prices = self.variant_prices;
             self = old;
         }
         for (name, size) in sizes {
@@ -391,6 +397,13 @@ impl Optimizer {
         mut history: Option<&mut History>,
     ) -> Result<Value, String> {
         let mut costs = Vec::new();
+        if input
+            .variant_prices
+            .iter()
+            .any(|p| p.0 >= input.objectives.len())
+        {
+            return Err("invalid variant priority".into());
+        }
         let mut roles_pending = !input.price_roles.is_empty();
         let mut forbidden = std::collections::BTreeSet::new();
         for (level, prices) in input.objectives.iter().enumerate() {
@@ -399,6 +412,7 @@ impl Optimizer {
             // after earlier optima have restricted the active input choices.
             if roles_pending
                 && (level + 1 == input.objectives.len()
+                    || input.variant_prices.iter().any(|p| p.0 == level)
                     || prices
                         .iter()
                         .any(|(key, _, _)| !domains.contains_key(key.as_str())))
@@ -412,7 +426,42 @@ impl Optimizer {
             let mut next = BTreeMap::new();
             let mut penalties = Vec::new();
             let mut originals = HashMap::new();
-            let unit = history.is_some() && prices.iter().all(|p| p.2 == 1);
+            let mut conditional = false;
+            for (_, name, ids, sources, weight) in
+                input.variant_prices.iter().filter(|p| p.0 == level)
+            {
+                if *weight == 0 {
+                    return Err("zero variant weight".into());
+                }
+                conditional = true;
+                let domain = domains.get(name.as_str()).ok_or("unknown variant domain")?;
+                let mut imposed = Vec::new();
+                for (key, id) in sources {
+                    imposed.push(
+                        *domains
+                            .get(key.as_str())
+                            .and_then(|d| d.get(id))
+                            .ok_or("unknown variant source")?,
+                    );
+                }
+                let charge = self.variable();
+                let mut choices = vec![-charge];
+                for id in ids {
+                    let candidate = *domain.get(id).ok_or("unknown variant candidate")?;
+                    choices.push(candidate);
+                    self.sat.add_clause(
+                        [-candidate, charge]
+                            .into_iter()
+                            .chain(imposed.iter().copied()),
+                    );
+                }
+                self.sat.add_clause(choices);
+                for source in imposed {
+                    self.sat.add_clause([-charge, -source]);
+                }
+                penalties.push((charge, *weight));
+            }
+            let unit = history.is_some() && !conditional && prices.iter().all(|p| p.2 == 1);
             for (name, id, weight) in prices {
                 let lit = domains
                     .get(name.as_str())

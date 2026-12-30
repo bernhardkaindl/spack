@@ -351,6 +351,8 @@ class RecipeDomains:
         self.version_filter = cache.version_filter
         self.checked_roots = False
         self.costs = {}
+        self.changed_variants = {}
+        self.optional_guards = {}
         self.matches_cache = {}
         self.rules_cache = {}
         self.cross_conflicts = {}
@@ -510,7 +512,7 @@ class RecipeDomains:
                 if len(value.values) == 1 and isinstance(value.values[0], bool):
                     self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
 
-    def competing_edges(self, packages, domains, *, partial, mixed_reuse=False):
+    def competing_edges(self, packages, domains):
         """Two default roots can require incompatible ranges of a third package."""
         if self.checked_roots:
             return
@@ -536,8 +538,7 @@ class RecipeDomains:
                         if target and not target[1].versions.satisfies(dep.spec.versions):
                             alternatives.append((pkg, when))
                         elif (
-                            (partial or mixed_reuse)
-                            and target
+                            target
                             and dep.spec.variants
                             and not target[1].satisfies(dep.spec)
                         ):
@@ -552,6 +553,7 @@ class RecipeDomains:
                                 if not trigger.edges_to_dependencies()
                                 and not constraint.edges_to_dependencies()
                             ):
+                                self.optional_guards.setdefault(pkg.fullname, set()).add(when)
                                 alternatives.append((pkg, when))
         for entries in incoming.values():
             for (p, w, a), (q, v, b) in itertools.combinations(entries, 2):
@@ -575,19 +577,35 @@ class RecipeDomains:
             self.releases[pkg.fullname] = tuple(versions)
         return self.releases[pkg.fullname]
 
-    def candidate_cost(self, pkg, spec, explicit=()):
+    @staticmethod
+    def variant_costs(spec, active):
+        for name, definition in active.items():
+            if name not in spec.variants:
+                continue
+            values = spec.variants[name].values
+            defaults = definition.make_default().values
+            if values == defaults:
+                continue
+            if definition.multi:
+                for value in defaults:
+                    if value not in values:
+                        yield (name, value), 1, True
+            order = list(defaults)
+            if not definition.values_defined_by_validator():
+                order.extend(v for v in definition.values or () if v not in defaults)
+            for value in values:
+                if value not in defaults:
+                    weight = order.index(value) + 1 if value in order else 100
+                    yield (name, value), weight, False
+
+    def candidate_cost(self, pkg, spec):
         versions = self.versions(pkg)
         rank = versions.index(spec.version) if spec.version in versions else len(versions)
-        defaults: Dict[str, tuple] = {}
+        active = {}
         for when, definitions in self.definitions[pkg.fullname]:
             if spec.satisfies(when):
-                defaults.update((name, default.values) for name, _, default in definitions)
-        changes = sum(
-            spec.variants[name].values != value
-            for name, value in defaults.items()
-            if name in spec.variants and name not in explicit
-        )
-        return rank, changes
+                active.update((name, variant) for name, variant, _ in definitions)
+        return rank, tuple(self.variant_costs(spec, active))
 
     def condition(self, when):
         # Direct build-tool conditions are rechecked against the selected graph.
@@ -744,7 +762,7 @@ class RecipeDomains:
                             raise Unsupported(f"{key}: conditional value budget exceeded")
                         pending.extend({**choices, invalid: (v,)} for v in options)
                     continue
-                changes = sum(defaults.get(k) != v for k, v in signature)
+                changes = tuple(self.variant_costs(node, active))
                 groups = {}
                 for when, predicate in guarded:
                     if node.satisfies(when, deps=False):
@@ -757,7 +775,8 @@ class RecipeDomains:
                     guards.update(dict.fromkeys(impossible, False))
                     self.guards[key, len(domain)] = guards
                     domain.append(node)
-                    costs.append((rank, changes))
+                    self.changed_variants[key, len(costs)] = changes
+                    costs.append((rank, sum(defaults.get(k) != v for k, v in signature)))
         self.costs[key] = costs
         self.cached[key] = domain
         return domain
@@ -887,7 +906,22 @@ class Metadata:
     def __init__(self, roots, providers, toolchain, cache=None):
         self.cache = cache or RecipeCache()
         self.repo = spack.repo.PATH
-        self.roots = [local(Spec(text)) for text in roots]
+        self.roots = [Spec(text) for text in roots]
+        self.propagated = {}
+        if any(s.propagated_variants for s in self.roots):
+            if self.repo.repos[0].namespace != "builtin":
+                raise Unsupported("propagation requires builtin recipes")
+            for root in self.roots:
+                values = {n: v.values for n, v in root.propagated_variants.items()}
+                if values != {n: v.values for n, v in self.roots[0].propagated_variants.items()}:
+                    raise Unsupported("different propagation scopes require per-edge propagation")
+                if any(len(v) != 1 or not isinstance(v[0], bool) for v in values.values()):
+                    raise Unsupported("only boolean propagation is modeled")
+                self.propagated = values
+            for root in self.roots:
+                root.propagated_variants.clear()
+        for root in self.roots:
+            local(root)
         self.recipes = None
         self.virtuals = dict(BUILTIN_PROVIDERS)
         config = spack.context.default().config
@@ -931,6 +965,7 @@ class Metadata:
         self.new_domains = {}
         self.proxies = []
         self.rules = {}
+        self.imposed = {}
         self.origins = {}
         self.rejected = {}
         self.compiler_conflicts = {}
@@ -1093,6 +1128,9 @@ class Metadata:
                         } or not all(runtime.satisfies(s) for s in required.values()):
                             raise Unsupported(f"unmodeled GCC Fortran ABI for {runtime}")
             elif self.recipes:
+                for name, values in self.propagated.items():
+                    if pkg.has_variant(name):
+                        self.recipes.request(pkg, Spec(("+" if values[0] else "~") + name))
                 self.domains[key] = self.recipes.domain(pkg)
                 if self.reusable_candidates(key):
                     # Keep cached recipe IDs stable, including after a domain restart.
@@ -1345,7 +1383,13 @@ class Metadata:
         self.requests.append((key, index))
         requires = {}
         flags: Dict[str, dt.DepFlag] = {}
-        if (key, index) in self.choices:
+        if self.propagated and key in self.packages and any(
+            name in self.domains[key][index].variants
+            and self.domains[key][index].variants[name].values != values
+            for name, values in self.propagated.items()
+        ):
+            self.rejected[key, index] = f"{key}: incompatible propagated variant"
+        elif (key, index) in self.choices:
             slot, allowed_ids = self.choices[key, index]
             requires[slot] = allowed_ids
         elif key == MPI:
@@ -1471,16 +1515,29 @@ class Metadata:
                 and len(rules) > 1
                 and (key, index) not in self.rejected
             ):
-                self.recipes.competing_edges(
-                    self.packages,
-                    self.domains,
-                    partial=self.partial,
-                    mixed_reuse=bool(self.inventory) and len(self.recipes.targets) > 1,
-                )
+                self.recipes.competing_edges(self.packages, self.domains)
             if (key, index) not in self.rejected:
                 self.edges[key, index] = flags
                 if self.limits and key != "root":
                     self.route_builds(key, index, requires, flags)
+                for position, rule in enumerate(rules):
+                    if not rule.spec.variants or not self.recipes:
+                        continue
+                    child = self.domain(rule.spec)
+                    route = self.routes.get((key, index, child))
+                    if route:
+                        sources = [
+                            (self.choices[route, i][0], route, i) for i in sorted(requires[route])
+                        ]
+                    elif self.partial and key == "root":
+                        sources = [(child, f"@input:{position}", 0)]
+                    else:
+                        sources = [(child, key, index)]
+                    for slot, source, choice in sources:
+                        for name, variant in rule.spec.variants.items():
+                            for value in variant.values:
+                                source_key = (slot, (name, value))
+                                self.imposed.setdefault(source_key, set()).add((source, choice))
         return {
             "domains": self.new_domains,
             "requires": [(k, sorted(ids)) for k, ids in requires.items()],
@@ -1840,6 +1897,9 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
     ]
     root_names = {root.name for root in metadata.roots}
     price_roles = {}
+    variant_groups = {}
+    missing_defaults: Dict[int, dict] = {}
+    source_count = 0
     inputs_by_key: Dict[str, Dict[str, Spec]] = {}
     builds: Dict[Tuple[str, int], int] = {}
     compiler_ties: Dict[Tuple[str, int], int] = {}
@@ -1925,17 +1985,10 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                     if metadata.recipes and pkg.fullname in metadata.recipes.costs:
                         root = child not in metadata.slots and pkg.name in root_names
                         inputs = inputs_by_key.get(child, {})
-                        explicit: Dict[int, set] = {}
                         if inputs:
                             root_key, dep_key = f"@root:{child}", f"@dep:{child}"
                             price_roles[child] = (root_key, dep_key, list(inputs))
                             levels = [(0, root_key), (2, dep_key)]
-                            # Compatible requests on the same active slot can all be solved.
-                            # An explicitly requested value is not a preference violation.
-                            for proxy, request in inputs.items():
-                                if request.variants:
-                                    for i in metadata.choices[proxy, 0][1]:
-                                        explicit.setdefault(i, set()).update(request.variants)
                         else:
                             levels = [(0 if root and not metadata.partial else 2, child)]
                         costs = metadata.recipes.costs[pkg.fullname]
@@ -1951,24 +2004,29 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                         for i, candidate in enumerate(metadata.domains[child]):
                             fresh = i < len(costs)
                             penalties = objectives if fresh else installed
-                            rank, changes = (
-                                costs[i]
-                                if fresh
-                                else metadata.recipes.candidate_cost(pkg, candidate)
-                            )
+                            if fresh:
+                                rank = costs[i][0]
+                                changes = metadata.recipes.changed_variants[pkg.fullname, i]
+                            else:
+                                rank, changes = metadata.recipes.candidate_cost(pkg, candidate)
                             for level, name in levels:
                                 if rank:
                                     penalties[level][name, i] = rank
-                                penalty = changes
-                                if changes and level == 0 and i in explicit:
-                                    _, penalty = metadata.recipes.candidate_cost(
-                                        pkg, candidate, explicit[i]
-                                    )
-                                if penalty:
-                                    penalties[level + 1][name, i] = penalty
+                                for variant, weight, missing in changes:
+                                    if metadata.propagated.get(variant[0]) == (variant[1],):
+                                        continue
+                                    priority = penalties[level + 1]
+                                    if missing:
+                                        priority = missing_defaults.setdefault(id(priority), {})
+                                    group = (id(priority), name, child, variant, weight)
+                                    variant_groups.setdefault(group, []).append(i)
                             if not fresh:
                                 continue
                             n = sum(metadata.recipes.guards[pkg.fullname, i].values())
+                            # Rounds retain concrete closures: prefer fewer competing
+                            # edges on ties. For a single solve keep default features.
+                            for guard in metadata.recipes.optional_guards.get(pkg.fullname, ()):
+                                n += candidate.satisfies(guard) == metadata.partial
                             if n:
                                 guard_ties[child, i] = n
                         if metadata.inventory or metadata.partial:
@@ -2056,11 +2114,29 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 prices = [*prices, *order, reused_mismatches, runtime_costs]
             if has_externals:
                 prices = [*prices, external_ties]
+            if metadata.recipes:
+                # Keep levels stable across frames, including empty missing-default levels.
+                for group in (objectives, installed):
+                    for index in (1, 3):
+                        missing_defaults.setdefault(id(group[index]), {})
+                prices = [
+                    item for price in prices
+                    for item in (
+                        [price, missing_defaults[id(price)]] if id(price) in missing_defaults
+                        else [price]
+                    )
+                ]
+            priorities = {id(price): i for i, price in enumerate(prices)}
+            variant_prices = [
+                (priorities[level], name, ids, sorted(metadata.imposed.get((child, variant), ())), weight)
+                for (level, name, child, variant, weight), ids in variant_groups.items()
+            ]
             result = encoding["maxsat"](
                 packages,
                 [*prices, guard_ties] if metadata.recipes else prices,
                 worker=worker,
                 price_roles=price_roles,
+                variant_prices=variant_prices,
                 lazy_cycle_checks=True,
                 sent=sent if worker else None,
             )
@@ -2073,8 +2149,14 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                     metadata.levels[i][field] += level[field]
         metadata.ipc_bytes += result["request_bytes"] + result["response_bytes"]
         metadata.rounds += 1
-        if rounds and result["status"] == "optimal" and result["cost"] < rounds[-1]["cost"]:
+        # Newly revealed imposing edges can remove an earlier variant charge.
+        count = sum(map(len, metadata.imposed.values()))
+        if (
+            rounds and result["status"] == "optimal" and count == source_count
+            and result["cost"] < rounds[-1]["cost"]
+        ):
             raise RuntimeError("relaxed optimum decreased after adding dependencies")
+        source_count = count
         rounds.append(
             {
                 "expanded": len(pending),

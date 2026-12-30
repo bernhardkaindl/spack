@@ -46,6 +46,33 @@ def reference(roots, provider=None, *, duplicates="none"):
 
 
 class MockRecipes(unittest.TestCase):
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_imposed_variant_prices(self):
+        encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
+        packages = {
+            "root": [{"id": 0, "requires": [("lib", [0]), ("parent", [0, 1])]}],
+            "lib": [{"id": 0}],
+            "parent": [{"id": 0}, {"id": 1}],
+        }
+        sources = []
+        solve = functools.partial(
+            encoding["maxsat"], packages, [{}, {("parent", 1): 1}],
+            variant_prices=[(0, "lib", [0], sources, 1)], lazy_cycle_checks=True,
+        )
+        sent = {}
+        with encoding["maxsat_worker"]() as worker:
+            for source, expected in (
+                (None, (1, 0)),
+                (("parent", 1), (0, 1)),
+                (("root", 0), (0, 0)),
+            ):
+                if source:
+                    sources.append(source)
+                self.assertEqual(solve(worker=worker, sent=sent)["cost"], expected)
+                self.assertEqual(solve()["cost"], expected)
+            sources.clear()
+            self.assertEqual(solve(worker=worker, sent=sent)["cost"], (1, 0))
+
     def compare(self, roots, provider="multi-provider-mpi", toolchain=None):
         trial = resolve(roots, [provider], toolchain)
         self.assertEqual(trial["status"], "sat", trial)
@@ -241,6 +268,14 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_explicit_and_imposed_root_variants(self):
+        for roots in (["m4+sigsegv"], ["m4~sigsegv"], ["netcdf-c+mpi", "hdf5"]):
+            with self.subTest(roots=roots):
+                trial = resolve(roots)
+                self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                self.assertEqual(trial["objective_costs"][1], 0)
+
     def test_duplicate_consumer_alignment(self):
         paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
 
