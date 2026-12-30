@@ -401,6 +401,7 @@ class RecipeCache:
         self.package_rules = {}
         self.default_rules = None
         self.virtual_providers = {}
+        self.virtual_preferences = {}
         self.compiler_targets = {}
         self.version_filter = {}
         self.target_first = False
@@ -448,12 +449,31 @@ class RecipeCache:
             if name == "all":
                 continue
             if context.repo.is_virtual_safe(name):
-                if (
-                    name in (*LANGUAGES, "fortran", "libc", "fortran-rt", "libgfortran")
-                    or entry.get("conflict")
-                    or entry.get("prefer")
-                ):
+                runtime = (*LANGUAGES, "fortran", "libc", "fortran-rt", "libgfortran")
+                if name in runtime or entry.get("conflict"):
                     raise Unsupported(f"unsupported virtual policy for {name}")
+                if entry.get("prefer"):
+                    options = entry["prefer"]
+                    pool = VIRTUAL_ROOT_PROVIDERS.get(name, ())
+                    configured = context.config.get(f"packages:all:providers:{name}", [])
+                    preferences = [Spec(p) for p in configured]
+                    eligible = context.repo.providers_for(name)
+                    if (
+                        len(entries) != 1
+                        or entry.get("require")
+                        or len(options) != 1
+                        or options[0] not in pool
+                        or len(preferences) != len(pool)
+                        or {p.name for p in preferences} != set(pool)
+                        or any(not any(s.satisfies(p) for s in eligible) for p in preferences)
+                        or self.version_preferences
+                        or self.variant_preferences
+                    ):
+                        raise Unsupported(f"unsupported virtual preference for {name}")
+                    # Keep the unrestricted second member of prefer's any_of implicit:
+                    # every other provider pays one at the requirement level.
+                    self.virtual_preferences[name] = options[0]
+                    continue
                 rules = parser.rules_from_virtual(name)
                 eligible = {s.name for s in context.repo.providers_for(name)}
                 if (
@@ -1423,6 +1443,7 @@ class Metadata:
             self.virtuals.update(
                 {name: choices[0] for name, choices in self.cache.virtual_providers.items()}
             )
+            self.virtuals.update(self.cache.virtual_preferences)
             requested = {
                 key: compiler_families(edges) for key, edges in self.compiler_requests.items()
             }
@@ -1486,7 +1507,7 @@ class Metadata:
         self.domains = {}
         self.domain_keys = {}
         self.new_domains = {}
-        self.proxies = []
+        self.proxies: Dict[str, List[Tuple[str, int]]] = {}
         self.rules = {}
         self.origins = {}
         self.rejected = {}
@@ -1553,6 +1574,7 @@ class Metadata:
         if (
             self.cache.package_rules
             or self.cache.default_rules
+            or self.cache.virtual_preferences
             or any(
                 name not in requests or len(pool) != 1
                 for name, pool in self.cache.virtual_providers.items()
@@ -1612,7 +1634,30 @@ class Metadata:
                 slot = self.root_slot(child)
                 costs = self.recipes.costs.get(slot)
                 if not costs or costs[selected[slot]] != (0, 0):
+                    if self.cache.virtual_preferences:
+                        raise Unsupported("non-default root with a virtual preference")
                     raise Unsupported("non-default selection with a virtual root")
+
+    def check_provider_preference(self, selected, roots):
+        """Only a zero-penalty witness rules out all omitted providers."""
+        ((virtual, preferred),) = self.cache.virtual_preferences.items()
+        proxy = f"virtual:{virtual}"
+        if proxy not in selected or self.domains[proxy][selected[proxy]].name != preferred:
+            raise Unsupported(f"no preferred {virtual} provider in the selected graph")
+        if not any(
+            virtual in edge.virtuals and edge.depflag & (dt.LINK | dt.RUN)
+            for edge in roots[0].edges_to_dependencies()
+        ):
+            raise Unsupported(f"expected a direct dependency on {virtual}")
+        eligible = {s.name for s in self.repo.providers_for(virtual)}
+        for node in roots[0].traverse():
+            if node.name in eligible and node.name != preferred:
+                raise Unsupported(f"ambiguous provider for {virtual}")
+            # Recipe requirement penalties share the preference priority.
+            pkg = self.repo.get_pkg_class(node.fullname)
+            if any(node.satisfies(when) for when in pkg.requirements):
+                raise Unsupported(f"competing recipe requirement on {node.name}")
+        self.check_virtual_selection({virtual: Spec(virtual)}, selected)
 
     def root_slot(self, key):
         """MPI uses a proxy; charge root prices to its unique real provider."""
@@ -1727,26 +1772,36 @@ class Metadata:
         simple = not (clang or request.namespace or request.variants or request.architecture)
         if simple and request.name in self.domain_keys:
             return self.domain_keys[request.name]
-        if request.name == "mpi":
+        if request.name == "mpi" or request.name in self.cache.virtual_preferences:
+            virtual = request.name
+            proxy = f"virtual:{virtual}"
             if request.variants or request.architecture or request.namespace:
-                raise Unsupported(f"only MPI version constraints are supported: {request}")
-            if MPI not in self.domains:
-                eligible = {s.name for s in self.repo.providers_for("mpi")}
-                if not self.providers:
-                    raise Unsupported("no MPI provider pool configured")
-                for name in self.providers:
+                raise Unsupported(f"only virtual version constraints are supported: {request}")
+            if proxy not in self.domains:
+                eligible = {s.name for s in self.repo.providers_for(virtual)}
+                providers = (
+                    VIRTUAL_ROOT_PROVIDERS[virtual]
+                    if virtual in self.cache.virtual_preferences
+                    else self.providers
+                )
+                if not providers:
+                    raise Unsupported(f"no {virtual} provider pool configured")
+                choices = self.proxies[proxy] = []
+                for name in providers:
                     if name not in eligible:
-                        raise Unsupported(f"{name} is not an MPI provider")
+                        raise Unsupported(f"{name} is not a {virtual} provider")
                     key = self.domain(Spec(name))
                     for i, candidate in enumerate(self.domains[key]):
                         spack.repo.freeze_provided_virtuals([candidate], repo=self.repo)
-                        if candidate.satisfies("mpi"):
-                            self.proxies.append((key, i))
-                            if len(self.proxies) > LIMIT:
-                                raise Unsupported("MPI provider domain exceeds candidate budget")
-                self.domains[MPI] = [self.domains[k][i] for k, i in self.proxies]
-                self.new_domains[MPI] = list(range(len(self.proxies)))
-            return MPI
+                        if candidate.satisfies(virtual):
+                            choices.append((key, i))
+                            if len(choices) > LIMIT:
+                                raise Unsupported(
+                                    f"{virtual} provider domain exceeds candidate budget"
+                                )
+                self.domains[proxy] = [self.domains[k][i] for k, i in choices]
+                self.new_domains[proxy] = list(range(len(choices)))
+            return proxy
         if request.name in self.virtuals:
             provider = self.virtuals[request.name]
             if (
@@ -1996,7 +2051,7 @@ class Metadata:
     def route_builds(self, key, index, requires, flags):
         # Merge all constraints from this parent before letting it choose a slot.
         for child, allowed in list(requires.items()):
-            if child == MPI or child in self.externals or flags[child] != dt.BUILD:
+            if child in self.proxies or child in self.externals or flags[child] != dt.BUILD:
                 continue
             pkg = self.packages[child]
             if not {"build-tools", "compiler"}.intersection(getattr(pkg, "tags", ())):
@@ -2104,8 +2159,8 @@ class Metadata:
         elif (key, index) in self.choices:
             slot, allowed_ids = self.choices[key, index]
             requires[slot] = allowed_ids
-        elif key == MPI:
-            real, candidate = self.proxies[index]
+        elif key in self.proxies:
+            real, candidate = self.proxies[key][index]
             requires[real] = {candidate}
         elif (
             key in self.packages
@@ -2313,9 +2368,10 @@ class Metadata:
                 origins.append(f"propagated variant constraint: {key} -> {child}")
             elif child in self.cuts:
                 origins.append(self.cuts[child])
-            elif key == MPI:
+            elif key in self.proxies:
                 provider = self.domains[key][index]
-                capability = next(v for v in provider.provided_virtuals if v.name == "mpi")
+                virtual = key.partition(":")[2]
+                capability = next(v for v in provider.provided_virtuals if v.name == virtual)
                 origins.append(f"{label(provider)} provides {capability}")
             elif (key, index) in self.rejected:
                 origins.append(self.rejected[key, index])
@@ -2533,8 +2589,8 @@ class Metadata:
                 key, allowed = self.choices[route, selected[route]]
                 if selected[key] not in allowed:
                     raise RuntimeError(f"incorrect slot assignment for {request}")
-            if key == MPI:
-                key, index = self.proxies[selected[MPI]]
+            if key in self.proxies:
+                key, index = self.proxies[key][selected[key]]
                 if selected[key] != index:
                     raise RuntimeError("provider selection disagrees with virtual")
             if key in visiting:
@@ -2794,9 +2850,9 @@ def unification_problem(metadata, selected, nodes=None):
             source, child, path = pending.pop()
             index = selected[source]
             path += (source,)
-            if child == MPI:
-                path += (MPI,)
-                child, _ = metadata.proxies[selected[MPI]]
+            if child in metadata.proxies:
+                path += (child,)
+                child, _ = metadata.proxies[child][selected[child]]
             route = metadata.routes.get((source, index, child))
             if route:
                 path += (route,)
@@ -3021,6 +3077,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
         metadata.partial
         or metadata.inventory
         or metadata.cache.package_rules
+        or metadata.cache.virtual_preferences
         or metadata.cache.default_rules
     )
     compiler_ties: Dict[Tuple[str, int], int] = {}
@@ -3085,11 +3142,18 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                     pending.extend((child, i) for i in cached)
                 # All proxy edges are known. Revealing them together avoids a
                 # zero-cost trial for each otherwise unexpanded provider or slot.
-                if child == MPI:
-                    for entry, (provider, candidate) in zip(packages[child], metadata.proxies):
+                if child in metadata.proxies:
+                    virtual = child.partition(":")[2]
+                    preferred = metadata.cache.virtual_preferences.get(virtual)
+                    for entry, (provider, candidate) in zip(
+                        packages[child], metadata.proxies[child]
+                    ):
                         entry["requires"] = [(provider, [candidate])]
-                        if "mpi" in metadata.cache.virtual_providers:
-                            rank = metadata.providers.index(metadata.packages[provider].name)
+                        name = metadata.packages[provider].name
+                        if preferred and name != preferred:
+                            requirement_costs[child, entry["id"]] = 1
+                        elif virtual in metadata.cache.virtual_providers:
+                            rank = metadata.providers.index(name)
                             if rank:
                                 requirement_costs[child, entry["id"]] = rank
                 elif child == "@runtime" or child.startswith(("@compiler:", "@input:")):
@@ -3258,6 +3322,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
             if (
                 metadata.cache.package_rules
                 or metadata.cache.virtual_providers
+                or metadata.cache.virtual_preferences
                 or metadata.cache.default_rules
             ):
                 prices = [requirement_costs, *prices]
@@ -3306,6 +3371,12 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 lazy_cycle_checks=True,
                 sent=sent if worker else None,
             )
+            if (
+                metadata.cache.virtual_preferences
+                and result["status"] == "optimal"
+                and result["cost"][priorities[id(requirement_costs)]]
+            ):
+                raise Unsupported("nonzero virtual preference penalty in the bounded domain")
             for field in metadata.worker_s:
                 metadata.worker_s[field] += result[field]
             for i, level in enumerate(result["levels"]):
@@ -3585,6 +3656,22 @@ def solve_round(
         ):
             raise Unsupported("dependency constraints require fresh, unspliced recipes")
         virtual_roots = metadata.native_virtual_roots() if native else {}
+        if metadata.cache.virtual_preferences and (
+            reuse is not False
+            or retained
+            or inventory is not None
+            or config.get("concretizer:unify") is not True
+            or len(roots) != 1
+            or metadata.cache.tests
+            or metadata.compiler_requests
+            or metadata.dependency_requests
+            or any(metadata.scopes)
+            or metadata.roots[0].architecture
+            or metadata.compiler_exceptions is not None
+            or config.get("concretizer:splice:explicit")
+            or any(e.get("target") for e in config.get("packages", {}).values())
+        ):
+            raise Unsupported("virtual preference requires a fresh unified consumer")
         if metadata.recipes:
             metadata.recipes.sparse = sparse
         if inventory is not None:
@@ -3609,16 +3696,18 @@ def solve_round(
             # Filter against the original requests, before stripping compiler
             # constraints or replacing retained roots with their package names.
             selected = cache.selector.reusable_specs(roots, policy=metadata.recipes.policy)
-            if not virtual_roots:
+            if not virtual_roots and not cache.virtual_preferences:
                 conflict = metadata.proven_root_conflict(selected)
                 if conflict:
                     return {"status": "proven_conflict", "diagnostic": conflict}
                 metadata.add_inventory(selected)
             externals = [s for s in selected if s.external]
             metadata.externals.update(host_toolchain(context, externals=externals))
-            if virtual_roots:
+            if virtual_roots or cache.virtual_preferences:
                 host = {s.dag_hash() for group in metadata.externals.values() for s in group}
                 if any(s.dag_hash() not in host for s in selected):
+                    if cache.virtual_preferences:
+                        raise Unsupported("reuse can change a virtual preference")
                     raise Unsupported("reuse can change the virtual root provider")
         elif not native and (
             reuse
@@ -3731,6 +3820,8 @@ def solve_round(
             if virtual_roots:
                 metadata.check_virtual_selection(virtual_roots, result["selected"])
             specs, result["reasons"] = metadata.reconstruct(result["selected"])
+            if metadata.cache.virtual_preferences:
+                metadata.check_provider_preference(result["selected"], specs)
             if metadata.partial:
                 result["solved"] = [
                     i for i in range(len(roots)) if result["selected"][f"@input:{i}"] == 0
