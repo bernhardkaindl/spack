@@ -73,6 +73,32 @@ bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_mixed_compiler_guards
 ```
 
+## Literal compiler flags
+
+For a fresh, unspliced solve, a unique real root can carry
+non-propagating flags alongside a direct compiler constraint. As in
+clingo, each flag type on that input is one literal group. Use Spack's
+flag ordering before generating candidates, so repeated flags keep their
+last position and an option with an argument remains one token. Apply
+the flags to each fresh candidate before evaluating conditional metadata
+and assigning hashes. Check the reconstructed graph against the original
+request, not the flag-free lookup key.
+
+Do not copy a root flag to a second build slot, an external compiler or
+a reused spec. The factory also retries on repeated flagged roots, flags
+on dependencies, partial rounds and combinations with explicit splices,
+named dependencies, virtual preferences or variant propagation. Check
+`test_native_literal_root_flags` and `test_native_literal_flag_retry` in
+the live driver with `--maxsat`.
+
+Propagating `==` is a different problem. It needs the selected link/run
+closure and an exact match of the source's language-specific compiler
+edges. A literal on the recipient overrides the propagated group;
+runtime packages are excluded. Competing sources, reused nodes and
+per-round activation must constrain selection rather than modifying
+an already selected graph. Keep these requests on clingo until tests
+compare group provenance, ordering, build-only exclusions and hashes.
+
 ## Observed difference
 
 With minimal duplicates, `zlib-ng %llvm@18` plus `py-llvmlite` yielded 61

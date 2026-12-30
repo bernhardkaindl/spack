@@ -122,6 +122,20 @@ def fresh_node(pkg, version, target=None):
     return spec
 
 
+def literal_flags(root):
+    """Use the same literal groups and last-occurrence ordering as clingo."""
+    from spack.solver.asp import reorder_flags
+    from spack.solver.core import min_dupe_node
+
+    node = Spec(root.name)
+    for kind, flags in root.compiler_flags.items():
+        group = " ".join(flags)
+        for flag in flags:
+            node.compiler_flags.add_flag(kind, flag, False, group, "literal")
+    reorder_flags({min_dupe_node(pkg=root.name): node})
+    return node.compiler_flags
+
+
 def candidates(pkg, versions=None):
     # Both grouped Fortran capabilities bind to the same runtime key.
     grouped = pkg.provided_together and pkg.fullname != "builtin.gcc-runtime"
@@ -585,6 +599,7 @@ class RecipeDomains:
         self.config = config
         self.deptypes = cache.deptypes
         self.roots = roots
+        self.root_flags: Dict[str, spack.spec.FlagMap] = {}
         self.by_name: Dict[str, list] = {}
         for root in roots:
             self.by_name.setdefault(root.name, []).append(root)
@@ -1157,6 +1172,8 @@ class RecipeDomains:
             while pending:
                 choices = pending.popleft()
                 node = fresh_node(pkg, version, target)
+                if key in self.root_flags:
+                    node.compiler_flags = self.root_flags[key].copy()
                 controls = tuple((k, v) for k, v in choices.items() if k in controlling)
                 if controls not in templates:
                     templates[controls] = self.variants(pkg, node, dict(controls))
@@ -1405,11 +1422,27 @@ class Metadata:
                         root.variants.set(value.copy())
             for root in self.roots + self.original_roots:
                 root.propagated_variants.clear()
-        for root in self.roots:
+        root_flags = {}
+        config = self.cache.context.config
+        for i, root in enumerate(self.roots):
+            if root.compiler_flags:
+                if (
+                    self.cache.selector is None
+                    or partial
+                    or self.dependency_requests
+                    or self.cache.virtual_preferences
+                    or any(self.scopes)
+                    or config.get("concretizer:splice:explicit")
+                ):
+                    raise Unsupported("compiler flags require fresh, unspliced unified roots")
+                key = self.repo.get_pkg_class(root.fullname).fullname
+                root_flags[key] = literal_flags(root)
+                # Match the original input again after reconstructing the flagged candidate.
+                root = self.roots[i] = root.copy(deps=False)
+                root.compiler_flags.clear()
             local(root)
         self.recipes = None
         self.virtuals = dict(BUILTIN_PROVIDERS)
-        config = self.cache.context.config
         self.limits = {}
         self.routes = {}
         self.choices = {}
@@ -1424,7 +1457,7 @@ class Metadata:
         self.root_pins: Dict[int, str] = {}
         self.build_proof = None
         self.compiler_exceptions = None
-        self.requires_fresh_builds = False
+        self.requires_fresh_builds = bool(root_flags)
         if self.repo.repos[0].namespace == "builtin":
             mixing = config.get("concretizer:compiler_mixing", True)
             if mixing is not True:
@@ -1468,6 +1501,7 @@ class Metadata:
             self.recipes = RecipeDomains(
                 self.roots, {**self.virtuals, "mpi": providers[0]}, self.cache
             )
+            self.recipes.root_flags = root_flags
             for key, requests in self.dependency_requests.items():
                 pkg = self.repo.get_pkg_class(key)
                 for request in requests:
@@ -2059,6 +2093,8 @@ class Metadata:
             limit = self.limits.get(pkg.name, self.limits.get("default", 1))
             if limit == 1:
                 continue
+            if self.recipes and child in self.recipes.root_flags:
+                raise Unsupported(f"compiler flags on a duplicated build tool: {child}")
             if not 1 <= limit <= LIMIT or len(self.domains[child]) * limit > LIMIT:
                 raise Unsupported(f"{child}: duplicate budget exceeded")
             route = f"@route:{key}:{index}:{child}"

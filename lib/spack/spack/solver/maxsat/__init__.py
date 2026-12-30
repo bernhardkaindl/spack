@@ -194,7 +194,13 @@ class Solver(asp.Solver):
                 return f"unknown or unnamed package: {node}"
             if node.concrete or node.abstract_hash:
                 return f"concrete dependency or hash constraint: {node.name}"
-            if node.compiler_flags:
+            if node.compiler_flags and (
+                virtuals
+                or not any(node is root for root in specs)
+                or node.name in ("gcc", "llvm", "gcc-runtime", "glibc", "compiler-wrapper")
+                or sum(s.name == node.name for s in specs) != 1
+                or any(f.propagate for flags in node.compiler_flags.values() for f in flags)
+            ):
                 return f"compiler flags: {node.name}"
             if any(str(e.when) for e in node.edges_to_dependencies()):
                 return f"conditional input edge: {node.name}"

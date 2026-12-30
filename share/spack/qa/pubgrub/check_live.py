@@ -774,6 +774,91 @@ class BuiltinRecipes(unittest.TestCase):
         return actual
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_literal_root_flags(self):
+        requests = [
+            'm4+sigsegv cflags="-O2 -g -foo-flag foo-val -O2" cppflags=-DNDEBUG %gcc',
+            'zlib-ng cflags=-Os ldflags="-Wl,-rpath -Xlinker abc"',
+        ]
+        inputs = list(map(Spec, requests))
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False):
+            context = spack.context.default()
+            expected = asp.Solver(context=context).solve(inputs).specs
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                actual = spack.solver.create_solver(context=context).solve(inputs).specs
+
+        def flags(roots):
+            return {
+                node.dag_hash(): {
+                    kind: [(str(f), f.flag_group, f.source, f.propagate) for f in values]
+                    for kind, values in node.compiler_flags.items()
+                }
+                for node in spack.traverse.traverse_nodes(roots)
+            }
+
+        self.assertEqual(inputs, list(map(Spec, requests)))
+        self.assertEqual([s.dag_hash() for s in actual], [s.dag_hash() for s in expected])
+        self.assertEqual(flags(actual), flags(expected))
+        self.assert_variant_parity(expected, actual)
+        self.assertEqual(actual[0].compiler_flags["cflags"], ["-g", "-foo-flag foo-val", "-O2"])
+        self.assertFalse(any(actual[0]["libsigsegv"].compiler_flags.values()))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_literal_flag_retry(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for requests in (
+                ["m4 cflags==-g"],
+                ["m4 ^libsigsegv cflags=-g"],
+                ["m4 %gcc cflags=-g"],
+                ["gcc cflags=-g"],
+                ["m4 cflags=-O2", "m4 cflags=-Os"],
+                ["m4 cflags=-O2 ^libsigsegv@2.14"],
+                ["m4 cflags=-O2", "mpi"],
+            ):
+                with self.subTest(requests=requests), patch.object(
+                    asp.Solver, "solve_with_stats"
+                ) as fallback:
+                    inputs = list(map(Spec, requests))
+                    self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                    self.assertIn("compiler flags", solver.fallback_reason)
+                    self.assertIs(fallback.call_args.args[0], inputs)
+                    self.assertEqual(inputs, list(map(Spec, requests)))
+
+            inputs = [Spec("m4 cflags=-O2")]
+            with patch.object(asp.Solver, "solve_in_rounds", return_value=iter(())) as fallback:
+                self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
+                self.assertIs(fallback.call_args.args[0], inputs)
+            external = spack.externals.external_spec(
+                {"spec": "m4@1.4.19", "prefix": "/opt/m4"}, repo=spack.repo.PATH
+            )
+            with patch.object(
+                solver.selector, "reusable_specs", return_value=[external]
+            ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                self.assertIn("fresh builds", solver.fallback_reason)
+                self.assertIs(fallback.call_args.args[0], inputs)
+
+        # A second build slot would otherwise inherit the root's literal flags.
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:duplicates:strategy", "minimal"), patch.object(
+            asp.Solver, "solve_with_stats"
+        ) as fallback:
+            inputs = [Spec("gmake cflags=-O2"), Spec("m4")]
+            solver = spack.solver.create_solver(context=spack.context.default())
+            self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+            self.assertIn("duplicated build tool", solver.fallback_reason)
+            self.assertIs(fallback.call_args.args[0], inputs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_compiler_unmixing(self):
         externals = live.host_toolchain(spack.context.default())
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]

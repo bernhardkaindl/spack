@@ -150,3 +150,25 @@ partial rounds and mandatory conflicts. All 16 mock adapter tests passed.
 Ruff and adapter mypy passed. Only a single fresh consumer with an
 unambiguous, zero-penalty provider qualifies; a failed preference is
 not evidence of UNSAT.
+
+### Fresh root compiler flags
+
+At `c5b3961ae276` the factory retried the unmodified two-root request
+with `compiler flags: m4`. A clingo 5.5.0 probe showed that a repeated
+`-O2` moves to its last position, an option and its argument are one
+token and the group retains the original text. A separate `==` probe
+propagated from readline to ncurses; this is not a local flag.
+
+Use the shared flag ordering on literal groups and put the ordered flags
+on fresh candidates before evaluating recipes. The m4/GCC and zlib-ng
+pair matched the ordered root hashes and all per-node flags, provenance,
+groups and variants. An independent `zlib-ng cflags="-O3 -g" %llvm@18`
+probe matched clingo's hash and flags with Clang 18.1.3 without retry.
+The guard probe rejected a duplicated gmake build slot as intended.
+
+Seven focused live tests passed initially. Fixed one long test line with
+Ruff and added duplicate-tool, virtual and explicit dependency controls.
+Eight live checks passed in 87.694 s and 11 offline core checks passed
+in 5.20 s. Targeted Ruff, formatting, whitespace and mypy checks passed.
+Propagating, partial, repeated-root, non-host artifact and spliced cases
+remain on clingo; see [compiler scope](lib/spack/docs/solver/maxsat-compiler-preferences.md).

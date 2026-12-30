@@ -78,6 +78,12 @@ of exceptions, the backend checks compiler identity per language across
 the root unification set. Restricted mixing with installed artifacts,
 partial rounds, or additional externals still requires clingo.
 
+Fresh roots can specify non-propagating compiler flags such as
+``m4 cflags="-O2 -g" %gcc``. Spack preserves flag groups and ordering.
+Propagated flags (``==``), flags on dependencies or repeated roots,
+and flags with installed candidates, partial rounds or splices still
+use clingo.
+
 MaxSAT handles ``require`` (including ordered ``one_of`` and ``any_of``),
 ``prefer`` and ``conflict`` rules on versions and Boolean variants, including
 local ``when`` conditions and applicable ``packages:all`` defaults. It
