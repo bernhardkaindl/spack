@@ -1,0 +1,121 @@
+# Reducing repeated work in Spack's clingo front end
+
+The inputs to clingo, their order and the optimization policy are unchanged.
+The changes affect three different kinds of repeated work:
+
+* In a `trilinos petsc dealii hdf5 mpich lammps` setup, 1,138 possible packages
+  generated 258,938 version/constraint pairs. The candidates are already sorted
+  for `version_order`. For a single ordinary range or exact version, find the
+  matching indices by binary search. Keep the original contiguous-run scan for
+  Git versions and unions, where order alone is not enough.
+* Parsing compiler externals computes package hashes. During setup, pass one
+  snapshot to both libc discovery and candidate filtering. Do not reuse it
+  across solver rounds or restrict libc discovery to selected compilers.
+* Two incompatible HDF5 requests with seven conflicting variants triggered
+  14 explanations. Each one decoded the same 19,682 condition reasons and
+  582 cause edges. Index these once per diagnostic model, in model order.
+  Traversal state is still local to each explanation.
+
+## Measurement
+
+Python 3.12.3, bootstrapped clingo 5.5.0, Linux, builtin packages, six
+configured compilers, minimal duplicates and reuse enabled. Trials shared
+the machine with other work. These are process CPU samples, **not** wall
+time predictions. The setup measurement includes emitting the original
+ASP text but stops before ordering, cache lookup or clingo. It does not
+represent an end-to-end solve.
+
+| Workload | Pairs | Baseline median | Updated median | Median paired CPU reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Six-package setup (571,245 lines) | 6 | 4.072 s | 3.694 s | 9.8% |
+| Uncached HDF5 conflict, full solve and report | 4 | 19.472 s | 17.837 s | 8.5% |
+
+The last column is the median of `1 - updated / baseline` within each pair,
+not the ratio of the two medians. Setup savings varied from 0.3% to 24.2%;
+the full conflict samples ranged from 6.2% to 10.5%.
+
+Repeatedly formatting the same final error model with a fresh `ErrorHandler`
+each time took 1.330 s before and 0.094 s after (medians of eight alternating
+pairs). This times only `error_messages` with the already extracted `error`
+arguments, not the secondary solve. Do not add this saving to the full solve.
+
+Separate cache-disabled checks compared the original ASP and the exact sorted
+program passed to `_run_clingo`. `hdf5+mpi zlib` matched on both, the cost
+vector, all criteria, model count, per-input DAG hashes and unsolved inputs.
+The incompatible pair below matched on both programs and the entire exception
+message. Additional `hdf5+mpi zlib` setup checks matched the raw and sorted
+programs under `none` (no reuse or tests), `minimal` (reuse, HDF5 tests) and
+`full` (no reuse, all tests) duplicate strategies. Package data and local
+configuration affect the problem size.
+
+## Reproduce
+
+At `6fc58bc69873`, save this as `compare.py` at the repository root. The
+baseline is the trusted local `asp.py` from `72a92d473b3b` loaded alongside
+the new driver so both use the same recipes, control files and configuration.
+The old driver calls the unchanged default path of `all_libcs`. Discard one
+warm-up pair, alternate execution order and check the generated text and
+result on every invocation.
+
+```python
+import gc
+import io
+import statistics
+import subprocess
+import sys
+import time
+import types
+
+import spack.context
+import spack.solver.asp as current
+import spack.solver.compat
+from spack.spec import Spec
+
+print("clingo", spack.solver.compat.clingo().__version__, flush=True)
+base = types.ModuleType("spack.solver._baseline")
+base.__file__, base.__package__ = current.__file__, current.__package__
+source = subprocess.check_output(
+    ["git", "--no-pager", "show", "72a92d473b3b:lib/spack/spack/solver/asp.py"]
+)
+exec(compile(source, base.__file__, "exec"), base.__dict__)
+roots = sys.argv[2:]
+setup_only = sys.argv[1] == "setup"
+context = spack.context.default()
+solvers = [mod.Solver(context=context) for mod in (base, current)]
+samples = [[], []]
+reference = None
+for pair in range(-1, 6 if setup_only else 4):
+    for idx in ((1, 0) if pair % 2 else (0, 1)):
+        solver = solvers[idx]
+        solver.driver._conc_cache = None
+        specs, out = [Spec(s) for s in roots], io.StringIO()
+        gc.collect()
+        start = time.process_time()
+        try:
+            result = solver.solve(specs, out=out, setup_only=setup_only)
+            elapsed = time.process_time() - start
+            answer = None if setup_only else (
+                result.answers[0][0], [s.dag_hash() for s in result.specs]
+            )
+        except current.UnsatisfiableSpecError as exc:
+            elapsed = time.process_time() - start
+            assert not setup_only
+            answer = str(exc)
+        solver.driver.control = None
+        key = out.getvalue(), answer
+        if reference is None:
+            reference = key
+        assert key == reference
+        if pair >= 0:
+            samples[idx].append(elapsed)
+        print("trial", pair, idx, elapsed, flush=True)
+print("medians", *map(statistics.median, samples))
+print("fraction saved", statistics.median(1 - y / x for x, y in zip(*samples)))
+```
+
+```sh
+PYTHONHASHSEED=0 bin/spack python compare.py setup trilinos petsc dealii hdf5 mpich lammps
+PYTHONHASHSEED=0 bin/spack python compare.py solve \
+    'hdf5+mpi+cxx+fortran+hl+shared+tools+szip' \
+    'hdf5~mpi~cxx~fortran~hl~shared~tools~szip'
+```
