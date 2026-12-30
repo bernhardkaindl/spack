@@ -22,7 +22,7 @@ from spack.solver.result import OptimizationKind
 from spack.util import tty
 from spack.util.tty import color
 
-description = "concretize a specs using an ASP solver"
+description = "concretize specs using the configured solver"
 section = "developer"
 level = "long"
 
@@ -41,7 +41,7 @@ def setup_parser(subparser: argparse.ArgumentParser) -> None:
         "  asp          asp program text\n"
         "  opt          optimization criteria for best model\n"
         "  output       raw clingo output\n"
-        "  solutions    models found by asp program\n"
+        "  solutions    concrete specs found by the solver\n"
         "  all          all of the above",
     )
     subparser.add_argument(
@@ -51,7 +51,7 @@ def setup_parser(subparser: argparse.ArgumentParser) -> None:
         help="print out timers for different solve phases",
     )
     subparser.add_argument(
-        "--stats", action="store_true", default=False, help="print out statistics from clingo"
+        "--stats", action="store_true", default=False, help="print out solver statistics"
     )
 
     spack.cmd.spec.setup_parser(subparser)

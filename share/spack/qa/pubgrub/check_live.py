@@ -574,6 +574,33 @@ class BuiltinRecipes(unittest.TestCase):
             self.assert_variant_parity(expected, result.specs)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_diagnostics(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            inputs = [Spec("m4")]
+            with patch.object(asp.Solver, "solve_with_stats") as fallback:
+                solver.solve_with_stats(inputs, out=io.StringIO(), setup_only=True)
+                fallback.assert_called_once()
+                self.assertIn("ASP", solver.fallback_reason)
+
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ), patch.object(
+                asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                result, timer, stats = solver.solve_with_stats(inputs, timers=True, stats=True)
+                self.assertIsNone(solver.fallback_reason)
+                self.assertGreater(timer.duration("maxsat"), 0)
+                self.assertGreater(stats["ipc_bytes"], 0)
+                self.assertGreater(stats["worker_s"]["optimize_s"], 0)
+                (partial,) = solver.solve_in_rounds(inputs, stats=True)
+                self.assertEqual(result.specs, partial.specs)
+                self.assertIn("validate", output.getvalue())
+                self.assertEqual(output.getvalue().count("MaxSAT statistics:"), 2)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_deadline_and_interrupt(self):
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"
@@ -684,9 +711,14 @@ class BuiltinRecipes(unittest.TestCase):
                     raise BrokenPipeError("worker stopped")
                 return run(remaining, cache, inventory)
 
-            with patch.object(solver, "_run_round", side_effect=fail_second) as attempt:
-                self.assertEqual(list(solver.solve_in_rounds(inputs)), ["clingo"])
+            with patch.object(
+                solver, "_run_round", side_effect=fail_second
+            ) as attempt, contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(list(solver.solve_in_rounds(inputs, stats=True)), ["clingo"])
+                self.assertNotIn("MaxSAT statistics:", output.getvalue())
+            self.assertIn("worker", solver.fallback_reason)
             self.assertEqual(attempt.call_count, 2)
+            self.assertTrue(fallback.call_args.kwargs["stats"])
             self.assertEqual(fallback.call_args.args[0], inputs)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")

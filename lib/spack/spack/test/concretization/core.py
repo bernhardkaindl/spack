@@ -5926,6 +5926,7 @@ def test_maxsat_respects_injected_context(injected_context, break_globals):
         solver = spack.solver.create_solver(context=injected_context)
         assert isinstance(solver, maxsat.Solver)
         result = solver.solve([Spec("libelf")])
+        assert solver.fallback_reason == "non-default context"
         assert result.specs[0].concrete
 
 
@@ -5952,6 +5953,9 @@ def test_maxsat_fallback_preserves_inputs(injected_context, monkeypatch, verdict
         inputs = [Spec("libdwarf"), Spec("libelf@0.8.10")]
         result = solver.solve(inputs)
         assert attempted == [inputs]
+        assert solver.fallback_reason
+        if verdict in ("unsat", "unsupported"):
+            assert solver.fallback_reason == "restricted candidate set"
         dwarf, elf = result.specs
         assert dwarf["libelf"].dag_hash() == elf.dag_hash()
         assert elf.satisfies("@0.8.10")

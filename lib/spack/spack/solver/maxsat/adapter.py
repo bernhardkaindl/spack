@@ -3162,6 +3162,9 @@ def solve_round(
                     "rounds": metadata.rounds,
                     "restarts": restarts,
                     "reused_hashes": sorted(set(metadata.reused.values())),
+                    "ipc_bytes": metadata.ipc_bytes,
+                    "expansion_s": metadata.expansion_s,
+                    "worker_s": metadata.worker_s,
                 }
             result["roots"] = [s.dag_hash() for s in specs]
             result["nodes"] = {

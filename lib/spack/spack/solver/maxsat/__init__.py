@@ -6,6 +6,7 @@
 
 import json
 import os
+import pprint
 import subprocess
 import sys
 from collections import Counter
@@ -85,8 +86,32 @@ def _worker_failure(exc: Exception) -> None:
     tty.warn(f"MaxSAT worker failed: {exc}; retrying with clingo")
 
 
+def _metrics(model: Dict) -> Dict:
+    return {
+        key: model[key]
+        for key in ("rounds", "restarts", "reused_hashes", "ipc_bytes", "expansion_s", "worker_s")
+    }
+
+
+def _report(timer: Timer, metrics: Dict, *, timers: bool, stats: bool) -> None:
+    if timers:
+        timer.write_tty(out=sys.stdout)
+        print()
+    if stats:
+        print("MaxSAT statistics:")
+        pprint.pprint(metrics)
+
+
 class Solver(asp.Solver):
     """Use Spack's selector and result contract for unified and partial solves."""
+
+    #: Reason the most recent request went to clingo, including failed solves.
+    fallback_reason: Optional[str] = None
+
+    def _fallback(self, reason: str, *, diagnostics: bool) -> None:
+        self.fallback_reason = reason
+        report = tty.msg if diagnostics else tty.debug
+        report(f"MaxSAT falling back to clingo: {reason}")
 
     def _unsupported(self, specs: Sequence[Spec]) -> Optional[str]:
         # The prototype reads process globals. Never substitute them for an injected context.
@@ -97,20 +122,21 @@ class Solver(asp.Solver):
         if ArchSpec.default_arch().platform != "linux":
             return "non-Linux host"
         config = self.context.config
-        if (
-            (
-                config.get("concretizer:timeout")
-                and not config.get("concretizer:error_on_timeout", True)
-            )
-            or config.get("concretizer:duplicates:strategy") not in ("none", "minimal")
-            or config.get("concretizer:splice:automatic")
-            or config.get("concretizer:splice:explicit")
-            or not config.get("concretizer:compiler_mixing", True)
-            or config.get("concretizer:os_compatible")
-            or config.get("concretizer:externals:completion") != "default_variants"
-            or config.get("develop")
+        if config.get("concretizer:timeout") and not config.get(
+            "concretizer:error_on_timeout", True
         ):
-            return "unsupported concretizer policy"
+            return "concretizer:error_on_timeout: false requires a validated incumbent"
+        if config.get("concretizer:duplicates:strategy") not in ("none", "minimal"):
+            return "unsupported concretizer:duplicates:strategy"
+        for setting in ("splice:automatic", "splice:explicit", "os_compatible"):
+            if config.get(f"concretizer:{setting}"):
+                return f"unsupported concretizer:{setting}"
+        if not config.get("concretizer:compiler_mixing", True):
+            return "unsupported concretizer:compiler_mixing"
+        if config.get("concretizer:externals:completion") != "default_variants":
+            return "unsupported concretizer:externals:completion"
+        if config.get("develop"):
+            return "develop packages"
         if any(repo.namespace != "builtin" for repo in self.context.repo.repos):
             return "non-builtin repository"
         for name, entry in config.get("packages", {}).items():
@@ -125,20 +151,24 @@ class Solver(asp.Solver):
                 for e in entry.get("externals", ())
             ):
                 return f"compiler flags or dependency provenance for {name}"
-        if not specs or any(not s.name or self.context.repo.is_virtual(s.name) for s in specs):
-            return "missing or virtual root"
+        if not specs or any(not s.name for s in specs):
+            return "missing root name"
+        for root in specs:
+            if self.context.repo.is_virtual(root.name):
+                return f"virtual root: {root.name}"
         for node in spack.traverse.traverse_nodes([s for s in specs if not s.concrete]):
-            if (
-                not node.name
-                or not self.context.repo.exists(node.fullname)
-                or node.concrete
-                or node.abstract_hash
-                or node.compiler_flags
-                or node.propagated_variants
-                or any(str(e.when) for e in node.edges_to_dependencies())
-                or any(isinstance(v, spack.version.GitVersion) for v in node.versions)
-            ):
-                return f"unsupported input {node}"
+            if not node.name or not self.context.repo.exists(node.fullname):
+                return f"unknown or unnamed package: {node}"
+            if node.concrete or node.abstract_hash:
+                return f"concrete dependency or hash constraint: {node.name}"
+            if node.compiler_flags:
+                return f"compiler flags: {node.name}"
+            if node.propagated_variants:
+                return f"propagated variants: {node.name}"
+            if any(str(e.when) for e in node.edges_to_dependencies()):
+                return f"conditional input edge: {node.name}"
+            if any(isinstance(v, spack.version.GitVersion) for v in node.versions):
+                return f"Git version: {node.name}"
         if not encoding.BINARY.is_file() or not os.access(encoding.BINARY, os.X_OK):
             return "release worker unavailable"
         return None
@@ -199,11 +229,12 @@ class Solver(asp.Solver):
         stats: bool = False,
         tests: "TestsType" = False,
     ) -> Generator[Result, None, None]:
+        self.fallback_reason = None
         if not specs:
             return
         reason = (
-            "tests or ASP diagnostics requested"
-            if tests or out is not None or timers or stats
+            "tests or ASP program requested"
+            if tests or out is not None
             else self._unsupported(specs)
         )
         if not reason:
@@ -212,8 +243,10 @@ class Solver(asp.Solver):
             cache = self._cache()
             rounds = []
             while remaining:
+                timer = Timer()
                 try:
-                    model = self._run_round(remaining, cache, inventory)
+                    with timer.measure("maxsat"):
+                        model = self._run_round(remaining, cache, inventory)
                 except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
                     _worker_failure(exc)
                     reason = "worker failure"
@@ -221,18 +254,22 @@ class Solver(asp.Solver):
                 if model["status"] != "sat":
                     reason = model["diagnostic"]
                     break
-                result = _result(remaining, model, self.context)
+                with timer.measure("validate"):
+                    result = _result(remaining, model, self.context)
+                timer.stop()
                 if result is None:
                     reason = "partial result did not match the selected inputs"
                     break
-                rounds.append(result)
+                rounds.append((result, timer, _metrics(model)))
                 remaining = [s for s, _ in result.unsolved_specs]
             else:
                 # Never expose a partial plan if a later round needs a full clingo retry.
                 tty.debug(f"MaxSAT solved {len(specs)} root(s) in {len(rounds)} partial rounds")
-                yield from rounds
+                for result, timer, metrics in rounds:
+                    _report(timer, metrics, timers=timers, stats=stats)
+                    yield result
                 return
-        tty.debug(f"MaxSAT falling back to clingo for partial rounds: {reason}")
+        self._fallback(reason, diagnostics=timers or stats)
         yield from super().solve_in_rounds(specs, out=out, timers=timers, stats=stats, tests=tests)
 
     def solve_with_stats(
@@ -244,15 +281,17 @@ class Solver(asp.Solver):
         tests: "TestsType" = False,
         setup_only: bool = False,
     ) -> Tuple[Result, Optional[Timer], Optional[Dict]]:
+        self.fallback_reason = None
         reason = (
-            "tests or ASP diagnostics requested"
-            if tests or out is not None or timers or stats or setup_only
+            "tests or ASP program requested"
+            if tests or out is not None or setup_only
             else self._unsupported(specs)
         )
         if not reason:
             timer = Timer()
             try:
-                model = self._run(specs)
+                with timer.measure("maxsat"):
+                    model = self._run(specs)
             except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
                 _worker_failure(exc)
                 reason = "worker failure"
@@ -261,21 +300,21 @@ class Solver(asp.Solver):
                     tty.debug("MaxSAT proved a root link/run conflict without search")
                     raise asp.UnsatisfiableSpecError(model["diagnostic"])
                 if model["status"] == "sat":
-                    result = _result(specs, model, self.context)
+                    with timer.measure("validate"):
+                        result = _result(specs, model, self.context)
                     if result is not None and not result.unsolved_specs:
                         timer.stop()
                         tty.debug(
                             f"MaxSAT solved {len(specs)} root(s) in {model['rounds']} rounds"
                         )
-                        metrics = {
-                            key: model[key] for key in ("rounds", "restarts", "reused_hashes")
-                        }
+                        metrics = _metrics(model)
+                        _report(timer, metrics, timers=timers, stats=stats)
                         return result, timer, metrics
                     reason = "reconstructed roots did not match the original inputs"
                 else:
                     # Even UNSAT is only relative to the adapter's restricted candidate set.
                     reason = model["diagnostic"]
-        tty.debug(f"MaxSAT falling back to clingo: {reason}")
+        self._fallback(reason, diagnostics=timers or stats)
         return super().solve_with_stats(
             specs, out=out, timers=timers, stats=stats, tests=tests, setup_only=setup_only
         )

@@ -35,6 +35,7 @@ root with Cargo and a C++ compiler:
    $ cargo build --locked --release --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml
    $ spack -d -c concretizer:solver:maxsat spec zlib-ng
    $ spack -d -c concretizer:solver:maxsat spec --fresh zlib-ng
+   $ spack -c concretizer:solver:maxsat solve --timers --stats m4
    $ spack -d -c concretizer:solver:maxsat concretize
 
 For a deployment without the Cargo build tree, install the worker under
@@ -90,6 +91,13 @@ with clingo. For unified solves, MaxSAT can diagnose disjoint versions or
 opposite Boolean requirements along mandatory link/run dependencies. For example,
 ``hdf5~mpi netcdf-c+mpi`` conflicts when NetCDF-C must be built from source.
 Use ``-d`` to see which backend answered an ordinary solve.
+``spack solve --timers --stats`` reports the selected solver's own
+measurements. For MaxSAT, ``maxsat`` includes metadata expansion, worker
+communication, optimization and reconstruction; ``validate`` checks the
+returned roots. The worker and expansion statistics are included in, not
+additional to, the elapsed time. If the request falls back, Spack reports
+the reason and prints clingo's measurements instead. Requesting ASP text
+still selects clingo.
 
 The experimental backend may choose different versions, compilers or
 dependency graphs. **Any variant value that differs from clingo is a
