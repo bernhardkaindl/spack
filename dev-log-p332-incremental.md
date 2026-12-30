@@ -94,3 +94,33 @@ measurements yet.
   at `SpecBuilder.hash`, all returned variants, costs and DAGs against stock.
   No package installations. Ruff lint, format and diff checks passed.
   Real recipe parity and timing are still pending.
+
+## 2026-12-31 - independent factory QA and real m4 A/B/A
+
+* Added [factory mode and reproduction steps](lib/spack/docs/solver/clingo-incremental.md)
+  for the 5.5.0 QA driver. Each process runs just one selected backend.
+  It observes the real ASP call without replacing callbacks. It rejects
+  cache hits, retries and counter/grounding inconsistencies. References are
+  compared after timing, including ordered inputs, ASP, costs, criteria,
+  status, diagnostics, hash selections, DAGs and both sides of every
+  returned variant map, including otherwise unnumbered reused dependencies.
+* Four mock QA checks passed (2.717 s), including the separate factory
+  conflict and restoration. Ruff, formatting and Python 3.8 grammar passed.
+* Real `m4+sigsegv`, `m4~sigsegv`, restore on `ccff85f53cdd`, recipe tree
+  `9bf2c8fb3753`, GCC 13.3.0, isolated empty store, 5.5.0 LEGACY,
+  `clingo.Control`, cache disabled. Separate serial `nice -n 15` runs.
+  Both pairs matched on all three requests. The variant toggled true,
+  false, true and libsigsegv left and returned; 9/8/9 nodes and 26/25/26
+  variants. Wall seconds (one busy-host sample per row):
+
+  | Offered | Stock A/B/A | Incremental A/B/A |
+  | --- | --- | --- |
+  | none | 11.224 / 10.976 / 11.332 | 14.432 / 2.890 / 2.554 |
+  | frozen m4 and libsigsegv | 11.777 / 11.852 / 11.279 | 12.139 / 2.618 / 2.230 |
+
+* For B without inventory: stock ground 4.495 s, search 4.051 s; no new
+  ground on the selected backend, assign 0.151 s, search 0.569 s. Native
+  calls were 0/0/0 vs 0/1/2. With inventory both hashes were selected on A,
+  neither on B, both on return. Seven more nodes behind those two reused
+  nodes were checked. Setup remains significant and the first call was
+  slower. Not a release benchmark; larger and conflicting inputs remain.

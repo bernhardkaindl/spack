@@ -14,12 +14,15 @@ import re
 import runpy
 import sys
 import time
+from unittest.mock import patch
 
 import spack.config
 import spack.context
+import spack.solver
 import spack.solver.asp as asp
 import spack.solver.compat as compat
 import spack.spec
+import spack.traverse
 import spack.util.hash
 
 # Accept only ground facts from literal_specs, effect_facts and define_variant_values.
@@ -99,6 +102,20 @@ class EditControl:
         return getattr(self.control, name)
 
 
+def node_record(spec):
+    return {
+        "hash": spec.dag_hash(),
+        "version": str(spec.version),
+        "arch": str(spec.architecture),
+        "external": spec.external,
+        "variants": {name: v.value for name, v in spec.variants.items()},
+        "edges": sorted(
+            (edge.spec.dag_hash(), int(edge.depflag), edge.virtuals)
+            for edge in spec.edges_to_dependencies()
+        ),
+    }
+
+
 def graph(result):
     """Compare the actual returned values, including variants on duplicate dependencies."""
     cost, _, nodes = min(result.answers)
@@ -106,20 +123,7 @@ def graph(result):
         "cost": cost,
         "roots": [s.dag_hash() for s in result.specs],
         "unsolved": [str(s) for s, _ in result.unsolved_specs],
-        "nodes": {
-            f"{key.pkg}/{key.id}": {
-                "hash": s.dag_hash(),
-                "version": str(s.version),
-                "arch": str(s.architecture),
-                "external": s.external,
-                "variants": {name: v.value for name, v in s.variants.items()},
-                "edges": sorted(
-                    (edge.spec.dag_hash(), int(edge.depflag), edge.virtuals)
-                    for edge in s.edges_to_dependencies()
-                ),
-            }
-            for key, s in nodes.items()
-        },
+        "nodes": {f"{key.pkg}/{key.id}": node_record(s) for key, s in nodes.items()},
     }
 
 
@@ -130,11 +134,14 @@ class Trial(asp.PyclingoDriver):
         super().__init__()  # no answer cache
         self.edits = edits
 
-    def _run_clingo(self, specs, setup, problem_str, control_file_paths, timer):
+    def capture(self, specs, problem_str, control_file_paths, timer):
         self.timer = timer
         self.inputs = [str(s) for s in specs]
         self.program = problem_str
         self.paths = control_file_paths
+
+    def _run_clingo(self, specs, setup, problem_str, control_file_paths, timer):
+        self.capture(specs, problem_str, control_file_paths, timer)
         if self.edits is not None:
             with timer.measure("edit"):
                 self.control = self.edits
@@ -147,14 +154,14 @@ class Trial(asp.PyclingoDriver):
         finally:
             self.clingo_s = time.perf_counter() - start
 
-    def record(self, start, *, result=None, error=None):
+    def record(self, start, *, result=None, error=None, expected_call=0):
         wall = time.perf_counter() - start
         self.timer.stop()
         phases = {p: self.timer.duration(p) for p in self.timer.phases}
         stats = self.control.statistics
         summary = stats["summary"]
         call = int(summary["call"])
-        if call != (self.edits.step - 1 if self.edits else 0):
+        if call != (self.edits.step - 1 if self.edits else expected_call):
             raise RuntimeError("unexpected clingo solve number")
         if not summary["exhausted"] or not summary["models"]["optimal"] or summary["signal"]:
             raise RuntimeError("incomplete optimization; not a verdict")
@@ -163,7 +170,7 @@ class Trial(asp.PyclingoDriver):
             raise RuntimeError("inconsistent Spack verdict and error objective")
         if error is not None:
             phases["diagnose"] = self.clingo_s - sum(
-                phases[p] for p in ("load", "ground", "solve")
+                phases.get(p, 0) for p in ("load", "ground", "solve", "incremental", "assign")
             )
             outcome = {"status": "unsat", "cost": cost, "diagnostic": str(error)}
         else:
@@ -205,6 +212,64 @@ def run(roots, *, edits=None, rounds=False):
             raise
         records.append(driver.record(start, error=error))
     return records, driver.program
+
+
+def factory_request(solver, roots, previous_call):
+    """Observe the factory's actual driver, including searches that raise after diagnosis."""
+    trial = Trial(None)
+    run_clingo = asp.PyclingoDriver._run_clingo
+    answers = []
+
+    def observe(driver, specs, setup, problem_str, control_file_paths, timer):
+        if trial.control is not None:
+            raise RuntimeError("unexpected retry in a single factory request")
+        trial.capture(specs, problem_str, control_file_paths, timer)
+        start = time.perf_counter()
+        try:
+            answer = run_clingo(driver, specs, setup, problem_str, control_file_paths, timer)
+            answers.append(answer)
+            return answer
+        finally:
+            trial.clingo_s = time.perf_counter() - start
+            trial.control = driver.control
+
+    result = error = None
+    with patch.object(asp.PyclingoDriver, "_run_clingo", observe):
+        start = time.perf_counter()
+        try:
+            result = solver.solve([spack.spec.Spec(s) for s in roots])
+        except asp.UnsatisfiableSpecError as exc:
+            if not exc.printed or not str(exc).startswith("failed to concretize "):
+                raise
+            error = exc
+
+    route = getattr(solver, "route", "fresh")
+    if trial.control is None or route == "cache":
+        raise RuntimeError("expected an uncached factory solve")
+    reuse = route == "reuse"
+    record = trial.record(
+        start, result=result, error=error, expected_call=previous_call + 1 if reuse else 0
+    )
+    if reuse == ("ground" in record["phase_s"]) or (reuse and record["call"] == 0):
+        raise RuntimeError("route and actual grounding disagree")
+    record.update(route=route, fallback_reason=getattr(solver, "fallback_reason", None))
+    if result is not None:
+        if not result.satisfiable or result.unsolved_specs:
+            raise RuntimeError("incomplete unified factory result")
+        outcome = record["outcome"]
+        outcome["criteria"] = result.criteria
+        outcome["hash_selections"] = sorted(
+            (args[0], args[1]) for name, args in answers[0].attrs if name == "hash"
+        )
+        # A reused DAG can carry build dependencies without their own clingo node ID.
+        represented = {id(s) for s in min(result.answers)[2].values()}
+        extra = [
+            {"name": s.name, **node_record(s)}
+            for s in spack.traverse.traverse_nodes(result.specs)
+            if id(s) not in represented
+        ]
+        outcome["other_dependencies"] = sorted(extra, key=lambda node: node["hash"])
+    return [record]
 
 
 def runtime():
@@ -261,6 +326,12 @@ def main():
     parser.add_argument("--expect", required=True, help="required clingo build, including .postN")
     parser.add_argument("--reference", type=pathlib.Path, help="check against a previous JSON run")
     parser.add_argument("--hpc", type=int, choices=(10, 100), help="use the QA HPC prefix")
+    parser.add_argument(
+        "--factory",
+        choices=("clingo", "clingo-incremental"),
+        help="run only this 5.5.0 production backend, without an in-process oracle",
+    )
+    parser.add_argument("--inventory", type=pathlib.Path, help="frozen specs for --factory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rounds", action="store_true", help="measure fresh when_possible rounds")
     mode.add_argument(
@@ -270,10 +341,19 @@ def main():
     args = parser.parse_args()
     if bool(args.hpc) == bool(args.roots):
         parser.error("specify either --hpc or one or more roots")
+    if args.factory and args.rounds:
+        parser.error("--factory measures unified edits, not partial rounds")
+    if args.inventory and not args.factory:
+        parser.error("--inventory requires --factory")
     roots = args.roots
-    if args.hpc:
+    factory = None
+    if args.hpc or args.inventory:
         baseline = pathlib.Path(__file__).parent / "pubgrub" / "baseline.py"
-        roots = runpy.run_path(str(baseline))["ROOTS"][: args.hpc]
+        helpers = runpy.run_path(str(baseline))
+        if args.hpc:
+            roots = helpers["ROOTS"][: args.hpc]
+        if args.inventory:
+            factory = helpers["FrozenInventory"](args.inventory)
     cases = [roots]
     for change in args.edit or []:
         if len(change) > len(roots):
@@ -283,6 +363,8 @@ def main():
     meta = runtime()
     if meta["version"] != args.expect:
         parser.error(f"expected {args.expect}, loaded {meta}")
+    if args.factory and (meta["version"], meta["api"]) != ("5.5.0", "LEGACY"):
+        parser.error("--factory requires legacy clingo 5.5.0")
     report = {"clingo": meta, "fresh": [], "shots": []}
     settings = {
         "reuse": False,
@@ -293,16 +375,29 @@ def main():
         "error_on_timeout": True,
     }
     report["settings"] = settings
+    if args.factory:
+        report["factory"] = settings["solver"] = args.factory
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(sys.stderr):
         for key, value in settings.items():
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{key}", value))
-        programs = []
-        for case in cases:
-            records, program = run(case, rounds=args.rounds)
-            report["fresh"].append(records)
-            if args.edit and len(programs) < 2:
-                programs.append(program)
-        if args.edit:
+        if args.factory:
+            solver = spack.solver.create_solver(
+                context=spack.context.default(), specs_factory=factory
+            )
+            output = report["fresh" if args.factory == "clingo" else "shots"]
+            previous_call = -1
+            for case in cases + ([roots] if args.edit else []):
+                records = factory_request(solver, case, previous_call)
+                output.append(records)
+                previous_call = records[0]["call"]
+        else:
+            programs = []
+            for case in cases:
+                records, program = run(case, rounds=args.rounds)
+                report["fresh"].append(records)
+                if args.edit and len(programs) < 2:
+                    programs.append(program)
+        if args.edit and not args.factory:
             start = time.perf_counter()
             edits = EditControl(*programs)
             programs.clear()
@@ -312,13 +407,18 @@ def main():
                 records, _ = run(case, edits=edits)
                 report["shots"].append(records)
     print(json.dumps(report, sort_keys=True))
-    for index, shot in enumerate(report["shots"]):
-        check(report["fresh"][index % len(cases)], shot, f"shot {index}")
+    if not args.factory:
+        for index, shot in enumerate(report["shots"]):
+            check(report["fresh"][index % len(cases)], shot, f"shot {index}")
     if args.reference:
-        fresh = json.loads(args.reference.read_text())["fresh"]
-        if len(fresh) != len(cases):
+        reference = json.loads(args.reference.read_text())
+        if args.factory and reference.get("factory") != "clingo":
+            parser.error("--factory requires a stock --factory clingo reference")
+        fresh = reference["fresh"]
+        measured = report["shots"] if args.factory == "clingo-incremental" else report["fresh"]
+        if len(fresh) != len(measured):
             raise ValueError("different number of reference cases")
-        for index, actual in enumerate(report["fresh"]):
+        for index, actual in enumerate(measured):
             check(fresh[index], actual, f"reference case {index}")
 
 

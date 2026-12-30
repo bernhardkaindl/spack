@@ -1,12 +1,75 @@
 # Clingo 5 and 6: replaying Spack variant edits
 
+## Opt-in edit sessions on legacy 5.5.0 (p332)
+
+`clingo` remains the default. Select `concretizer:solver:clingo-incremental`
+and retain **one** [factory](../../spack/solver/__init__.py) instance for
+successive unified solves. See [the usage example](../build_settings.rst).
+There is no state across invocations of `spack spec`, and no incremental
+implementation of `when_possible`.
+
+Unlike the historical replay below, the [opt-in solver](../../spack/solver/incremental.py)
+does **not** need an oracle or a second program before solving A. Production
+setup records the literal's condition and effect IDs. For plain `pkg+flag`
+or `pkg~flag` roots with Boolean definitions, the driver enumerates both
+polarities of the reason, effect message, imposed constraint, CLI default
+and possible-value facts. It replaces each such fact `f` by
+`f :- spack_incremental_guard(i).` and declares that guard external. Every
+guard is assigned from actual membership in the current input, including
+recipe copies of a literal's facts. No guard appears in the objective. With
+the assignments fixed, projecting away the guards leaves the original
+facts, rules and costs. This does not prove identical choices among tied
+optima.
+
+Each request gets a new selector, setup, callback, spec reconstruction and
+post-processing. Only the grounded control and its immutable program description
+can carry over. The driver compares the fixed sorted ASP (except `% Spec:`
+comments), the full set of guardable facts and the exact rule text. Changed
+inputs outside the domain, missing guards, randomized ordering and timeouts
+that allow partial optimization use a fresh control. There is a limit of 80
+guarded facts and eight native calls per control. An interrupted solve is
+discarded; a fully diagnosed conflict with an exhausted optimum can be
+followed by another edit. Successful cache entries are published separately
+from stock clingo and only after validation.
+
+### Comparing the actual factory paths
+
+Start with the bootstrap 5.5.0 module and matching recipe, compiler and
+store configuration in both processes. The [QA driver](../../../../share/spack/qa/clingo_incremental.py)
+disables the answer cache and ordinary installed-artifact reuse. It runs
+only the requested factory backend. `--edit` replaces a prefix of the
+original roots; after the last edit it restores the original input.
+
+```bash
+qa=share/spack/qa/clingo_incremental.py
+work=$(mktemp -d)
+export PYTHONHASHSEED=0
+bin/spack python "$qa" --expect 5.5.0 --factory clingo \
+  'm4+sigsegv' --edit 'm4~sigsegv' > "$work/stock.json"
+bin/spack python "$qa" --expect 5.5.0 --factory clingo-incremental \
+  --reference "$work/stock.json" 'm4+sigsegv' --edit 'm4~sigsegv' > "$work/edits.json"
+```
+
+Use a private scratch directory for `$work`; JSON can contain local paths.
+`--inventory` on both commands offers the same frozen JSON list of
+`Spec.to_dict()` entries through a spec filter without installing anything.
+`--reference` compares after timing; check the exit code, not just the
+existence of output. `fresh` holds the stock requests and `shots` the
+selected ones. Read `route`, `fallback_reason`, `call` and `phase_s` together:
+a `reuse` must increment the actual native call counter without another
+ground. The comparison includes the chosen `hash` attributes, not just DAG
+hashes that could also be obtained by rebuilding. It visits dependencies of
+reused nodes even when clingo assigns them no separate node ID.
+
+## Historical QA experiment (p328)
+
 **Keep the existing production solver.** On a 100-root MPI conflict, reusing a
 grounded clingo 5.5 control cut the measured wait from 52.47 to 29.83 seconds,
 including Spack's explanation. This required knowing a small edit domain in
 advance. Merely changing the clingo version did not consistently help. One
 development build crashed on the first, unmodified 100-root solve.
 
-The [driver](../../../../share/spack/qa/clingo_incremental.py) is QA only.
+The [driver](../../../../share/spack/qa/clingo_incremental.py) without `--factory` is QA only.
 It does not change solver selection, caching, or `when_possible`. The one
 production fix is to close the backend after inserting model facts and **before**
 loading [error_messages.lp](../../spack/solver/error_messages.lp). Otherwise
@@ -245,7 +308,7 @@ rounds with each desired `PYTHONPATH` and matching `--expect`. With pytest on
 the same Python path, run `bin/spack python -m pytest
 lib/spack/spack/test/concretization/errors.py::test_error_messages`.
 
-## Production limits
+## Limits of the historical replay
 
 This is a replay experiment, not an end-to-end speedup claim. The driver first
 solves the reference cases and retains input text. A real caller would need to
