@@ -61,6 +61,41 @@ ground. The comparison includes the chosen `hash` attributes, not just DAG
 hashes that could also be obtained by rebuilding. It visits dependencies of
 reused nodes even when clingo assigns them no separate node ID.
 
+### 5.5.0 factory results
+
+Tested at `8c7752ccc5e0` with `spack-packages` `9bf2c8fb3753`, GCC 13.3.0
+and an isolated empty store. Use the same two commands above, replacing
+the m4 arguments with:
+
+```bash
+--hpc 100 --edit 'hdf5~mpi' --edit 'hdf5+mpi' --edit 'hdf5~mpi'
+```
+
+This alternates a satisfiable A with an incompatible B (`netcdf-c+mpi`
+requires `hdf5+mpi`). One stock process, then one selected process, both
+low priority on the same busy host. Wall seconds include per-request setup,
+optimization, reconstruction or full diagnostics. They exclude process and
+factory construction, graph export and reference comparison.
+
+| Request | Stock wall | Selected wall | Selected native call |
+| --- | ---: | ---: | ---: |
+| A | 44.509 | 37.884 | 0 |
+| B | 44.449 | 12.978 | 1 |
+| A | 37.174 | 10.393 | 2 |
+| B | 43.225 | 14.382 | 3 |
+| A | 39.244 | 10.500 | 4 |
+
+Stock calls were all zero. All five outcomes matched exactly, including
+both diagnostic texts, 37 costs and the SAT graph's 395 nodes, 3,102 edges
+and 1,876 variant values. Each fresh B spent over 10 s grounding and 20 s
+searching. The edits avoided re-grounding and spent 3.211 and 3.765 s
+searching. Diagnosis still cost about 5.5 s. The
+[development log](../../../../dev-log-p332-incremental.md) includes the
+full phase table, mock checks and smaller real inputs, including actual
+reuse of frozen m4 and libsigsegv specs. On the smaller inputs the first
+call was slower. These are correlated edits, not independent benchmark
+trials or a recommendation to change the default.
+
 ## Historical QA experiment (p328)
 
 **Keep the existing production solver.** On a 100-root MPI conflict, reusing a

@@ -165,3 +165,37 @@ bounded path, not arbitrary edits. Larger uncached repetition is next.
   changed Spack Python files with project config and silent imports. Ruff
   lint and formatting passed. Deferred the heavy run while other solver
   processes were active. The CLI example does not edit a shared environment.
+
+## 2026-12-31 - 100-root A/B/A/B/A, cache disabled
+
+At `8c7752ccc5e0`, after the other active solver jobs finished, ran one
+stock process then one selected process at `nice -n 19`, with the same
+recipe revision, compiler, empty store and 5.5.0 LEGACY control as above.
+Used `--hpc 100 --edit 'hdf5~mpi' --edit 'hdf5+mpi' --edit 'hdf5~mpi'`
+on both; the driver restores A at the end. No control reuse in stock, one
+ground and four real edits in the selected process, no retries. Each pair
+below is **stock / incremental**, seconds.
+
+| Input | Call | Setup | Ground | Search | Diagnosis | Wall |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | 0 / 0 | 8.303 / 7.200 | 10.037 / 8.796 | 20.607 / 16.754 | - | 44.509 / 37.884 |
+| B | 0 / 1 | 4.332 / 3.403 | 10.364 / none | 21.479 / 3.211 | 5.924 / 5.608 | 44.449 / 12.978 |
+| A | 0 / 2 | 3.896 / 3.968 | 9.832 / none | 18.465 / 2.786 | - | 37.174 / 10.393 |
+| B | 0 / 3 | 4.206 / 4.234 | 10.411 / none | 20.154 / 3.765 | 5.927 / 5.532 | 43.225 / 14.382 |
+| A | 0 / 4 | 4.030 / 3.989 | 9.764 / none | 19.380 / 2.482 | - | 39.244 / 10.500 |
+
+* All five outcomes matched **exactly** across processes and with their
+  respective first A/B outcomes. Each A: 100 ordered roots, 395 nodes,
+  3,102 edges, 1,876 variant entries, including `chai~mpi`. Both B errors
+  matched the full diagnostic text and cost 1000. All 37 costs, criteria,
+  ASP fingerprints, DAG hashes and hash decisions matched where applicable.
+* Sum of request walls 208.600 / 86.138 s (2.42x in this sequence). The
+  incremental input check cost 0.231-0.285 s and external reassignment
+  0.259-0.295 s on edits. Whole QA processes: elapsed 210.96 / 87.73 s,
+  peak RSS 2,168,008 / 2,142,048 KiB via `/usr/bin/time`. These include
+  measurement code, not just clingo.
+* This is one paired stream with correlated repeats, stock first on a busy
+  host. No inference about cold-start speed, long-run memory, arbitrary
+  tied optima, partial rounds or the default answer cache. The older
+  52.47 / 29.83 s observation was a separate single replay sample. Keep
+  this implementation opt-in.
