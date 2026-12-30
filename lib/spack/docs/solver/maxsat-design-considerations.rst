@@ -25,6 +25,10 @@ Correctness and policy
   lower priorities are optimized. A particular assignment among models
   tied at every priority is not proof of better policy, but different
   hashes matter to lockfile stability. Report differences separately.
+* **Required: variant parity.** Any different variant value on a
+  corresponding root or dependency is a release-blocking regression.
+  This includes tied solutions and reused specs. A recipe default is
+  not a substitute for the value clingo selected in the same solve.
 * **Required for partial solves: conditional pricing.** A price is an
   optimization penalty, not money. If serial HDF5 is deferred while
   NetCDF needs parallel HDF5, HDF5 is a dependency in that round. Pricing

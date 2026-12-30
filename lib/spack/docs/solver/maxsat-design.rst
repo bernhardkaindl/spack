@@ -10,10 +10,11 @@ ordered costs. Changing a recipe does not require recompiling Rust.
 From a request to a graph
 -------------------------
 
-The implementation lives under ``share/spack/qa/pubgrub``. The name is
-historical: the two engines share an adapter, not a search algorithm.
+The implementation lives under ``lib/spack/spack/solver/maxsat``.
+The solver factory selects the Python bridge in ``__init__.py``. The
+PubGrub and MaxSAT QA drivers share the adapter, not a search algorithm.
 
-1. ``live.py`` creates domains from requested specs, repository metadata
+1. ``adapter.py`` creates domains from requested specs, repository metadata
    and the configured inventory. A key identifies a package slot or an
    auxiliary decision. Each candidate has an integer ID local to the key.
    The same version can have multiple candidates for different variants,
@@ -21,7 +22,7 @@ historical: the two engines share an adapter, not a search algorithm.
 2. ``encoding.py`` sends a finite snapshot or a delta to the worker.
    The initial snapshot can omit constraints on unexpanded candidates.
    It is a relaxation, not yet a legal installation plan.
-3. ``src/maxsat.rs`` optimizes that snapshot and returns candidate IDs,
+3. ``worker/src/maxsat.rs`` optimizes that snapshot and returns candidate IDs,
    costs and per-priority statistics. Python expands newly selected
    candidates and repeats until no selected rule is missing. If expansion
    introduces new variants, restart with new domains rather than changing
@@ -52,6 +53,35 @@ choices in a common build environment, including link and run closures.
 Installed candidates preserve dependency hashes rather than merely
 selecting another build with the same version.
 
+Reuse and retained roots
+------------------------
+
+The native bridge passes the original inputs to Spack's
+``ReusableSpecsSelector``, including the environment's source factory.
+Detected host compilers must also be eligible under the external filters.
+An external Clang compiler occupies a different slot from a built LLVM
+library. Reusing a package preserves its historical build dependencies
+without forcing a new client to use those same build tools.
+
+An existing concrete root is mandatory, not just a reuse preference.
+Pin its exact hash and supply its link/run closure even when ordinary
+reuse is off. After reconstruction, use ``ConcreteSpecsByHash`` to give
+shared dependencies a single identity across fresh and retained graphs.
+Check store deprecations and the ordered input-to-root mapping before
+returning a Spack ``Result``. The solver retries restricted-domain
+failures with clingo instead of publishing a partial graph.
+
+The adapter uses Spack's requirement parser for local version and Boolean
+constraints. It loads ``all`` defaults on demand, respecting per-package
+overrides. An active ``one_of`` group requires exactly one match and
+``any_of`` at least one. The index of the first match contributes to the
+requirement cost, after coverage and before version preferences. A conflict
+with X is ``one_of: [X, "@:"]``. The adapter generates Boolean alternatives,
+rejects violating candidates including artifacts and rechecks the closure.
+An unconditional named provider can replace a default virtual provider.
+MPI provider alternatives use the existing provider choices and their
+configured order. Unsupported policies go to clingo.
+
 Lexicographic optimization
 --------------------------
 
@@ -74,6 +104,19 @@ uses CaDiCaL incrementally within a snapshot:
 Worker lifetime and correctness
 -------------------------------
 
+Both ``--maxsat`` and ``--maxsat-stream`` use protocol version 1. Each
+request and reply carries the version. Rust checks it before applying
+deltas, and Python checks it before interpreting a verdict. Incompatible
+workers cause a warning and clingo fallback through the solver factory.
+
+A positive hard timeout starts with the streaming worker for each solve
+round, after inventory selection. Domain restarts do not reset it. A timer
+kills the worker even during blocking pipe I/O. Python recipe evaluation
+is not preempted; it can delay reporting expiration. On interruption the
+context manager kills and reaps the worker rather than waiting for a reply.
+Neither event launches a second solver. An intermediate snapshot is not
+a validated incumbent, so best-effort timeouts go directly to clingo.
+
 ``--maxsat-stream`` reads newline-delimited JSON. A live frame declares
 new dense domains and their prices, and appends requirements to existing
 candidates. A new declaration of the root starts another domain epoch.
@@ -91,7 +134,22 @@ With ``unify: when_possible`` each input can be solved or skipped.
 Minimize skips first and require at least one solved input. Each next
 round gets fresh search state and may reuse the concrete closures of
 previous rounds. This is different from refining one lazy snapshot.
-Independent solves share no such decisions.
+Independent solves share no such decisions. The factory filters reusable
+artifacts once against the original inputs and retains that inventory
+across rounds. It checks each ``Result`` against the chosen input indices,
+including which requests remain unsolved. It buffers the rounds until all
+inputs are covered, so a late failure can retry the entire request with
+clingo without publishing two different answers for an input.
+
+For direct compiler constraints, check selected inputs against active
+language edges. Forbid the combination of a solved input, a fresh build
+and an incompatible compiler version. The same cut must allow skipping
+that input or using a matching historical artifact. For competing GCC
+and Clang requests on one package, give each fresh candidate a separate
+ID per family. The solved input selects compatible IDs, and the selected
+family determines the language edges and runtime dependencies. Reused
+artifacts keep their historical compilers. A family common to all clients
+is preferred for unpinned dependencies.
 
 Conditional root preferences
 ----------------------------
@@ -110,13 +168,40 @@ and the adapter verifies their values against the selected inputs before
 discarding them. An explicitly requested root variant does not incur a
 default preference penalty. If preferences tie, minimizing fresh builds
 can distinguish the alternatives even without installed packages.
+The final dependency-guard tie-break favors guards active on the preferred
+root. In partial solves an unpinned guard can impose a value that conflicts
+with another root's preferred configuration. Disabling the guard or
+changing the other root can have the same cost. In this case defer to
+clingo before optimizing rather than guess how it will break the tie.
+
+Any variant mismatch against clingo blocks adoption, even for tied
+solutions. Compare the complete variant values on corresponding nodes,
+including build-only and reused dependencies. Matching roots by name
+alone can hide different copies of the same package. The paired checks
+follow typed dependency edges from corresponding inputs and flag variant
+changes before comparing build counts or targets. Ambiguous mappings
+cannot establish parity.
 
 Validation boundary
 -------------------
 
+Before a unified search, follow mandatory link/run edges breadth-first
+from explicit roots. Each incoming constraint must imply the next recipe
+guard, not merely intersect it or match the preferred release. A required
+dependency and an explicit root in this unification set cannot have disjoint
+version ranges or require opposite values of a Boolean variant whose single
+definition is active throughout the required range.
+
+Stop after three edges or 512 distinct parent constraints. These bounds
+limit proof discovery, not the solver's search. Do not follow build-only
+edges, virtual choices or historical parents from the reuse inventory.
+Skip the proof for retained inputs and partial rounds: conflicting roots
+in different rounds need not share a dependency.
+
 Optimality applies to the encoded domains, not to all Spack configurations.
-The adapter replays hard contradictions through PubGrub for explanations
-when it has no direct proof. Unsupported metadata and interrupted searches
-are not proofs of impossibility. ``paired.py`` compares against clingo on
+The QA driver replays hard contradictions through PubGrub for explanations.
+The factory sends restricted-search failures to clingo for a full verdict.
+Unsupported metadata and interrupted searches are not proofs of impossibility.
+``paired.py`` compares against clingo on
 identical inputs, including coverage, typed edges, root hashes and actual
 reuse decisions. The same hash can arise from a rebuild or from reuse.

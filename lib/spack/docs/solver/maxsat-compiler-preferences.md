@@ -14,8 +14,9 @@ separate optimization. It can wait for an opt-in integration if deviations
 are disclosed and users can retain clingo. Keep the following outside the
 initial supported scope and route to clingo before claiming production support:
 
-- Multiple C/C++ compiler families requested in one solve, Flang, or direct
-  compiler constraints in partial unification.
+- Multiple C/C++ compiler families requested in one fully unified solve
+  and Flang. Partial unification now supports direct GCC and Clang requests,
+  including competing families for the same package in separate rounds.
 - Compilers with flags or dependency provenance that the host detector cannot
   model. In particular, LLVM built with GCC may inject a minimum GCC runtime
   via the LLVM recipe. Do not infer it from the Clang version. The detected
@@ -32,9 +33,10 @@ the site default GCC. This changes hashes, reuse opportunities and potentially
 build behavior. Matching release inventories do not establish equivalent
 performance or ABI compatibility.
 
-The current policy shares a uniform explicit family with dependencies when
-all roots request it. Otherwise unpinned clients keep site defaults. This is
-not a general model of clingo's compiler preferences.
+The current policy shares a common explicit family with dependencies when
+all clients can use it. Otherwise unpinned clients keep site defaults. This
+is not a general model of clingo's compiler preferences. Any resulting
+variant mismatch is a release blocker, even on a build dependency.
 
 ## Follow-up experiment
 

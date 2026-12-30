@@ -13,6 +13,7 @@ import time
 from unittest.mock import patch
 
 import spack.config
+from spack.solver.maxsat import encoding
 
 QA = pathlib.Path(__file__).parent
 
@@ -27,26 +28,20 @@ def capture(conflict, mixed=False):
     if conflict:
         roots[0] = "hdf5~mpi"
     streams = []
-    load = runpy.run_path
+    send = encoding._worker
+    previous = None
 
-    def instrument(path, *args, **kwargs):
-        module = load(path, *args, **kwargs)
-        if pathlib.Path(path) != QA / "encoding.py":
-            return module
-        frames = []
-        streams.append(frames)
-        send = module["_worker"]
+    def record(payload, mode, worker=None):
+        nonlocal previous
+        answer = send(payload, mode, worker)
+        if worker is not None:
+            if worker is not previous:
+                streams.append([])
+                previous = worker
+            streams[-1].append((json.dumps(payload), answer["cost"], answer["selected"].copy()))
+        return answer
 
-        def record(payload, mode, worker=None):
-            answer = send(payload, mode, worker)
-            if worker is not None:
-                frames.append((json.dumps(payload), answer["cost"], answer["selected"].copy()))
-            return answer
-
-        module["maxsat"].__globals__["_worker"] = record
-        return module
-
-    with patch.object(runpy, "run_path", instrument), spack.config.CONFIG.override(
+    with patch.object(encoding, "_worker", record), spack.config.CONFIG.override(
         "concretizer:duplicates:strategy", "minimal"
     ):
         unify = True if mixed else "when_possible"
@@ -65,10 +60,10 @@ def capture(conflict, mixed=False):
     return streams
 
 
-def replay(encoding, streams, roles, builds, omit=()):
+def replay(streams, roles, builds, omit=()):
     stats = collections.Counter()
     for frames in streams:
-        with encoding["maxsat_worker"]() as worker:
+        with encoding.maxsat_worker() as worker:
             mapping = {}
             for raw, cost, selected in frames:
                 request = json.loads(raw)
@@ -94,7 +89,7 @@ def replay(encoding, streams, roles, builds, omit=()):
                             if key not in deps
                         ]
                 start = time.perf_counter()
-                answer = encoding["_worker"](request, "--maxsat", worker)
+                answer = encoding._worker(request, "--maxsat", worker)
                 stats["transport_and_worker_s"] += time.perf_counter() - start
                 if answer["status"] != "optimal":
                     raise RuntimeError("unexpected replay verdict")
@@ -117,11 +112,10 @@ if __name__ == "__main__":
     cases.add_argument("--mixed-targets", action="store_true")
     args = parser.parse_args()
     streams = capture(args.conflict, args.mixed_targets)
-    encoding = runpy.run_path(str(QA / "encoding.py"))
     if args.mixed_targets:
         for omit in [(-5, -3), (-5, -4, -3, -2)]:
-            replay(encoding, streams, True, True, omit)
+            replay(streams, True, True, omit)
         raise SystemExit
     modes = [(True, True), (False, True), (True, False), (False, False)]
     for roles, builds in modes + modes[::-1]:
-        replay(encoding, streams, roles, builds)
+        replay(streams, roles, builds)

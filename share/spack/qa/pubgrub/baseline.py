@@ -12,7 +12,6 @@ import multiprocessing
 import pathlib
 import platform
 import resource
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -36,6 +35,7 @@ import spack.spec
 import spack.spec_filter
 import spack.subprocess_context
 import spack.traverse
+from spack.solver.maxsat import adapter as live
 
 # Nested CPU workloads. Change only HDF5's MPI setting for the conflict twin.
 ROOTS = """
@@ -211,14 +211,13 @@ def measure_rounds(roots, factory):
 
 
 def measure_live(roots, engine, reuse=False, factory=None, unify=True):
-    resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
     cpu = time.process_time()
     spack.concretize.ensure_compilers_in_configuration()
     ready = time.perf_counter()
     strategy = spack.config.CONFIG.get("concretizer:duplicates:strategy")
-    record = resolve(
+    record = live.resolve(
         roots, engine=engine, duplicates=strategy, reuse=reuse, specs_factory=factory, unify=unify
     )
     record["wall_s"] = time.perf_counter() - start
@@ -341,20 +340,19 @@ def separate_task(item):
 
 
 def separate_live(roots, engine, reuse, factory, jobs):
-    live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
     _ = spack.repo.PATH.provider_index
     spack.concretize.ensure_compilers_in_configuration()
     solve = functools.partial(
-        live["resolve"],
+        live.resolve,
         engine=engine,
         duplicates=spack.config.CONFIG.get("concretizer:duplicates:strategy"),
         reuse=reuse,
         specs_factory=factory,
-        cache=live["RecipeCache"](),
+        cache=live.RecipeCache(),
     )
     state = spack.subprocess_context.GlobalStateMarshaler(serialize_env=True)
     with multiprocessing.Pool(jobs, initializer=init_worker, initargs=(state, solve)) as pool:
-        return live["independent_results"](pool.imap_unordered(separate_task, enumerate(roots)))
+        return live.independent_results(pool.imap_unordered(separate_task, enumerate(roots)))
 
 
 def measure_separately(roots, engine, reuse, factory, jobs):
@@ -502,8 +500,7 @@ def main():
             if path == "reuse" and value:
                 if args.engine != "clingo":
                     continue  # The live adapter scopes its own selector override.
-                live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
-                value = live["local_reuse"](reuse, factory)
+                value = live.local_reuse(reuse, factory)
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
         if not unify:
             if args.jobs:

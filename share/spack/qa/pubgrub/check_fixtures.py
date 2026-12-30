@@ -11,7 +11,8 @@ import unittest
 from typing import Dict, List, Optional, Set
 from unittest.mock import patch
 
-from encoding import BINARY, bounded, guard, minimize, solve
+from spack.solver.maxsat import encoding
+from spack.solver.maxsat.encoding import BINARY, bounded, guard, minimize, solve
 
 Packages = Dict[str, List[dict]]
 
@@ -224,11 +225,11 @@ class TestFiniteDomains(unittest.TestCase):
         }
         prices = {("a", 1): 1, ("b", 1): 2}
         # Two choices then four, or only four in total when capped at one.
-        with patch("encoding.MAX_BUDGET_CHOICES", 6):
+        with patch.object(encoding, "MAX_BUDGET_CHOICES", 6):
             self.assertEqual(minimize(packages, [prices], ordered=True)["cost"], (3,))
             with self.assertRaisesRegex(ValueError, "offline budget exceeds"):
                 minimize(packages, [prices, prices], ordered=True)
-        with patch("encoding.MAX_BUDGET_CHOICES", 4):
+        with patch.object(encoding, "MAX_BUDGET_CHOICES", 4):
             with self.assertRaisesRegex(ValueError, "offline budget exceeds"):
                 minimize(packages, [prices], ordered=True)
             self.assertEqual(minimize(packages, [prices], first_limit=1)["status"], "unsat")

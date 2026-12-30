@@ -1,10 +1,9 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [P2.2](#p22-variant-evaluation-and-a-transitive-conflict) matches
-the 100-root HPC graph with `minimal` duplicates and a 101-root JupyterLab
-control, and verifies a transitive conflict after search. This is a bounded
-QA experiment, not full policy parity.
-Only clingo is currently available through Spack.**
+**Status: [P3.25](#p325-transitive-proofs-and-partial-unification)
+adds transitive diagnostics and native partial rounds to the opt-in MaxSAT solver.
+Clingo remains the default and fallback.** The historical stages below
+describe the configurations and measured limits at each step.
 The live experiment targets one unified environment with a shared toolchain.
 The [default-switch performance plan](#performance-plan-for-the-default-solver)
 covers all three unification modes.
@@ -349,14 +348,13 @@ is not an unsatisfiability result. Unexpected errors fail the command.
 
 ### Offline PubGrub check
 
-The [Rust provider](../../../../share/spack/qa/pubgrub/src/main.rs) reads one complete
+The [Rust provider](../../spack/solver/maxsat/worker/src/main.rs) reads one complete
 finite fixture from stdin. This tests the encoding, **not** live Spack resolution or
 metadata loading. No Rust toolchain is needed to run the clingo baseline.
 
 ```bash
-cd share/spack/qa/pubgrub
-cargo build --locked --release
-python3 check_fixtures.py -v
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
+bin/spack python share/spack/qa/pubgrub/check_fixtures.py -v
 ```
 
 `packages` maps each name to candidates in preference order. The synthetic `root` has
@@ -391,14 +389,14 @@ The Stage 3 and P1 measurements below record the profiles used at each step.
 For the current implementation and reproduction commands, see
 [P2](#p2-generic-recipe-domains-and-duplicate-slots).
 
-Run from the checkout root. The [Python adapter](../../../../share/spack/qa/pubgrub/live.py)
-starts the [Rust executable](../../../../share/spack/qa/pubgrub/src/main.rs) with `--live`.
+Run from the checkout root. The [Python adapter](../../spack/solver/maxsat/adapter.py)
+starts the [Rust executable](../../spack/solver/maxsat/worker/src/main.rs) with `--live`.
 No clingo invocation is needed for the following solves:
 
 ```bash
 . share/spack/setup-env.sh
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 spack -m python "$qa/live.py" 'hdf5~mpi' python zlib
 spack -m python "$qa/live.py" 'hdf5+mpi' 'conditional-virtual-dependency+mpi~stuff'
 spack -m python "$qa/live.py" 'mpi@3.1' 'multi-provider-mpi@1.6.5'
@@ -513,7 +511,7 @@ GCC/glibc toolchain described above:
 ```bash
 . share/spack/setup-env.sh
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 python3 "$qa/paired.py" --case m4 --case tools10 --case tools20 --case conflict > paired.jsonl
 ```
 
@@ -597,7 +595,7 @@ release binary as above, with a configured GCC providing C, C++ and Fortran:
 ```bash
 . share/spack/setup-env.sh
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 spack python "$qa/live.py" 'hdf5+mpi' 'netcdf-c+mpi'
 spack python "$qa/live.py" 'hdf5~mpi' 'netcdf-c+mpi'
 python3 "$qa/paired.py" --case parallel-io --case serial-hdf5 > paired-io.jsonl
@@ -757,11 +755,11 @@ describe this bounded profile, not a speedup for the full 100-root solve.
 ## Production plan for PubGrub
 
 **Decision: keep clingo as the default.** The
-[adapter](../../../../share/spack/qa/pubgrub/live.py) is a QA program, not a
-second implementation of the solver API. P2 removed the root-name profiles
+[PubGrub driver](../../../../share/spack/qa/pubgrub/live.py) remains a QA
+program. Only MaxSAT has a solver factory bridge. P2 removed the root-name profiles
 used at Spack `3fc29705cdd4`, but still fixes providers, explores a subset of
 variants and refuses more than 4,096 assignments per key. The
-[Rust provider](../../../../share/spack/qa/pubgrub/src/main.rs) prioritizes by
+[Rust provider](../../spack/solver/maxsat/worker/src/main.rs) prioritizes by
 name and tries the first allowed ID in domain order. MaxSAT optimizes the
 bounded choices, not Spack's full policy vector.
 
@@ -814,7 +812,7 @@ lockfile. Changing engines alone must not invalidate existing concrete roots.
 
 ### What the configuration requires
 
-This inventory covers all 13 current top-level options in the schema, including
+This inventory predates the `solver` key and covers the other options, including
 ones absent from the defaults file. **Partial** means the QA model can express
 some behavior; it does not mean the YAML setting is honored. **Shared** means
 Spack already owns much of the behavior outside search. **Missing** means the
@@ -824,9 +822,9 @@ parity unless explicitly identified as implementation-specific.
 | Setting and shipped behavior | Today | Implementation and parity check |
 | --- | --- | --- |
 | `force` (normally off) | Shared | Keep [environment preparation](../../spack/environment/environment.py) in charge of clearing or retaining concrete roots. Test incremental additions, included environments, group `needs`, forced re-solves and unchanged lockfiles on failure. This is not `reuse: false`. |
-| `unify: true` or `false` | Partial | [P3.3](#p33-independent-roots) compares joint and separate QA solves. Conflicting pins can succeed separately. Still need production dispatch for the new backend, retained concrete inputs and UI events. |
+| `unify: true` or `false` | Partial | [P3.3](#p33-independent-roots) compares joint and separate QA solves. The factory now supports joint solves with retained concrete roots. |
 | `unify: when_possible` | Partial | [P3.4](#p34-maximum-coverage-rounds) maximizes coverage, offers solved closures for reuse and requires progress. [P3.5](#p35-conditional-root-prices) prices active slots and tests an environment edit. Still need full conditional inputs, general tie-breaking and production environment integration. |
-| `reuse: true`, `false`, `dependencies` or mapping | Partial | [P3.1](#p31-exact-local-reuse) checks the three modes with a local store and [ReusableSpecsSelector](../../spack/solver/reuse.py). Still need arbitrary `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides, environment `path` and the environment factory. Test mirror and included-environment hashes and exclusions. |
+| `reuse: true`, `false`, `dependencies` or mapping | Partial | [P3.23](#p323-reuse-and-incremental-environments) uses [ReusableSpecsSelector](../../spack/solver/reuse.py) for local, buildcache, external and environment sources. The adapter still restricts which selected artifacts it can model. |
 | `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | P2 supports `none` and a subset of `minimal` for build-only edges, with configured default and per-name limits. Share the [counter policy](../../spack/solver/input_analysis.py) before ASP emission. Complete virtual, compiler and nested unification handling. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
 | `targets.granularity: microarchitectures` or `generic`; `host_compatible: true` or `false` | Partial | One host architecture. Share `candidate_targets`, apply target ranges, compiler support, package preferences and edge compatibility. Test generic-only, ancestor downgrade and a non-host target in the same family. |
 | `os_compatible: {}` | Missing | Model directional target-to-source OS compatibility for compiler and artifact reuse. Check the reverse direction fails unless configured; apply [libc rules](../../spack/solver/libc_compatibility.lp) separately. |
@@ -1063,7 +1061,7 @@ injected contexts. Tests using the ASP driver directly stay clingo-specific.
 There is no runtime selector yet. The only registered test case is clingo;
 the live QA adapter does not implement this interface.
 
-**P1.** The [offline encoder](../../../../share/spack/qa/pubgrub/encoding.py)
+**P1.** The [offline encoder](../../spack/solver/maxsat/encoding.py)
 uses the existing Rust executable without changing its protocol. Run the
 [fixture checks](#offline-pubgrub-check) to reproduce these trials:
 
@@ -1118,7 +1116,7 @@ Reproduce on Linux from the checkout root:
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 bin/spack python "$qa/compare_p1.py" --check
 bin/spack python "$qa/compare_p1.py" --strategy binary > p1-scaling.jsonl
 bin/spack python "$qa/compare_p1.py" --strategy binary --sizes 64 100 >> p1-scaling.jsonl
@@ -1194,12 +1192,12 @@ to apply this reduction blindly to optional clients, multiple library slots,
 or real cached DAGs with additional pins.
 
 **Single search.** PubGrub 0.3.0 starts a new state per `resolve` call. Rather
-than restarting, the [encoder](../../../../share/spack/qa/pubgrub/encoding.py)
+than restarting, the [encoder](../../spack/solver/maxsat/encoding.py)
 builds the payment chains once. A chain groups prefixes by accumulated cost
 and drops transitions over a hard cap. Each final transition binds a mandatory
 root key `@objective:<level>` to the rank of its total in ascending order.
 Constant-zero levels need no key. The
-[provider](../../../../share/spack/qa/pubgrub/src/main.rs) always prioritizes
+[provider](../../spack/solver/maxsat/worker/src/main.rs) always prioritizes
 these keys in numeric policy order before any package decision, including
 after backtracking. For a fixed higher-priority prefix it tries the cheapest
 remaining total first. A lower total must therefore be excluded before a
@@ -1278,7 +1276,7 @@ checks the exact active clients, adapter set, runtime (including absence),
 tools and costs independently of the optimized projection.
 
 **Size limit.** Before allocating each payment step the
-[encoder](../../../../share/spack/qa/pubgrub/encoding.py) counts transitions
+[encoder](../../spack/solver/maxsat/encoding.py) counts transitions
 that fit the cap. More than 32,768 cumulative choices across priorities in
 one graph raises an explicit error, **not** an unsatisfiability verdict.
 Fourteen independent power-of-two weights produced 32,766 choices; the
@@ -1289,8 +1287,8 @@ Reproduce from the checkout root on Linux:
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release
-python3 "$qa/check_fixtures.py"
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
+bin/spack python "$qa/check_fixtures.py"
 bin/spack python "$qa/compare_p1.py" --check
 bin/spack python "$qa/compare_p1.py" --reuse --strategy all --sizes 4 8 16 32 64 100 > p1-reuse.jsonl
 bin/spack python "$qa/compare_p1.py" --sizes 100 >> p1-reuse.jsonl
@@ -1376,7 +1374,7 @@ rows. This is a work limit, not a memory guarantee or an `unsat` verdict.
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 bin/spack python "$qa/compare_reuse.py" --check 128
 bin/spack python "$qa/compare_reuse.py" --engines clingo eliminate --timeout 120 > p1-elimination.jsonl
 bin/spack python "$qa/compare_reuse.py" --width --engines clingo eliminate --timeout 120 > p1-width.jsonl
@@ -1443,10 +1441,10 @@ it took 1.06 s versus clingo's 0.61 s. Across the 52 timed cases it was
 faster on 21 of 27 failures but only 12 of 25 successes. These are
 synthetic comparisons, not a new result for the 100-root HPC environment.
 
-**Architecture.** The optional [Rust optimizer](../../../../share/spack/qa/pubgrub/src/maxsat.rs)
+**Architecture.** The optional [Rust optimizer](../../spack/solver/maxsat/worker/src/maxsat.rs)
 uses the MIT-licensed `cadical` 0.1.16 binding, which builds and statically
-links bundled CaDiCaL 1.9.5 (MIT) with a C++ compiler. The default QA build
-does not link it. This is an alternative to PubGrub, not a PubGrub extension.
+links bundled CaDiCaL 1.9.5 (MIT) with a C++ compiler. The relocated crate
+enables it by default. This is an alternative to PubGrub, not a PubGrub extension.
 Python still owns recipe evaluation. Rust consumes finite candidates and
 prices, not a repository. The [live follow-up](#p1-lazy-maxsat-on-real-recipes)
 builds these inputs lazily in Python. Neither production dispatch nor the
@@ -1536,7 +1534,7 @@ Reproduce from the checkout root on Linux:
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 bin/spack python "$qa/compare_p1.py" --check --maxsat
 bin/spack python "$qa/compare_reuse.py" --check 128 --engines clingo maxsat
 bin/spack python "$qa/compare_reuse.py" --width --timeout 3 \
@@ -1602,7 +1600,7 @@ The live comparison below includes worker startup and teardown.
 ### P1: lazy MaxSAT on real recipes
 
 **Use real graphs to choose the next work.** P1 added a bounded MaxSAT
-comparison alongside the original [live PubGrub provider](../../../../share/spack/qa/pubgrub/live.py).
+comparison alongside the original [live PubGrub provider](../../spack/solver/maxsat/adapter.py).
 These historical results used the bounded
 [tools](#first-paired-benchmark) and [parallel I/O](#parallel-io-benchmark)
 profiles, one GCC toolchain, joint roots, `duplicates: none`, reuse off and
@@ -1680,7 +1678,7 @@ Reproduce the follow-up on Linux from the checkout root:
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 bin/spack python "$qa/compare_reuse.py" --check 256 --engines clingo maxsat trimmed totalizer combined
 bin/spack python "$qa/compare_reuse.py" --width 64 --timeout 20 \
     --engines clingo maxsat trimmed totalizer combined > p1-ablation-width64.jsonl
@@ -1696,7 +1694,7 @@ searching the full graph.
 
 ### P2: generic recipe domains and duplicate slots
 
-**Inputs.** The [live adapter](../../../../share/spack/qa/pubgrub/live.py)
+**Inputs.** The [live adapter](../../spack/solver/maxsat/adapter.py)
 uses the same builtin recipe path for a single tool, the I/O roots and the
 [HPC prefixes](../../../../share/spack/qa/pubgrub/baseline.py). No list of
 root names, archived DAG or clingo assignment selects the domain. The mock
@@ -1720,7 +1718,7 @@ repository still has a separate, deliberately small fixture adapter.
   previous cost bound. Batch requests from one frontier and restart the
   search. Retain unaffected domains, variant definitions, rules and matching
   sets, but not a previous optimum. Reveal already-known proxy mappings
-  together. The [native optimizer](../../../../share/spack/qa/pubgrub/src/maxsat.rs)
+  together. The [native optimizer](../../spack/solver/maxsat/worker/src/maxsat.rs)
   uses a linear-size at-most-one encoding for domains wider than six.
 - For builtins minimize release rank and changes from defaults for roots,
   then the same two costs for dependencies. With `minimal`, next minimize
@@ -1812,7 +1810,7 @@ Python 3.9+ (`graphlib`), and no active environment:
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 bin/spack -m python "$qa/check_live.py" --maxsat
 bin/spack python "$qa/check_live.py" --maxsat
 python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
@@ -1823,7 +1821,7 @@ python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
 ### P2.1: build conflicts and graph deltas
 
 **Single-slot failure.** The P2 `--duplicates none --size 100` probe had no
-verdict after 115 s. The [adapter](../../../../share/spack/qa/pubgrub/live.py)
+verdict after 115 s. The [adapter](../../spack/solver/maxsat/adapter.py)
 now checks for two mandatory build dependencies of a root that cannot share
 one build environment. It uses the declared releases allowed by the requested
 range and deprecation policy, not optional variant defaults. A single
@@ -1848,10 +1846,10 @@ that diagnostic to match a version and label in the proof. Allowing
 requests before restarting. When a candidate is rejected, share the rejection
 with other candidates proved to violate the same local conflict or a
 non-fixable deprecation. Do not generalize a compiler-dependent exclusion.
-The [Python encoder](../../../../share/spack/qa/pubgrub/encoding.py) sends
+The [Python encoder](../../spack/solver/maxsat/encoding.py) sends
 each dense domain's size and prices once, then only appended requirements,
 including cycle and unification cuts on existing candidates. The
-[Rust worker](../../../../share/spack/qa/pubgrub/src/maxsat.rs) retains the
+[Rust worker](../../spack/solver/maxsat/worker/src/maxsat.rs) retains the
 graph, not the SAT state. New parents change support clauses and old optima
 can become infeasible. Rebuild both each round. A domain change discards
 the worker and all sender offsets before assigning new IDs. `maxsat-cold`
@@ -1912,7 +1910,7 @@ python3 "$qa/paired.py" --maxsat-only --pairs 2 --duplicates minimal \
 
 **Metadata.** Profiling the 100-root solve identified repeated fixed-point
 evaluation of conditional variant definitions. The
-[adapter](../../../../share/spack/qa/pubgrub/live.py) now shares a template
+[adapter](../../spack/solver/maxsat/adapter.py) now shares a template
 within one release for combinations that agree on every choice mentioned by
 a variant definition's guard. Apply other requested values only to active
 definitions. Candidate values are read-only; reconstruction copies the
@@ -1995,7 +1993,7 @@ complete those gaps, reuse and all unification modes before considering the
 
 ### P3.1: exact local reuse
 
-The [live MaxSAT adapter](../../../../share/spack/qa/pubgrub/live.py) now
+The [live MaxSAT adapter](../../spack/solver/maxsat/adapter.py) now
 accepts `--reuse false` (still the QA default), `true` or `dependencies`.
 These are **local-only experiments**, not the full production YAML modes.
 Use the production selector, including its deprecation and root filters,
@@ -2095,10 +2093,10 @@ all rounds the build-count objective alone cost 13,598 SAT calls and
 at 1.974 s. Even two successive rounds with identical costs could each
 require over 600 SAT calls.
 
-**Keep proofs separate from guesses.** The [adapter](../../../../share/spack/qa/pubgrub/live.py)
+**Keep proofs separate from guesses.** The [adapter](../../spack/solver/maxsat/adapter.py)
 now holds one MaxSAT process for the whole solve. A new declaration of
 `root` replaces the accumulated graph and prices; ordinary frames still
-append deltas. The [worker](../../../../share/spack/qa/pubgrub/src/maxsat.rs)
+append deltas. The [worker](../../spack/solver/maxsat/worker/src/maxsat.rs)
 rebuilds the hard SAT encoding, including parent support. It retains only
 disjoint cores from unit-price objectives, expressed as sets of package
 keys and candidate IDs. These are proposals for the next round, **not**
@@ -2186,7 +2184,7 @@ not a joint solve with a different configuration value. A driver records
 the eligible and actually reused hashes per root, including decisions
 that cannot be inferred from the final hashes. The MaxSAT benchmark uses
 the same process limit and a Linux `fork` pool. The
-[live API](../../../../share/spack/qa/pubgrub/live.py) also accepts
+[live API](../../spack/solver/maxsat/adapter.py) also accepts
 `resolve(roots, engine="maxsat", unify=False)` for sequential checks.
 This is QA support, not a new production configuration option.
 
@@ -2263,7 +2261,7 @@ rm "$inventory"
 
 ### P3.4: Maximum coverage rounds
 
-The [live adapter](../../../../share/spack/qa/pubgrub/live.py) now accepts
+The [live adapter](../../spack/solver/maxsat/adapter.py) now accepts
 `unify="when_possible"` for MaxSAT. An input has a solve choice imposing
 its constraints and a skip choice imposing none. Minimize skips before all
 ordinary costs. Require at least one solve choice through a witness, so an
@@ -2372,7 +2370,7 @@ the large cases and the following for the new controls:
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 python3 "$qa/paired.py" --maxsat-only --check-cold --unify when_possible \
     --duplicates minimal --pairs 2 --case rounds-versions --case rounds-variants
 ```
@@ -2567,7 +2565,7 @@ different hashes: build tools can also benefit from matching shared children.
 
 ```bash
 qa=share/spack/qa/pubgrub
-cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
 python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 1 \
     --case target-10 --case target-100 --case hpc-100
 ```
@@ -2762,7 +2760,7 @@ charge. Put default values first, then other values in declaration order
 (one-based, validator fallback 100). Count omitted multi-valued defaults
 at a separate lower priority for each role and build/reuse category.
 Python recomputes the weighted vector. Rebuild with `cargo build --locked
---release --features maxsat` in the QA directory before running these tests.
+--release` in `lib/spack/spack/solver/maxsat/worker` before running these tests.
 
 Boolean propagation works for a single builtin root or identical propagation
 on every root. Apply it only where the variant exists, including build
@@ -2929,3 +2927,175 @@ Before enabling more broadly, package the worker and Python adapter outside
 the QA tree, version their protocol, remove process-global dependencies and
 validate the full configured reuse policy rather than substituting local-only
 reuse. See [solver selection](../build_settings.rst) for invocation.
+
+### P3.23: Reuse and incremental environments
+
+The [solver bridge](../../spack/solver/maxsat/__init__.py), [adapter](../../spack/solver/maxsat/adapter.py),
+[encoder](../../spack/solver/maxsat/encoding.py) and [Rust crate](../../spack/solver/maxsat/worker/Cargo.toml)
+now live together. The factory no longer loads files from the QA tree.
+The release worker is optional; clingo remains the default and fallback.
+Run these from a Linux checkout with Python 3.9 or newer, a C++ compiler,
+Cargo and configured host compilers:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml --locked --release
+bin/spack python "$qa/check_fixtures.py"
+bin/spack -m python "$qa/check_live.py" --maxsat
+bin/spack python "$qa/check_live.py" --maxsat
+bin/spack -d -c concretizer:solver:maxsat spec -L zlib-ng
+```
+
+**Policy.** The native path uses the solver's existing selector, not the
+QA local-only override. Apply filters to the original inputs, including
+compiler constraints. Intersect detected compilers with eligible external
+hashes. Retained roots are hard pins, even with reuse disabled. Supply
+their link/run closure but do not make historical build tools independently
+selectable. Canonicalize equal hashes across reconstructed DAGs and check
+store deprecations. The native `solve_with_stats` result reports the
+explicitly selected concrete hashes, including retained pins, in
+`reused_hashes`. A rebuilt package can otherwise have the same hash.
+
+**Integration checks on Linux/Zen 2.** Built `zlib-ng %gcc@13` from source
+in a temporary store, pushed it with build dependencies to a local file
+mirror and installed with `--cache-only --include-build-deps` in an empty
+store. The source and binary installs had the same six hashes including
+externals. A C program linked to the relocated library compressed and
+decompressed a test string. With `%gcc@14` both solvers instead chose a
+new root and runtime while retaining the GCC 13 build of `gmake`.
+
+Adding `gzip` preserved the installed `zlib-ng` root across lockfile
+reloads. A separate empty store reused that environment by path. An
+incompatible `zlib-ng~shared` addition failed with a clingo diagnostic
+and left the lockfile byte-identical. A `needs` group supplied
+`libsigsegv@2.15` to `m4+sigsegv` with ordinary reuse disabled.
+
+**Factory timing.** One uncached pair using the 100 [HPC roots](../../../../share/spack/qa/pubgrub/baseline.py),
+`reuse: true`, minimal duplicates and the six-entry source store:
+
+| Request | MaxSAT selection | clingo |
+| --- | ---: | ---: |
+| `hdf5+mpi` | 29.95 s | 41.47 s |
+| `hdf5~mpi` | 55.72 s including fallback | 49.94 s |
+
+All 100 ordered root hashes matched (395 nodes). The native solve used
+50 rounds and 15 restarts and selected the `zlib-ng` and `gmake` artifacts;
+fallback was prohibited for that run. The conflict still pays for both
+searches. The factory skips the QA-only PubGrub replay but cannot treat
+a restricted-domain conflict as a proof. Tests ran concurrently, so these
+are integration measurements, not a stable speedup estimate.
+
+**Limits.** Candidate generation is still bounded to supported host targets,
+recipes and compiler families. Non-default contexts, partial unification,
+splicing and deadlines still require clingo. Worker distribution, protocol
+compatibility checks and independent full-domain conflict proofs remain open.
+
+### P3.24: Direct conflict proofs and worker compatibility
+
+The factory distinguishes a contradiction established from the original
+requests and recipe metadata from a negative verdict over bounded domains.
+Only the former raises `UnsatisfiableSpecError` directly. The proof names
+the two conflicting roots, required dependency and activating guard.
+For example, `netcdf-c+mpi` requires `hdf5+mpi` in the same unification
+set as `hdf5~mpi`. `netcdf-c` without an explicit MPI setting can disable
+MPI instead. A configured external `netcdf-c+mpi` without the recipe edge
+also makes the request satisfiable. Both counterexamples are tested.
+
+One paired run through the solver factory on the 100 HPC roots, with an
+empty temporary store, `reuse: true`, minimal duplicates, no concretization
+cache and clingo fallback prohibited on the experimental side:
+
+| Request | MaxSAT | clingo |
+| --- | ---: | ---: |
+| `hdf5~mpi` | 0.981 s | 46.369 s |
+| `hdf5+mpi` | 19.511 s | 33.781 s |
+
+All 100 ordered success hashes matched. The conflict time measures a
+Python proof before worker startup, **not** a faster general UNSAT search.
+The inventory differs from P3.23 and other tests ran concurrently.
+Transitive and version-only failures still require clingo confirmation.
+
+The worker can be [installed separately](../build_settings.rst) under
+`opt/maxsat`. Both MaxSAT transports now require `protocol: 1` in each
+direction. Bump the version on incompatible changes to frame semantics.
+The PubGrub QA protocol remains separate.
+
+### P3.25: Transitive proofs and partial unification
+
+Follow a mandatory link/run path only when the incoming constraint implies
+the entire guard. In the JupyterLab conflict, `py-jupyterlab@4.6` requires
+`py-jupyter-server@2.19:2`, which implies the `@2.10.1:` guard requiring
+`py-jupyter-events@0.11:`. That implies the `@0.7:` guard requiring
+`py-jsonschema@4.18:+format-nongpl`. The Boolean variant is defined from
+`@3.2:` onward, so the entire required range contradicts the explicit
+`py-jsonschema~format-nongpl` root. `py-jupyter-events@:0.10` instead
+gives a disjoint-version proof after two edges.
+
+The proof does not apply to `when_possible`. In this mode the solver
+maximizes coverage inside its bounded domains, checks the input mapping,
+and carries reusable closures forward. It retries all inputs with clingo
+if any round fails before yielding results. Direct compiler constraints
+in this mode still use clingo. A real HDF5 environment split serial and
+parallel requests across two rounds and retained all three root hashes
+after adding `gzip` and reopening the lockfile.
+
+Factory timings in seconds on the 101-root JupyterLab workload, with
+minimal duplicates, empty store, `reuse: true`, concretization cache off
+and fallback forbidden on the MaxSAT side:
+
+| Request | MaxSAT | clingo | Result |
+| --- | ---: | ---: | --- |
+| Unified conflict | 1.501 | 45.686 | Both UNSAT; native proof before search |
+| Unified control | 19.735 | 35.435 | 101/101 ordered hashes matched |
+| Partial conflict, two trials | 27.745 / 24.136 | 58.429 / 56.947 | Both covered 100 then 1, deferring JupyterLab |
+
+Partial results satisfied all inputs and had 397 nodes each, with the
+same versions and targets but 98/101 matching root hashes. MaxSAT chose
+`axom~umpire`, `chai~mpi` and `umpire~mpi~mpi3_shmem~openmp`, while
+clingo enabled these features. **The lost Axom default is a release-blocking
+regression**, not a performance tradeoff. See P3.26 for the fix. Some trials
+ran alongside tests; timings are illustrative rather than a stable speedup.
+
+### P3.26: Preserve default features and extend native integration
+
+#### 101-root JupyterLab workload
+
+Dropping a default-enabled feature that clingo retained under the same
+constraints blocks adoption. Users should not have to pin defaults to
+avoid losing functionality. Identical hashes are not required, but speed
+and package counts alone do not establish solution quality.
+
+The three roots `axom chai umpire` reproduced the failure. Partial rounds
+rewarded fewer active dependency guards on ties, the reverse of unified
+solves. Keeping preferred guards restores `axom+umpire`. With Axom's
+MPI and OpenMP defaults this requires `umpire+mpi3_shmem+openmp`, and
+Umpire disallows MPI shared memory without MPI. Those three Umpire flags
+are **off** by default in Umpire itself.
+
+On this host, using the P3.25 empty-store settings and no MaxSAT fallback,
+the partial conflict took **22.60 s** with MaxSAT versus **58.60 s** with
+clingo (individual factory timings, not medians). Both covered 100 then
+one input and produced 397 nodes. **100/101** root hashes matched. Only
+Chai differed: MaxSAT retained its default `~mpi`, clingo chose `+mpi`.
+Explicit `chai+mpi` is tested separately. No default-enabled Boolean
+feature kept by clingo was missing from the 101 MaxSAT roots. This does
+not certify arbitrary recipes, reuse inventories or transitive defaults.
+
+```console
+bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
+  BuiltinRecipes.test_native_partial_default_features \
+  BuiltinRecipes.test_native_jupyter_default_features
+```
+
+#### Integration boundary
+
+* Partial rounds can split different GCC versions for the same package
+  and use GCC and Clang on distinct roots. Competing families for a single
+  package still go to clingo.
+* Package-specific `require` and `conflict` support local versions and
+  Boolean variants. Alternatives, non-local constraints and virtual or
+  `all` policies still require clingo.
+* A hard search timeout covers one worker lifetime, including domain
+  restarts. Timeout and interruption do not retry or publish buffered
+  rounds. Best-effort timeouts require clingo; incomplete lazy snapshots
+  are not safe answers.

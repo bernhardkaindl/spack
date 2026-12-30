@@ -57,7 +57,7 @@ def rust_rss(pid):
         children = pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
         for child in children:
             path = pathlib.Path("/proc") / child
-            if os.path.basename(os.readlink(path / "exe")) == "spack-pubgrub-poc":
+            if os.path.basename(os.readlink(path / "exe")) == "spack-maxsat":
                 return (
                     int((path / "statm").read_text().split()[1])
                     * os.sysconf("SC_PAGE_SIZE")
@@ -233,11 +233,44 @@ def same_jupyter_conflict(clingo, pubgrub):
     return True
 
 
+def variant_regressions(left, right):
+    """Compare corresponding consumers even if a changed flag adds or drops edges."""
+    seen = set()
+    differences = []
+    pending = list(zip(left["root_hashes"], right["root_hashes"]))
+    while pending:
+        a, b = pending.pop()
+        if (a, b) in seen:
+            continue
+        seen.add((a, b))
+        before, after = left["nodes"][a], right["nodes"][b]
+        if before["package"] != after["package"]:
+            continue
+        if before["variants"] != after["variants"]:
+            differences.append((before["package"], before["variants"], after["variants"]))
+        x, y = consumer_edges(left, a), consumer_edges(right, b)
+        for edge in x.keys() & y.keys():
+            if len(x[edge]) == len(y[edge]) == 1:
+                pending.append((x[edge][0], y[edge][0]))
+    return sorted(differences)
+
+
+def consumer_edges(step, key):
+    nodes = step["nodes"]
+    edges = collections.defaultdict(list)
+    for h, flags, virtuals in nodes[key]["edges"]:
+        edges[nodes[h]["package"], flags, tuple(virtuals)].append(h)
+    return edges
+
+
 def same_dag(clingo, pubgrub):
     if clingo["status"] != "sat" or pubgrub["status"] != "sat":
         return "unexpected verdict"
     if clingo.get("eligible_hashes", []) != pubgrub.get("eligible_hashes", []):
         return "different inventories"
+    differences = variant_regressions(clingo, pubgrub)
+    if differences:
+        return "variant regression: " + ", ".join(sorted({p for p, _, _ in differences}))
     if clingo.get("reused_hashes", []) != pubgrub.get("reused_hashes", []):
         return "different reuse decisions"
     if clingo["root_hashes"] != pubgrub["root_hashes"]:
@@ -284,19 +317,12 @@ def align_consumers(left, right):
                 return None
             continue
         forward[a], reverse[b] = b, a
-        groups = []
-        for step, key in ((left, a), (right, b)):
-            nodes = step["nodes"]
-            edges = nodes[key]["edges"]
-            group = {(nodes[h]["package"], f, tuple(v)): h for h, f, v in edges}
-            if len(group) != len(edges):
-                return None
-            groups.append(group)
+        x, y = consumer_edges(left, a), consumer_edges(right, b)
         if left["nodes"][a]["package"] != right["nodes"][b]["package"]:
             return None
-        if groups[0].keys() != groups[1].keys():
+        if x.keys() != y.keys() or any(len(x[k]) != 1 or len(y[k]) != 1 for k in x):
             return None
-        pending.extend((groups[0][k], groups[1][k]) for k in groups[0])
+        pending.extend((x[k][0], y[k][0]) for k in x)
     if len(forward) != len(left["nodes"]) or len(reverse) != len(right["nodes"]):
         return None
     return forward
@@ -319,15 +345,16 @@ def compare_quality(reference, candidate):
             "eligible_hashes", []
         ):
             return "incomparable"
-        if same_dag(a, b) == "same DAG":
+        agreement = same_dag(a, b)
+        if agreement.startswith("variant regression"):
+            return agreement
+        if agreement == "same DAG":
             continue
         aligned = align_consumers(a, b)
         if aligned is None:
             return "incomparable"
         for h, k in aligned.items():
             node, other = a["nodes"][h], b["nodes"][k]
-            if node["variants"] != other["variants"]:
-                return "incomparable"
             if (node["external"] or other["external"]) and h != k:
                 return "incomparable"
             for field in ("version", "target"):

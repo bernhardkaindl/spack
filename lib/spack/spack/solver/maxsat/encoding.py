@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-"""Compile factored conditions and cost bounds for the offline PubGrub solver."""
+"""Transport candidate graphs to the native solver and check objective costs."""
 
 import bisect
 import collections
@@ -10,10 +10,16 @@ import contextlib
 import json
 import pathlib
 import subprocess
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
-BINARY = pathlib.Path(__file__).parent / "target" / "release" / "spack-pubgrub-poc"
+import spack.paths
+
+MAXSAT_PROTOCOL = 1
+BINARY = pathlib.Path(__file__).parent / "worker" / "target" / "release" / "spack-maxsat"
+if not BINARY.is_file():
+    BINARY = pathlib.Path(spack.paths.opt_path) / "maxsat" / "bin" / "spack-maxsat"
 MAX_BUDGET_CHOICES = 32_768
 
 
@@ -24,21 +30,39 @@ def solve(packages, *, measure=False, lazy_cycle_checks=False):
     return _worker(fixture, "--measure" if measure else None)
 
 
+class SearchTimeout(Exception):
+    """The search deadline expired, not a worker failure or conflict."""
+
+
 @contextlib.contextmanager
-def maxsat_worker():
+def maxsat_worker(deadline=None):
     """Stream independent fixtures or the successive deltas of one live graph."""
     with subprocess.Popen(
         [str(BINARY), "--maxsat-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as proc:
+        timer = None
+        if deadline is not None:
+            timer = threading.Timer(deadline - time.monotonic(), proc.kill)
+            timer.start()
         try:
             yield proc
             assert proc.stdin is not None
             proc.stdin.close()
             if proc.wait():
                 raise subprocess.CalledProcessError(proc.returncode, proc.args)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SearchTimeout
+        except (BrokenPipeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SearchTimeout from exc
+            raise
         finally:
+            if timer:
+                timer.cancel()
+                timer.join()
             if proc.poll() is None:
                 proc.kill()
+                proc.wait()
 
 
 def _delta(packages, sent):
@@ -88,6 +112,7 @@ def maxsat(
     }
     projections = {name for root, dep, _ in roles.values() for name in (root, dep)}
     request = {
+        "protocol": MAXSAT_PROTOCOL,
         "fixture": {"packages": graph},
         "objectives": [
             [
@@ -161,6 +186,10 @@ def _worker(payload, mode, worker=None):
                 raise subprocess.CalledProcessError(proc.returncode, command, output=response)
     received = time.perf_counter()
     result = json.loads(response)
+    if mode == "--maxsat" and (
+        not isinstance(result, dict) or result.get("protocol") != MAXSAT_PROTOCOL
+    ):
+        raise subprocess.SubprocessError("incompatible MaxSAT protocol; rebuild the worker")
     if mode:
         result.update(
             loads_s=time.perf_counter() - received,

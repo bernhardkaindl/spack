@@ -15,10 +15,8 @@ import itertools
 import json
 import math
 import multiprocessing
-import pathlib
 import random
 import resource
-import runpy
 import signal
 import statistics
 import sys
@@ -26,8 +24,8 @@ import time
 from typing import Dict, FrozenSet, List, NamedTuple, Optional, Set
 
 import spack.solver.compat as compat
+from spack.solver.maxsat import encoding
 
-encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
 MAX_PROFILES = 10_000
 MAX_TABLE_ROWS = 100_000
 
@@ -185,7 +183,7 @@ def explicit(instance):
 
 def maxsat(instance, *, shrink=False, cardinality=False):
     """One incremental SAT worker over the identical unmodified candidate graph."""
-    result = encoding["maxsat"](
+    result = encoding.maxsat(
         fixture(instance),
         [rebuild_prices(instance), rank_prices(instance)],
         first_limit=instance.cap,
@@ -217,7 +215,7 @@ def combined(instance):
 
 def optimize(instance, packages, fresh, **stats):
     trace: List[dict] = []
-    result = encoding["minimize"](
+    result = encoding.minimize(
         packages,
         [fresh, rank_prices(instance)],
         first_limit=instance.cap,
@@ -324,7 +322,7 @@ def cores(instance):
             packages["root"][0]["requires"] = hard + [
                 (key, [0]) for key in weights if key not in removed
             ]
-            result = encoding["solve"](packages, measure=True)
+            result = encoding.solve(packages, measure=True)
             calls += 1
             peak = max(peak, result["peak_rss_kib"])
             if result["status"] == "sat":
@@ -418,7 +416,7 @@ def materialize(instance, assignment, total, **stats):
     for i, builds in enumerate(instance.builds):
         usable = [b for b, build in enumerate(builds) if compatible(build, assignment)]
         roots.append((f"client:{i}", usable or [len(builds)]))
-    result = encoding["solve"](packages, measure=True)
+    result = encoding.solve(packages, measure=True)
     if result["status"] != "sat":
         raise RuntimeError("PubGrub rejected the optimizer's assignment")
     stats.update(

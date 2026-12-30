@@ -26,35 +26,77 @@ Experimental solver selection
 -----------------------------
 
 ``concretizer:solver`` defaults to ``clingo``. In a Linux source checkout,
-``maxsat`` enables an experimental backend for fresh solves with the builtin
-repository. Build its optional Rust worker from the checkout root:
+``maxsat`` enables an experimental backend for the builtin repository
+with Python 3.9 or newer. Build its optional Rust worker from the checkout
+root with Cargo and a C++ compiler:
 
 .. code-block:: console
 
-   $ cargo build --locked --release --features maxsat --manifest-path share/spack/qa/pubgrub/Cargo.toml
+   $ cargo build --locked --release --manifest-path lib/spack/spack/solver/maxsat/worker/Cargo.toml
+   $ spack -d -c concretizer:solver:maxsat spec zlib-ng
    $ spack -d -c concretizer:solver:maxsat spec --fresh zlib-ng
-   $ spack -d -c concretizer:solver:maxsat concretize --fresh
+   $ spack -d -c concretizer:solver:maxsat concretize
 
-The last command requires an active environment. To opt in for an environment,
+For a deployment without the Cargo build tree, install the worker under
+the Spack prefix before deployment:
+
+.. code-block:: console
+
+   $ cargo install --locked --path lib/spack/spack/solver/maxsat/worker --root opt/maxsat
+
+Spack looks for the release build first, then ``opt/maxsat/bin/spack-maxsat``
+under its own prefix. No ``PATH`` change is needed. Rebuild or reinstall
+after an incompatible worker protocol change.
+
+The ``concretize`` command requires an active environment. To opt in for an environment,
 set the following under ``spack:`` in its manifest:
 
 .. code-block:: yaml
 
    concretizer:
      solver: maxsat
-     reuse: false
      unify: true
 
-Selecting MaxSAT does not turn off reuse. With the default ``reuse: true``,
-Spack still uses clingo. Test dependencies, partial unification, already
-concrete inputs, package requirements, splicing and solver timeouts also
-use clingo. A missing worker, unsupported metadata or a negative result from
-the restricted search causes a retry with clingo. Use ``-d`` to see which
-backend answered an ordinary solve.
+Selecting MaxSAT leaves ``reuse`` unchanged. The backend uses Spack's
+configured sources and filters for installed packages, build caches,
+environments and externals. It can retain concrete roots when adding specs
+to a unified environment. ``--fresh`` disables ordinary artifact reuse;
+it does not discard existing lockfile pins or configured externals.
 
-The experimental backend returns concrete specs but may choose different
-versions, compilers or dependency graphs. It does not certify global
-optimality or populate clingo's concretization cache. Keep clingo available.
+With ``unify: when_possible``, MaxSAT maximizes the number of roots solved
+in each round within its candidate domains. A later round can reuse earlier
+results. If any round needs clingo, Spack retries the original request
+before publishing any results. Direct compiler constraints such as
+``zlib-ng %gcc@12`` and ``zlib-ng %llvm@18`` can be solved in separate
+rounds. If a conditional dependency between roots can force a conflicting
+variant on another root, Spack may use clingo to resolve the choice.
+
+MaxSAT handles ``require`` (including ordered ``one_of`` and ``any_of``)
+and ``conflict`` rules on versions and Boolean variants, including local
+``when`` conditions and applicable ``packages:all`` defaults. For ordinary
+virtual dependencies it can require a single named provider, such as
+``zlib-api: {require: zlib}``. MPI also supports an ordered list of
+provider alternatives. Compiler virtual policies, conditional provider
+requirements, test dependencies and splicing still use clingo.
+
+A positive ``timeout`` with
+``error_on_timeout: true`` limits each native search, including its
+refinements. Expiration stops concretization without retrying. Requests
+for a best-effort answer on timeout use clingo from the outset.
+
+A missing worker, unsupported metadata or a negative result from the
+restricted search causes a retry
+with clingo. For unified solves, MaxSAT can diagnose disjoint versions or
+opposite Boolean requirements along mandatory link/run dependencies. For example,
+``hdf5~mpi netcdf-c+mpi`` conflicts when NetCDF-C must be built from source.
+Use ``-d`` to see which backend answered an ordinary solve.
+
+The experimental backend may choose different versions, compilers or
+dependency graphs. **Any variant value that differs from clingo is a
+release-blocking regression**, including on dependencies and reused specs.
+Spack does not routinely run both solvers to check this. MaxSAT does not
+certify global optimality or populate clingo's concretization cache.
+Keep clingo available.
 
 
 Completion of external nodes

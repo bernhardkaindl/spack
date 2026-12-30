@@ -5,8 +5,15 @@ The aim is to shorten the time users wait for a concrete Spack environment
 or an explanation of why no valid environment exists. A replacement must
 preserve Spack's policies, produce usable concrete dependency graphs and
 match or beat clingo on small requests as well as substantially improve
-expensive solves. The prototype is a QA experiment, not a selectable
-production backend. Spack still uses clingo.
+expensive solves. MaxSAT is an opt-in experiment for Linux source checkouts.
+Clingo remains the default and handles requests outside the supported subset.
+
+**Release blocker:** Any variant value that differs from clingo for the
+same inputs, configuration and reuse inventory is a bug and a regression.
+This includes enabling or disabling a feature, selecting different
+single or multiple values, and adding or losing a variant. It applies
+to roots and dependencies, fresh or reused. Matching the recipe default,
+solving faster or building fewer packages does not excuse a mismatch.
 
 How it works
 ------------
@@ -71,9 +78,18 @@ eight workers. Both comparisons checked ordered hashes, typed dependency
 edges and reuse decisions. These measurements are not predictions for
 other machines, inventories or configurations.
 
-The experiment lives under ``share/spack/qa/pubgrub``. Build the Rust
-worker with ``cargo build --release --features maxsat`` there. From the
-Spack root, run ``bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat``.
+On the 101-root JupyterLab partial solve, native MaxSAT returned
+``chai~mpi`` where clingo returned ``chai+mpi``. This is a regression
+even though Chai defaults to ``~mpi``. Spack now routes this ambiguous
+case to clingo before native optimization. All 101 root hashes matched
+in the guarded run. This is fallback, not native parity or a speedup.
+The native regression test separately checks every corresponding node
+in a control with explicit variant requests.
+
+See :ref:`concretizer-options` to build and enable the worker in
+``lib/spack/spack/solver/maxsat/worker``. The QA drivers remain separate.
+From the Spack root, run
+``bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat``.
 See ``lib/spack/docs/design/pubgrub-solver.md`` for reproduction commands,
 the configuration matrix and remaining gaps, including compiler mixing,
-arbitrary external and reuse sources, splicing, caching and deadlines.
+cross-OS reuse, splicing, caching and best-effort timeouts.

@@ -10,17 +10,15 @@ import gc
 import itertools
 import json
 import multiprocessing
-import pathlib
 import resource
-import runpy
 import statistics
 import sys
 import time
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import spack.solver.compat as compat
+from spack.solver.maxsat import encoding
 
-encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
 PRIORITIES = ("fresh", "duplicates", "preference")
 STRATEGIES = ("binary", "factored", "ordered")
 SAT_STRATEGIES = ("maxsat", "maxsat-factored")
@@ -249,9 +247,7 @@ def solve_fixture(problem, strategy, worker=None):
         if condition:
             active = f"active:{i}"
             roots.append((active, [0, 1]))
-            packages[active] = encoding["guard"](
-                packages, [("lib", [condition])], [(client, [0, 1])]
-            )
+            packages[active] = encoding.guard(packages, [("lib", [condition])], [(client, [0, 1])])
         else:
             roots.append((client, [0, 1]))
         build = [(guard, list(range(len(predicates) + 1)))]
@@ -269,7 +265,7 @@ def solve_fixture(problem, strategy, worker=None):
             for slot in range(problem.slots)
             for mode, allowed in enumerate(([1], list(versions[1:])))
         ]
-        packages[guard] = encoding["guard"](
+        packages[guard] = encoding.guard(
             packages,
             predicates,
             [(pick, [2 * s + 1 for s in range(problem.slots)])],
@@ -281,7 +277,7 @@ def solve_fixture(problem, strategy, worker=None):
     if strategy.startswith("maxsat"):
         if strategy == "maxsat-warm" and worker is None:
             raise ValueError("maxsat-warm requires a persistent worker")
-        result = encoding["maxsat"](
+        result = encoding.maxsat(
             packages,
             objectives,
             first_limit=cap,
@@ -291,7 +287,7 @@ def solve_fixture(problem, strategy, worker=None):
             worker=worker if strategy == "maxsat-warm" else None,
         )
     else:
-        result = encoding["minimize"](
+        result = encoding.minimize(
             packages, objectives, first_limit=cap, trace=trace, ordered=strategy == "ordered"
         )
     stats = {"fresh_floor": floor, "trace": trace}
@@ -513,7 +509,7 @@ def main():
     if args.sizes and min(args.sizes) < 2:
         parser.error("each scale needs at least two clients")
     compat.clingo()
-    session = encoding["maxsat_worker"]() if args.persistent else contextlib.nullcontext()
+    session = encoding.maxsat_worker() if args.persistent else contextlib.nullcontext()
     with session as worker:
         benchmark(args, worker)
 

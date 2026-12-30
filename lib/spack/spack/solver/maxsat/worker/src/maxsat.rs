@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-//! Incremental, core-guided optimization of the same offline DAGs as PubGrub.
+//! Incremental, core-guided optimization of Spack candidate graphs.
 
 use super::{peak_rss_kib, Candidate, Fixture};
 use cadical::Solver;
@@ -15,9 +15,19 @@ use std::time::Instant;
 // Priority, priced domain, non-default candidates, and imposing selections.
 type VariantPrice = (usize, String, Vec<u32>, Vec<(String, u32)>, u64);
 
+const PROTOCOL: u32 = 1;
+
+#[test]
+fn reject_incompatible_protocol_before_solving() {
+    let frame = br#"{"protocol":0,"fixture":{"packages":{}},"objectives":[[]]}"#;
+    let error = Request::parse(frame).err().expect("accepted protocol 0");
+    assert!(error.to_string().contains("unsupported MaxSAT protocol"));
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    protocol: u32,
     fixture: Fixture,
     objectives: Vec<Vec<(String, u32, u64)>>,
     // Two price-only projections of a domain, conditioned on any input being solved.
@@ -35,6 +45,14 @@ struct Request {
 }
 
 impl Request {
+    fn parse(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+        let request: Self = serde_json::from_slice(bytes)?;
+        if request.protocol != PROTOCOL {
+            return Err(format!("unsupported MaxSAT protocol {}", request.protocol).into());
+        }
+        Ok(request)
+    }
+
     fn accumulate(mut self, previous: Option<Self>) -> Result<Self, String> {
         let Some(sizes) = self.new_domains.take() else {
             return Ok(self);
@@ -598,6 +616,7 @@ fn solve(
     let mut domains = optimizer.encode(&request.fixture);
     let setup = start.elapsed();
     let mut result = optimizer.optimize(request, &mut domains, history)?;
+    result["protocol"] = json!(PROTOCOL);
     result["optimize_s"] = json!((start.elapsed() - setup).as_secs_f64());
     result["encode_s"] = json!(setup.as_secs_f64());
     result["sat_calls"] = json!(optimizer.solves);
@@ -620,7 +639,7 @@ pub(super) fn run(stream: bool) -> Result<(), Box<dyn std::error::Error>> {
         let mut history = History::new();
         let mut output = io::stdout().lock();
         while input.read_until(b'\n', &mut bytes)? != 0 {
-            let frame: Request = serde_json::from_slice(&bytes)?;
+            let frame = Request::parse(&bytes)?;
             let live = frame.new_domains.is_some();
             // A full declaration including root starts a new domain epoch.
             if frame
@@ -642,7 +661,7 @@ pub(super) fn run(stream: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         input.read_to_end(&mut bytes)?;
-        let request: Request = serde_json::from_slice(&bytes)?;
+        let request = Request::parse(&bytes)?;
         if request.new_domains.is_some() {
             return Err("live deltas require --maxsat-stream".into());
         }

@@ -236,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "maxsat")]
         return maxsat::run(mode.as_deref() == Some("--maxsat-stream"));
         #[cfg(not(feature = "maxsat"))]
-        return Err("rebuild the QA worker with --features maxsat".into());
+        return Err("rebuild spack-maxsat with --features maxsat".into());
     }
     let start = Instant::now();
     let mut read = Duration::ZERO;

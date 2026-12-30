@@ -1,0 +1,3232 @@
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
+#
+# SPDX-License-Identifier: (Apache-2.0 OR MIT)
+
+"""Resolve bounded Spack recipe and reuse domains with the native worker."""
+
+import contextlib
+import copy
+import itertools
+import json
+import subprocess
+import time
+from collections import deque
+from typing import Dict, List, NamedTuple, Tuple
+
+import graphlib
+
+import spack.vendor.archspec.cpu
+
+import spack.compilers.config
+import spack.compilers.libraries as libraries
+import spack.context
+import spack.deprecation
+import spack.deptypes as dt
+import spack.externals
+import spack.package_base
+import spack.package_prefs
+import spack.repo
+import spack.spec
+import spack.traverse
+import spack.variant
+import spack.version
+from spack.spec import Spec
+
+from . import encoding
+
+MPI = "virtual:mpi"
+LANGUAGES = ("c", "cxx")
+CLANG = "builtin.llvm:compiler"
+BUILTIN_PROVIDERS = {"c": "gcc", "cxx": "gcc", "libc": "glibc", "iconv": "libiconv"}
+LIMIT = 4096
+
+
+def local_reuse(reuse, factory):
+    if isinstance(reuse, dict) and "from" in reuse:
+        return reuse
+    if reuse is False:
+        return False
+    if reuse is not True and reuse != "dependencies":
+        raise ValueError(f"unknown local reuse mode: {reuse}")
+    return {"roots": reuse is True, "from": [] if factory else [{"type": "local"}]}
+
+
+class Unsupported(Exception):
+    """The prototype cannot represent this problem, not evidence of a conflict."""
+
+
+class Rule(NamedTuple):
+    spec: Spec
+    flags: dt.DepFlag
+    origin: str
+    guards: tuple = ()
+
+
+def propagated_values(pkg, name, values, node=None):
+    if not pkg.has_variant(name):
+        return ()
+    for when, definition in pkg.variant_definitions(name):
+        if node is not None and not node.satisfies(when, deps=False):
+            continue
+        possible = definition.possible_values(when=node)
+        accepted = tuple(
+            v
+            for v in values
+            if (v in possible if possible is not None else definition.single_value_validator(v))
+        )
+        if accepted:
+            if not definition.multi and len(accepted) > 1:
+                raise Unsupported(f"{pkg.name}: multiple propagated values for {name}")
+            return accepted
+    return ()
+
+
+def local(spec):
+    if (
+        spec.edges_to_dependencies()
+        or spec.propagated_variants
+        or spec.compiler_flags
+        or spec.abstract_hash
+        or any(isinstance(v, spack.version.GitVersion) for v in spec.versions)
+    ):
+        raise Unsupported(f"not a node-local constraint: {spec}")
+    return spec
+
+
+def fresh_node(pkg, version, target=None):
+    spec = Spec(pkg.fullname)
+    spec.versions = spack.version.VersionList([version])
+    spec.architecture = spack.spec.ArchSpec.default_arch()
+    if target is not None:
+        spec.architecture.target = target
+    for flag in spack.spec.FlagMap.valid_compiler_flags():
+        spec.compiler_flags[flag] = []
+    return spec
+
+
+def candidates(pkg, versions=None):
+    # Both grouped Fortran capabilities bind to the same runtime key.
+    grouped = pkg.provided_together and pkg.fullname != "builtin.gcc-runtime"
+    if pkg.requirements or pkg.extendees or pkg.splice_specs or grouped:
+        raise Unsupported(f"{pkg.fullname}: requirements, extensions, splices or grouped provides")
+    if versions is None:
+        versions = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)
+    if not versions or any(v.isdevelop() or pkg.needs_commit(v) for v in versions):
+        raise Unsupported(f"{pkg.fullname}: expected declared release versions")
+    count = len(versions)
+    if count > LIMIT:
+        raise Unsupported(f"{pkg.fullname}: {count} versions exceed budget {LIMIT}")
+    axes = []
+    for name in pkg.variant_names():
+        definitions = pkg.variant_definitions(name)
+        when, variant = definitions[0]
+        if (
+            len(definitions) != 1
+            or str(when)
+            or variant.sticky
+            or variant.group_validator
+            or not variant.values
+            or not all(isinstance(v, (bool, str)) for v in variant.values)
+            or (variant.multi and (name != "libs" or set(variant.values) != {"shared", "static"}))
+            or not set(variant.make_default().values).issubset(variant.values)
+        ):
+            raise Unsupported(f"{pkg.fullname}: unsupported variant {name}")
+        count *= len(variant.values) + int(variant.multi)
+        if count > LIMIT:
+            raise Unsupported(f"{pkg.fullname}: at least {count} candidates exceed budget {LIMIT}")
+        choices = [variant.make_variant(v) for v in variant.values]
+        if variant.multi:
+            choices.append(variant.make_variant(*variant.values))
+        default = variant.make_default().values
+        for choice in choices:
+            choice.concrete = True
+        axes.append(sorted(choices, key=lambda v: v.values != default))
+    for condition in pkg.provided:
+        local(condition)
+    domain = []
+    for version in versions:
+        for values in itertools.product(*axes):
+            spec = fresh_node(pkg, version)
+            for value in values:
+                spec.variants.set(value.copy())
+            domain.append(spec)
+    return domain
+
+
+def label(spec):
+    return spec.format("{name}{@version}{variants}")
+
+
+def active_conflicts(pkg, spec, compiled, recipes=None):
+    """Reduce a conflict to a local rejection or an exclusion on the shared compiler."""
+    for when, conflicts in pkg.conflicts.items():
+        for constraint, message in conflicts:
+            if recipes and any(
+                not compiled
+                or edge.spec.name not in ("gcc", "llvm")
+                or pred != Spec(f"%{edge.spec}")
+                for pred in (when, constraint)
+                for edge in pred.edges_to_dependencies()
+            ):
+                continue
+            compiler = None
+            for predicate in (when, constraint):
+                edges = predicate.edges_to_dependencies()
+                if edges:
+                    dep = edges[0].spec
+                    if (
+                        not compiled
+                        or compiler is not None
+                        or dep.name not in ("gcc", "llvm", "nvhpc")
+                        or predicate != Spec(f"%{dep}")
+                    ):
+                        raise Unsupported(f"{pkg.fullname}: non-local conflict {predicate}")
+                    compiler = local(dep)
+                elif predicate.name and predicate.name != spec.name:
+                    if recipes:
+                        break
+                    raise Unsupported(f"{pkg.fullname}: non-local conflict {predicate}")
+                elif not spec.satisfies(local(predicate)):
+                    break
+            else:
+                if recipes:
+                    recipes.alternatives(pkg, when, constraint)
+                reason = f"{label(spec)} conflicts({constraint}) when {str(when) or 'always'}"
+                yield compiler, message or reason, when, constraint
+
+
+def fixed_c_edges(template):
+    if template is None:
+        return []
+    expected = {
+        "gcc": (dt.BUILD, ("c",)),
+        "compiler-wrapper": (dt.BUILD, ()),
+        "gcc-runtime": (dt.LINK, ()),
+        "glibc": (dt.LINK, ("libc",)),
+    }
+    edges = template.edges_to_dependencies()
+    if (
+        not template.concrete
+        or template.fullname != "builtin_mock.mpich2"
+        or template.architecture != spack.spec.ArchSpec.default_arch()
+        or len(edges) != len(expected)
+        or {e.spec.name: (e.depflag, e.virtuals) for e in edges} != expected
+        or not template["gcc"].satisfies("c")
+        or not template["gcc"].external
+        or not template["glibc"].external
+        or template["gcc"].version != template["gcc-runtime"].version
+    ):
+        raise Unsupported("expected a host mock mpich2 snapshot with external GCC and glibc")
+    return template.copy().edges_to_dependencies()
+
+
+def compiler_version_ranks(compilers):
+    """Honor configured version ranges, then prefer newer host releases."""
+    versions = sorted({s.version for s in compilers}, reverse=True)
+    preferences = spack.context.default().config.get(f"packages:{compilers[0].name}:version", [])
+    ordered = []
+    for preference in preferences:
+        constraint = spack.version.ver(str(preference))
+        ordered.extend(v for v in versions if v.satisfies(constraint))
+    return {v: i for i, v in enumerate(dict.fromkeys(ordered + versions))}
+
+
+class GccRuntime:
+    """Recognize the GCC recipe's runtime rules for a single shared compiler."""
+
+    def __init__(self, compiler, repo):
+        self.version = compiler.version
+        self.languages = set()
+        self.fortran = {}
+        self.runtime = None
+        self.guard = f"%[deptypes=build] gcc@={self.version}"
+        repo.get_pkg_class(compiler.fullname).runtime_constraints(spec=compiler, pkg=self)
+        if self.runtime is None or self.languages != set(LANGUAGES):
+            raise Unsupported(f"incomplete GCC runtime declarations for {compiler}")
+
+    def __call__(self, package):
+        self.package = package
+        return self
+
+    def depends_on(self, dependency, *, when, type, description):
+        for language in (*LANGUAGES, "fortran"):
+            if when != f"%[deptypes=build virtuals={language}] gcc@={self.version}":
+                continue
+            if language == "fortran" and self.package == "*" and type == "link":
+                spec = Spec(dependency)
+                self.fortran[spec.name] = spec
+                return
+            if (
+                self.package == "*"
+                and type == "link"
+                and dependency == f"gcc-runtime@{self.version}:"
+            ):
+                self.languages.add(language)
+                return
+        raise Unsupported(f"unmodeled GCC runtime dependency: {description}")
+
+    def requires(self, impose, *, when):
+        if self.package != "gcc-runtime" or when != self.guard or impose != f"@={self.version}":
+            raise Unsupported(f"unmodeled GCC runtime requirement: {impose} when {when}")
+        self.runtime = Spec(f"{self.package}{impose}")
+
+    def propagate(self, constraint, *, when):
+        # Every build uses the same GCC key, so the link/run upper bound holds by equality.
+        if self.package != "*" or when != self.guard or constraint != f"gcc@:{self.version}":
+            raise Unsupported(f"unmodeled GCC propagation: {constraint} when {when}")
+
+
+def host_toolchain(repo):
+    context = spack.context.default()
+    arch = spack.spec.ArchSpec.default_arch()
+    if arch.platform != "linux":
+        raise Unsupported("expected a Linux host with external GCC and glibc")
+    cache = libraries.FileCompilerCache(context.misc_cache)
+    compilers = {"builtin.gcc": {}, "builtin.llvm": {}}
+    libcs = {}
+    for compiler in spack.compilers.config.compilers_for_arch(
+        arch, config=context.config, repo=repo
+    ):
+        if (
+            compiler.fullname not in compilers
+            or compiler.architecture.os != arch.os
+            or not compiler.external
+            or not compiler.satisfies("c")
+            or compiler.edges_to_dependencies()
+            or compiler.extra_attributes.get("flags")
+        ):
+            continue
+        detector = libraries.CompilerPropertyDetector(compiler, repo=repo, cache=cache)
+        if detector.compiler_verbose_output() is None:
+            continue
+        libc = detector.default_libc()
+        if not libc or libc.name != "glibc" or not libc.external_path:
+            continue
+        external = spack.externals.external_spec(
+            {"spec": str(libc), "prefix": libc.external_path}, repo=repo
+        )
+        libcs[external.dag_hash()] = external
+        compilers[compiler.fullname][compiler.dag_hash()] = compiler
+    if (
+        not any(compilers.values())
+        or any(len(v) > LIMIT for v in compilers.values())
+        or len(libcs) != 1
+    ):
+        raise Unsupported("expected configured host GCC or LLVM externals targeting one glibc")
+    result = {
+        CLANG if k == "builtin.llvm" else k: list(v.values()) for k, v in compilers.items() if v
+    }
+    result["builtin.glibc"] = list(libcs.values())
+    return result
+
+
+class DomainChanged(Exception):
+    """A newly requested variant needs new IDs and a fresh search."""
+
+
+class RecipeCache:
+    """Root-independent facts for one request with fixed config, repo and providers."""
+
+    def __init__(self):
+        self.versions = {}
+        self.externals = {}
+        self.selector = None
+        self.nonbuildable = set()
+        self.package_rules = {}
+        self.default_rules = None
+        self.virtual_providers = {}
+        self.compiler_targets = {}
+        self.version_filter = {}
+        self.target_first = False
+
+    def read_package_rules(self, context):
+        from spack.solver.requirements import RequirementParser
+
+        entries = {
+            name: entry
+            for name, entry in context.config.get("packages", {}).items()
+            if entry.get("require") or entry.get("conflict")
+        }
+        if not entries:
+            return
+        parser = RequirementParser(configuration=context.config, repo=context.repo)
+        if "all" in entries:
+            self.default_rules = parser
+        for name, entry in entries.items():
+            if name == "all":
+                continue
+            if context.repo.is_virtual_safe(name):
+                if (
+                    name in (*LANGUAGES, "fortran", "libc", "fortran-rt", "libgfortran")
+                    or entry.get("conflict")
+                    or entry.get("prefer")
+                ):
+                    raise Unsupported(f"unsupported virtual policy for {name}")
+                rules = parser.rules_from_virtual(name)
+                eligible = {s.name for s in context.repo.providers_for(name)}
+                if (
+                    len(rules) != 1
+                    or str(rules[0].condition)
+                    or any(
+                        spec.name not in eligible or spec != Spec(spec.name)
+                        for spec in rules[0].requirements
+                    )
+                ):
+                    raise Unsupported(f"expected an unconditional list of {name} providers")
+                providers = [s.name for s in rules[0].requirements]
+                if not providers or len(set(providers)) != len(providers):
+                    raise Unsupported(f"empty or repeated {name} provider")
+                if name != "mpi" and len(providers) != 1:
+                    raise Unsupported(f"multiple providers for {name}")
+                self.virtual_providers[name] = providers
+                continue
+            if not context.repo.exists(name) or context.repo.get_pkg_class(name).name != name:
+                raise Unsupported(f"unknown or qualified package policy for {name}")
+            self.load_rules(parser, context.repo.get_pkg_class(name))
+
+    def load_rules(self, parser, pkg):
+        from spack.solver.requirements import RequirementKind
+
+        rules = parser.rules_from_require(pkg) + parser.rules_from_conflict(pkg)
+        self.package_rules[pkg.name] = []
+        for rule in rules:
+            predicates = (rule.condition, *rule.requirements)
+            if rule.kind == RequirementKind.DEFAULT and any(
+                not pkg.has_variant(name) for spec in predicates for name in spec.variants
+            ):
+                continue
+            for spec in predicates:
+                if local(spec).name or spec.architecture:
+                    raise Unsupported(f"non-local package policy for {pkg.name}: {spec}")
+                for variant, value in spec.variants.items():
+                    if (
+                        not pkg.has_variant(variant)
+                        or value.values not in ((True,), (False,))
+                        or any(
+                            definition.variant_type != spack.variant.VariantType.BOOL
+                            for _, definition in pkg.variant_definitions(variant)
+                        )
+                    ):
+                        raise Unsupported(f"unsupported package policy for {pkg.name}: {spec}")
+            self.package_rules[pkg.name].append(rule)
+
+    def policy_cost(self, spec):
+        """Clingo charges the first matching member of each active group."""
+        cost = 0
+        for rule in self.package_rules.get(spec.name, ()):
+            if spec.satisfies(rule.condition):
+                matches = [i for i, s in enumerate(rule.requirements) if spec.satisfies(s)]
+                if not matches or (rule.policy == "one_of" and len(matches) != 1):
+                    return None
+                cost += matches[0]
+        return cost
+
+
+class RecipeDomains:
+    """Declared versions and demand-driven variant choices, shared across refinements."""
+
+    def __init__(self, roots, providers, repo, cache):
+        from spack.solver.input_analysis import NoStaticAnalysis
+
+        config = spack.context.default().config
+        analysis = NoStaticAnalysis(configuration=config, repo=repo)
+        targets = analysis.candidate_targets()
+        if not targets:
+            raise Unsupported("no configured target candidates")
+        if not config.get("concretizer:targets:host_compatible"):
+            for root in roots:
+                if not root.architecture or not root.architecture.target_concrete:
+                    continue
+                requested = spack.vendor.archspec.cpu.TARGETS.get(str(root.target))
+                if not requested or requested.family != targets[0].family or requested in targets:
+                    continue
+                targets.append(requested)
+                targets.extend(t for t in requested.ancestors if t not in targets)
+        preference = spack.package_prefs.target_sort_key(config)
+        targets.sort(key=lambda t: preference(Spec(f"target={t}")))
+        self.target_rank = {t: i for i, t in enumerate(targets)}
+        # Materialize only the preferred target and alternatives demanded by inputs.
+        self.targets = targets[:1]
+        self.full_targets = False
+        self.sparse = False
+        self.requested_targets = {}
+        for root in roots:
+            if not root.architecture or not root.architecture.target:
+                continue
+            constraint = Spec(f"target={root.architecture.target}")
+            matches = [t for t in targets if Spec(f"target={t}").satisfies(constraint)]
+            if not matches:
+                raise Unsupported(f"outside configured target domain: {root}")
+            if matches[0] not in self.targets:
+                self.targets.append(matches[0])
+            self.requested_targets.setdefault(root.name, set()).add(matches[0])
+        self.repo = repo
+        self.roots = roots
+        self.by_name: Dict[str, list] = {}
+        for root in roots:
+            self.by_name.setdefault(root.name, []).append(root)
+        self.providers = providers
+        self.guards = {}
+        self.axes: Dict[str, Dict[str, list]] = {}
+        self.cached = {}
+        self.preferred = {}
+        self.definitions = {}
+        self.releases = cache.versions
+        self.version_filter = cache.version_filter
+        self.package_rules = cache.package_rules
+        self.family_choices = {}
+        self.families = {}
+        self.checked_roots = False
+        self.costs = {}
+        self.changed_variants = {}
+        self.optional_guards = {}
+        self.matches_cache = {}
+        self.rules_cache = {}
+        self.cross_conflicts = {}
+        self.checked_builds = False
+        self.policy = spack.deprecation.Policy.from_config(
+            spack.context.default().config, repo=repo
+        )
+
+    def permanent_deprecations(self, pkg):
+        for when, entries in pkg.deprecations.items():
+            if when.edges_to_dependencies():
+                continue
+            for entry in entries:
+                refused = self.policy.refused(pkg.name, entry)
+                if refused is not None and not spack.deprecation.can_be_fixed(refused.labels):
+                    yield when, refused.labels
+
+    def release_bounds(self, request):
+        """Overapproximate the request without assuming any optional variant defaults."""
+        if request.name in self.providers or not self.repo.exists(request.fullname):
+            return None
+        pkg = self.repo.get_pkg_class(request.fullname)
+        if pkg.fullname in ("builtin.gcc", "builtin.glibc") or not pkg.versions:
+            return None
+        possible = Spec(pkg.fullname)
+        if pkg.has_variant("build_system"):
+            definitions = pkg.variant_definitions("build_system")
+            if len(definitions) == 1:
+                when, variant = definitions[0]
+                if not str(when) and variant.values and len(variant.values) == 1:
+                    possible.variants.set(variant.make_default())
+        rejected = {}
+        allowed = []
+        deprecations = list(self.permanent_deprecations(pkg))
+        for version in pkg.versions:
+            if version not in request.versions:
+                continue
+            possible.versions = spack.version.VersionList([version])
+            for when, labels in deprecations:
+                if possible.satisfies(when):
+                    rejected[str(version)] = list(labels)
+            if str(version) not in rejected:
+                allowed.append(version)
+        possible.versions = spack.version.VersionList(allowed)
+        return pkg, possible, allowed, rejected
+
+    def forced_return(self, pkg, release):
+        """A necessary dependency that always requires this package closes a one-slot cycle."""
+        for when, deps in pkg.dependencies.items():
+            if not release.satisfies(when):
+                continue
+            for dep in deps.values():
+                if not dep.depflag & ~dt.TEST:
+                    continue
+                bounds = self.release_bounds(dep.spec)
+                if not bounds or not bounds[2]:
+                    continue
+                child, possible, _, _ = bounds
+                for guard, children in child.dependencies.items():
+                    back = children.get(pkg.name)
+                    if back and back.depflag & ~dt.TEST and possible.satisfies(guard):
+                        return f"{release} -> {dep.spec} -> {back.spec}"
+        return None
+
+    def exhausted_sibling(self, sibling, constraint):
+        target = self.release_bounds(sibling)
+        if not target:
+            return None
+        child, release, candidates, deprecated = target
+        excluded, cycles = [], []
+        for version in candidates:
+            release.versions = spack.version.VersionList([version])
+            if release.satisfies(constraint):
+                excluded.append(str(version))
+                continue
+            cycle = self.forced_return(child, release)
+            if not cycle:
+                return None
+            cycles.append(cycle)
+        return {
+            "sibling": str(sibling),
+            "conflict": str(constraint),
+            "excluded": excluded,
+            "deprecated": deprecated,
+            "cycles": cycles,
+        }
+
+    def sibling_exclusions(self, builds):
+        for tool in builds:
+            if tool.name in self.providers or not self.repo.exists(tool.fullname):
+                continue
+            source = self.repo.get_pkg_class(tool.fullname)
+            if source.fullname in ("builtin.gcc", "builtin.glibc"):
+                continue
+            for when, conflicts in source.conflicts.items():
+                if not tool.satisfies(when):
+                    continue
+                for constraint, _ in conflicts:
+                    for sibling in builds:
+                        if sibling.name == constraint.name and sibling.name != tool.name:
+                            yield tool, when, sibling, constraint
+
+    def build_conflict(self):
+        """Propagate mandatory sibling exclusions before optimizing individual releases."""
+        if self.checked_builds:
+            return None
+        self.checked_builds = True
+        for i, root in enumerate(self.roots):
+            bounds = self.release_bounds(root)
+            if not bounds or not bounds[2]:
+                continue
+            pkg, possible, versions, _ = bounds
+            builds = [
+                dep.spec
+                for when, deps in pkg.dependencies.items()
+                if possible.satisfies(when)
+                for dep in deps.values()
+                if dep.depflag & dt.BUILD
+            ]
+            if len(builds) < 2:
+                continue
+            for tool, when, sibling, constraint in self.sibling_exclusions(builds):
+                proof = self.exhausted_sibling(sibling, constraint)
+                if proof:
+                    return {
+                        "root": i,
+                        "releases": [str(v) for v in versions],
+                        "tool": str(tool),
+                        "when": str(when),
+                        **proof,
+                    }
+        return None
+
+    def request(self, pkg, request):
+        key = pkg.fullname
+        axes = self.axes.setdefault(key, {})
+        changed = False
+        for name, value in request.variants.items():
+            if not pkg.has_variant(name):
+                raise Unsupported(f"{key}: unknown variant {name}")
+            definitions = pkg.variant_definitions(name)
+            if all(v.make_default().satisfies(value) for _, v in definitions):
+                continue
+            values = axes.setdefault(name, [])
+            if value.values not in values:
+                values.append(value.values)
+                changed = True
+        if changed and key in self.cached:
+            del self.cached[key]
+            self.matches_cache.pop(key, None)
+            self.rules_cache.pop(key, None)
+            raise DomainChanged(key)
+
+    def alternatives(self, pkg, *predicates):
+        for predicate in predicates:
+            for name, value in predicate.variants.items():
+                if len(value.values) == 1 and isinstance(value.values[0], bool):
+                    self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
+
+    def competing_edges(self, packages, domains, *, partial):
+        """Two default roots can require incompatible ranges of a third package."""
+        if self.checked_roots:
+            return
+        incoming: Dict[str, list] = {}
+        alternatives = []
+        preferred_roots = {}
+        for root in self.roots:
+            if self.repo.is_virtual_safe(root.fullname):
+                continue
+            key = self.repo.get_pkg_class(root.fullname).fullname
+            if key in self.cached:
+                preferred = next((s for s in domains[key] if s.satisfies(root)), None)
+                if preferred is not None:
+                    preferred_roots[root.name] = (packages[key], preferred)
+        for pkg, preferred in preferred_roots.values():
+            for when, deps in pkg.dependencies.items():
+                if when.edges_to_dependencies() or not preferred.satisfies(when):
+                    continue
+                for dep in deps.values():
+                    if dep.depflag & (dt.LINK | dt.RUN):
+                        incoming.setdefault(dep.spec.name, []).append((pkg, when, dep.spec))
+                        target = preferred_roots.get(dep.spec.name)
+                        if target and not target[1].versions.satisfies(dep.spec.versions):
+                            alternatives.append((pkg, when))
+                        elif target and dep.spec.variants and not target[1].satisfies(dep.spec):
+                            # A guarded dependency may force extra non-default variants
+                            # on another root, changing coverage or reuse preferences.
+                            imposed = target[1].copy()
+                            imposed.variants.update(dep.spec.variants)
+                            if any(
+                                imposed.satisfies(trigger) and imposed.satisfies(constraint)
+                                for trigger, conflicts in target[0].conflicts.items()
+                                for constraint, _ in conflicts
+                                if not trigger.edges_to_dependencies()
+                                and not constraint.edges_to_dependencies()
+                            ):
+                                # In partial solves the cost of changing this guard can
+                                # tie the cost of changing the other root. Clingo can
+                                # resolve that tie differently as unrelated inputs change.
+                                if partial and any(
+                                    name not in root.variants
+                                    for root in self.by_name[pkg.name]
+                                    for name in when.variants
+                                ):
+                                    raise Unsupported(
+                                        f"ambiguous partial variant choice: {pkg.name} "
+                                        f"when {when} imposes {dep.spec}"
+                                    )
+                                self.optional_guards.setdefault(pkg.fullname, set()).add(when)
+                                alternatives.append((pkg, when))
+        for entries in incoming.values():
+            for (p, w, a), (q, v, b) in itertools.combinations(entries, 2):
+                if p != q and not a.intersects(b):
+                    alternatives.extend(((p, w), (q, v)))
+        changed = False
+        for pkg, predicate in alternatives:
+            try:
+                self.alternatives(pkg, predicate)
+            except DomainChanged:
+                changed = True
+        if changed:
+            raise DomainChanged
+        self.checked_roots = True
+
+    def versions(self, pkg):
+        if pkg.fullname not in self.releases:
+            versions = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)
+            if not versions:
+                raise Unsupported(f"{pkg.fullname}: no declared versions")
+            self.releases[pkg.fullname] = tuple(versions)
+        return self.releases[pkg.fullname]
+
+    @staticmethod
+    def variant_costs(spec, active):
+        for name, definition in active.items():
+            if name not in spec.variants:
+                continue
+            values = spec.variants[name].values
+            defaults = definition.make_default().values
+            if values == defaults:
+                continue
+            if definition.multi:
+                for value in defaults:
+                    if value not in values:
+                        yield (name, value), 1, True
+            order = list(defaults)
+            if not definition.values_defined_by_validator():
+                order.extend(v for v in definition.values or () if v not in defaults)
+            for value in values:
+                if value not in defaults:
+                    weight = order.index(value) + 1 if value in order else 100
+                    yield (name, value), weight, False
+
+    def candidate_cost(self, pkg, spec):
+        versions = self.versions(pkg)
+        rank = versions.index(spec.version) if spec.version in versions else len(versions)
+        active = {}
+        for when, definitions in self.definitions[pkg.fullname]:
+            if spec.satisfies(when):
+                active.update((name, variant) for name, variant, _ in definitions)
+        return rank, tuple(self.variant_costs(spec, active))
+
+    def condition(self, when):
+        # Direct build-tool conditions are rechecked against the selected graph.
+        for edge in when.edges_to_dependencies():
+            if not edge.direct or edge.virtuals:
+                raise Unsupported(f"conditional variants when {when}")
+            if edge.spec.name not in self.preferred:
+                pkg = self.repo.get_pkg_class(edge.spec.name)
+                self.preferred[pkg.name] = fresh_node(pkg, self.versions(pkg)[0], self.targets[0])
+            if not self.preferred[edge.spec.name].satisfies(edge.spec):
+                return False
+        return True
+
+    def variants(self, pkg, node, choices):
+        # Re-evaluate conditions after assigning defaults, with later definitions winning.
+        for _ in range(len(pkg.variants) + 2):
+            values = {}
+            active = {}
+            for when, definitions in self.definitions[pkg.fullname]:
+                if not node.satisfies(when, deps=False):
+                    continue
+                for name, variant, default in definitions:
+                    active[name] = variant
+                    values[name] = (
+                        variant.make_variant(*choices[name]) if name in choices else default
+                    )
+            if len(node.variants) == len(values) and all(
+                name in node.variants and node.variants[name].values == value.values
+                for name, value in values.items()
+            ):
+                return dict(node.variants), active
+            node.variants.clear()
+            for value in values.values():
+                concrete = value.copy()
+                concrete.concrete = True
+                node.variants.set(concrete)
+        raise Unsupported(f"{pkg.fullname}: variant defaults did not stabilize")
+
+    def domain(self, pkg):
+        key = pkg.fullname
+        if key in self.cached:
+            return self.cached[key]
+        if pkg.splice_specs:
+            raise Unsupported(f"{key}: splices")
+        self.cross_conflicts[key] = [
+            (when, constraint)
+            for when, conflicts in pkg.conflicts.items()
+            for constraint, _ in conflicts
+            if constraint.name and constraint.name != pkg.name
+        ]
+        for groups in pkg.provided_together.values():
+            for group in groups:
+                if len({self.providers.get(v) for v in group}) != 1:
+                    raise Unsupported(f"{key}: inconsistent grouped providers for {group}")
+        axes = self.axes.setdefault(key, {})
+        for root in self.by_name.get(pkg.name, ()):
+            self.request(pkg, root)
+        for rule in self.package_rules.get(pkg.name, ()):
+            self.alternatives(pkg, rule.condition)
+            for option in rule.requirements:
+                self.request(pkg, option)
+                if rule.policy == "one_of" and len(rule.requirements) > 1:
+                    self.alternatives(pkg, option)
+        # Keep alternatives that disable an otherwise conflicting root requirement.
+        for when, deps in pkg.dependencies.items():
+            for name in sorted(deps.keys() & self.by_name.keys()):
+                if any(not root.intersects(deps[name].spec) for root in self.by_name[name]):
+                    self.alternatives(pkg, when)
+        versions = self.versions(pkg)
+        possible = {name for deps in pkg.dependencies.values() for name in deps}
+        if possible.intersection((*LANGUAGES, "fortran")):
+            possible.update(("compiler-wrapper", "gcc-runtime", "libc"))
+        possible.update({self.providers[n] for n in possible if n in self.providers})
+        if key not in self.definitions:
+            self.definitions[key] = [
+                (when, [(name, v, v.make_default()) for name, v in variants.items()])
+                for when, variants in pkg.variant_items()
+                if all(
+                    not e.direct or e.spec.name in possible for e in when.edges_to_dependencies()
+                )
+                and self.condition(when)
+            ]
+        conditional = sorted(
+            {
+                name
+                for _, definitions in self.definitions[key]
+                for name, variant, _ in definitions
+                if any(isinstance(v, spack.variant.ConditionalValue) for v in variant.values or ())
+            }
+        )
+        impossible = {
+            when
+            for when in pkg.dependencies
+            if any(e.direct and e.spec.name not in possible for e in when.edges_to_dependencies())
+        }
+        guarded = []
+        for when, deps in pkg.dependencies.items():
+            edges = when.edges_to_dependencies()
+            if not edges or when in impossible or any(e.virtuals for e in edges):
+                continue
+            if any(d.depflag & ~dt.TEST for d in deps.values()):
+                guarded.append((when, tuple((e.spec, e.direct) for e in edges)))
+        combinations = 1
+        for options in axes.values():
+            combinations *= 1 + len(options)
+        if combinations * len(versions) > LIMIT:
+            raise Unsupported(f"{key}: variant and version budget exceeded")
+        # Only choices mentioned by a definition's guard can affect the fixed point.
+        controlling = {name for when, _ in self.definitions[key] for name in when.variants}
+        domain: List[Spec] = []
+        costs = []
+        budget = LIMIT * min(2, len(self.targets))
+        permitted = self.version_filter.get(key)
+        targets = self.targets
+        if self.sparse and not self.full_targets:
+            requested = self.requested_targets.get(pkg.name, ())
+            targets = [t for t in targets if t == self.targets[0] or t in requested]
+        for (rank, version), target in itertools.product(enumerate(versions), targets):
+            if permitted and version not in permitted:
+                continue
+            seen: set = set()
+            templates = {}
+            pending = deque(
+                {k: v for k, v in zip(axes, values) if v is not None}
+                for values in itertools.product(*([None, *options] for options in axes.values()))
+            )
+            while pending:
+                choices = pending.popleft()
+                node = fresh_node(pkg, version, target)
+                controls = tuple((k, v) for k, v in choices.items() if k in controlling)
+                if controls not in templates:
+                    templates[controls] = self.variants(pkg, node, dict(controls))
+                template, active = templates[controls]
+                # Candidate values are read-only until reconstruction copies the selected spec.
+                node.variants.update(template)
+                for name, choice in choices.items():
+                    if name not in controlling and name in active:
+                        value = active[name].make_variant(*choice)
+                        value.concrete = True
+                        node.variants.set(value)
+                signature = tuple((k, v.values) for k, v in node.variants.items())
+                if signature in seen:
+                    continue
+                if not seen:
+                    defaults = dict(signature)
+                seen.add(signature)
+                invalid = next(
+                    (
+                        n
+                        for n in conditional
+                        if n in active and not self.valid_values(node, active[n])
+                    ),
+                    None,
+                )
+                if invalid:
+                    # Expand fallback values only where the recipe default cannot be used.
+                    if invalid not in choices:
+                        options = active[invalid].possible_values(when=node)
+                        if len(pending) + len(seen) + len(options) > LIMIT:
+                            raise Unsupported(f"{key}: conditional value budget exceeded")
+                        pending.extend({**choices, invalid: (v,)} for v in options)
+                    continue
+                changes = tuple(self.variant_costs(node, active))
+                groups = {}
+                for when, predicate in guarded:
+                    if node.satisfies(when, deps=False):
+                        # Repeated predicates on the same edges share a truth value.
+                        groups.setdefault(predicate, []).append(when)
+                families = self.family_choices.get(key, (None,))
+                if len(domain) + len(families) * 2 ** len(groups) > budget:
+                    raise Unsupported(f"{key}: dependency guard budget exceeded")
+                for family, *bits in itertools.product(families, *((False, True),) * len(groups)):
+                    if family:
+                        self.families[key, len(domain)] = family
+                    guards = {w: bit for group, bit in zip(groups.values(), bits) for w in group}
+                    guards.update(dict.fromkeys(impossible, False))
+                    self.guards[key, len(domain)] = guards
+                    domain.append(node)
+                    self.changed_variants[key, len(costs)] = changes
+                    costs.append((rank, sum(defaults.get(k) != v for k, v in signature)))
+        self.costs[key] = costs
+        self.cached[key] = domain
+        return domain
+
+    @staticmethod
+    def valid_values(node, variant):
+        values = node.variants[variant.name].values
+        for value in variant.values or ():
+            if not isinstance(value, spack.variant.ConditionalValue) or value.value not in values:
+                continue
+            if value.when is not None and value.when.edges_to_dependencies():
+                raise Unsupported(f"{node.name}: dependency-guarded value for {variant.name}")
+            if not set(values).issubset(variant.possible_values(when=node)):
+                if variant.multi:
+                    raise Unsupported(f"{node.name}: conditional multi-value {variant.name}")
+                return False
+        return True
+
+    def active(self, node, when, guards):
+        if not node.satisfies(when, deps=False):
+            return False
+        edges = when.edges_to_dependencies()
+        if not edges:
+            return True
+        if when in guards:
+            return guards[when]
+        if len(edges) == 1 and len(edges[0].virtuals) == 1:
+            edge = edges[0]
+            virtual = edge.virtuals[0]
+            if virtual in self.providers and str(edge.spec) == edge.spec.name:
+                return self.providers[virtual] == edge.spec.name
+        raise Unsupported(f"{node.name}: dependency guard {when}")
+
+    def restrict(self, rules, guards):
+        if not guards:
+            return
+        for when, truth in guards.items():
+            names = {e.spec.name for e in when.edges_to_dependencies()}
+            anchors = {
+                self.providers.get(r.spec.name, r.spec.name): i
+                for i, r in enumerate(rules)
+                if r.spec.name in names or self.providers.get(r.spec.name) in names
+            }
+            if not anchors:
+                # A transitive predicate may have no direct anchor. Check its
+                # guessed value on the reconstructed DAG, never infer an edge.
+                continue
+            if len(anchors) != 1:
+                raise Unsupported(f"expected one required anchor for {when}")
+            i = next(iter(anchors.values()))
+            rules[i] = rules[i]._replace(guards=(*rules[i].guards, (when, truth)))
+
+    def exclude_conflicts(self, pkg, node, rules):
+        """Filter an already required child; a conflict must never introduce an edge."""
+        required = {r.spec.name for r in rules}
+        exclusions = {}
+        for when, conflicts in pkg.conflicts.items():
+            if when.edges_to_dependencies() or not node.satisfies(when):
+                continue
+            for constraint, _ in conflicts:
+                if constraint.name and constraint.name != node.name:
+                    continue
+                edges = constraint.edges_to_dependencies()
+                if len(edges) != 1 or edges[0].spec.name not in required or edges[0].virtuals:
+                    continue
+                if node.satisfies(constraint, deps=False):
+                    dependency = edges[0].spec
+                    if self.propagated.keys() & dependency.variants.keys():
+                        self.alternatives(self.repo.get_pkg_class(dependency.name), dependency)
+                    exclusions[constraint] = False
+        self.restrict(rules, exclusions)
+
+    def matches(self, child, index, guards):
+        for when, truth in guards:
+            holds = True
+            for edge in when.edges_to_dependencies():
+                if self.providers.get(edge.spec.name, edge.spec.name) == child.name:
+                    holds = holds and child.satisfies(edge.spec)
+                elif child.concrete:
+                    holds = holds and child.satisfies(Spec(f"^{edge.spec}"))
+                else:
+                    # A required child can carry a predicate on its own dependency.
+                    inherited = self.guards.get((child.fullname, index), {})
+                    predicate = Spec(f"^{edge.spec}")
+                    if predicate not in inherited:
+                        raise Unsupported(f"unmodeled transitive guard {when}")
+                    holds = holds and inherited[predicate]
+            if holds != truth:
+                return False
+        return True
+
+    def validate(self, pkg, node):
+        # Recheck non-local assumptions on the complete graph, not on an abstract parent.
+        active = {}
+        for when, variants in pkg.variant_items():
+            if node.satisfies(when):
+                active.update(variants)
+        if set(active) != set(node.variants) - {"patches", "commit"}:
+            raise Unsupported(f"{node.name}: inconsistent conditional variants")
+        for name, variant in active.items():
+            variant.validate_or_raise(node.variants[name], pkg.name)
+            if not self.valid_values(node, variant):
+                raise Unsupported(f"{node.name}: invalid conditional value for {name}")
+        for when, conflicts in pkg.conflicts.items():
+            if node.satisfies(when):
+                for constraint, message in conflicts:
+                    if constraint.name and constraint.name != node.name:
+                        continue  # Checked between members of the same unification set.
+                    if node.satisfies(constraint):
+                        raise Unsupported(
+                            message or f"{node.name}: conflicts({constraint}) when {when}"
+                        )
+        for when, requirements in pkg.requirements.items():
+            if not node.satisfies(when):
+                continue
+            for options, policy, message in requirements:
+                count = sum(node.satisfies(option) for option in options)
+                if not count or (policy == "one_of" and count != 1):
+                    raise Unsupported(
+                        message or f"{node.name}: unmet {policy} {options} when {when}"
+                    )
+        for extendee, when in pkg.extendees.values():
+            if node.satisfies(when) and not any(
+                e.spec.satisfies(extendee) for e in node.edges_to_dependencies()
+            ):
+                raise Unsupported(f"{node.name}: missing extendee {extendee}")
+
+
+class Metadata:
+    def __init__(self, roots, providers, toolchain, cache=None, *, partial=False):
+        self.cache = cache or RecipeCache()
+        self.repo = spack.repo.PATH
+        self.roots = [Spec(text) for text in roots]
+        self.compiler_requests = {}
+        self.original_roots = list(self.roots)
+        for i, root in enumerate(self.roots):
+            edges = root.edges_to_dependencies()
+            if not edges or self.repo.repos[0].namespace != "builtin":
+                continue
+            for edge in edges:
+                if (
+                    not edge.direct
+                    or edge.spec.name not in ("gcc", "llvm")
+                    or edge.depflag not in (dt.NONE, dt.BUILD)
+                    or not set(edge.virtuals).issubset((*LANGUAGES, "fortran"))
+                    or (len(edges) > 1 and not edge.virtuals)
+                    or self.repo.is_virtual(root.name)
+                ):
+                    raise Unsupported(f"unsupported dependency constraint: {root}")
+                local(edge.spec)
+            key = self.repo.get_pkg_class(root.fullname).fullname
+            self.compiler_requests.setdefault(key, []).extend(edges)
+            self.roots[i] = root.copy(deps=False)
+        self.scopes = [
+            {n: v.values for n, v in root.propagated_variants.items()} for root in self.roots
+        ]
+        self.propagated = {}
+        self.scoped = False
+        if any(s.propagated_variants for s in self.roots):
+            if self.repo.repos[0].namespace != "builtin":
+                raise Unsupported("propagation requires builtin recipes")
+            self.scoped = any(scope != self.scopes[0] for scope in self.scopes)
+            if not self.scoped:
+                self.propagated = self.scopes[0]
+            for root in self.roots + self.original_roots:
+                root.propagated_variants.clear()
+        for root in self.roots:
+            local(root)
+        self.recipes = None
+        self.virtuals = dict(BUILTIN_PROVIDERS)
+        config = spack.context.default().config
+        self.limits = {}
+        self.routes = {}
+        self.choices = {}
+        self.route_costs = {}
+        self.slots = {}
+        self.cuts = {}
+        self.edges = {}
+        self.root_conflicts = None
+        self.root_proof = []
+        self.partial = partial
+        self.root_pins: Dict[int, str] = {}
+        self.build_proof = None
+        if self.repo.repos[0].namespace == "builtin":
+            defaults = config.get("packages:all:providers", {})
+            self.virtuals.update(
+                {name: Spec(values[0]).name for name, values in defaults.items() if values}
+            )
+            self.virtuals.update(
+                {name: choices[0] for name, choices in self.cache.virtual_providers.items()}
+            )
+            requested = {
+                key: {
+                    edge.spec.name
+                    for edge in edges
+                    if not edge.virtuals or set(LANGUAGES).intersection(edge.virtuals)
+                }
+                for key, edges in self.compiler_requests.items()
+            }
+            families = set().union(*requested.values())
+            if len(families) > 1 and not partial:
+                raise Unsupported("multiple C/C++ compiler families in one solve")
+            # Prefer a family common to all clients, including clients that
+            # could defer one of two competing requests to the next round.
+            if requested and all(r.edges_to_dependencies() for r in self.original_roots):
+                common = set.intersection(*requested.values())
+                if len(common) == 1:
+                    self.virtuals.update(dict.fromkeys(LANGUAGES, next(iter(common))))
+            default_mpi = self.virtuals.pop("mpi", "openmpi")
+            if providers is None:
+                providers = self.cache.virtual_providers.get("mpi", [default_mpi])
+            if not providers:
+                raise Unsupported("no MPI provider pool configured")
+            self.recipes = RecipeDomains(
+                self.roots, {**self.virtuals, "mpi": providers[0]}, self.repo, self.cache
+            )
+            if partial:
+                self.recipes.family_choices = {
+                    key: sorted(choices) for key, choices in requested.items() if len(choices) > 1
+                }
+            for key, edges in self.compiler_requests.items():
+                pkg = self.repo.get_pkg_class(key)
+                required = {language for edge in edges for language in edge.virtuals}
+                for when, deps in pkg.dependencies.items():
+                    if required.intersection(deps) and not when.edges_to_dependencies():
+                        self.recipes.request(pkg, when)
+            self.recipes.propagated = {n: v for scope in self.scopes for n, v in scope.items()}
+        self.providers = list(
+            dict.fromkeys(providers if providers is not None else ["multi-provider-mpi"])
+        )
+        self.c_edges = fixed_c_edges(toolchain)
+        self.externals = self.cache.externals
+        self.inventory: Dict[str, List[Spec]] = {}
+        self.compiler_prices: Dict[Tuple[str, int], int] = {}
+        self.reuse_pins = {}
+        self.reused = {}
+        self.packages = {}
+        self.domains = {}
+        self.domain_keys = {}
+        self.new_domains = {}
+        self.proxies = []
+        self.rules = {}
+        self.imposed = {}
+        self.origins = {}
+        self.rejected = {}
+        self.compiler_conflicts = {}
+        self.requests = []
+        self.stream_edges = {}
+        self.prefer = {}
+        self.incomplete = set()
+        self.rounds = 0
+        self.worker_s = {"dumps_s": 0.0, "encode_s": 0.0, "optimize_s": 0.0}
+        self.levels: List[dict] = []
+        self.expansion_s = 0.0
+        self.ipc_bytes = 0
+
+    def compiler_for(self, key, language, index):
+        # C and C++ are provided together. Fortran may use a separate family.
+        if language in LANGUAGES and (key, index) in self.recipes.families:
+            return self.recipes.families[key, index]
+        group = LANGUAGES if language in LANGUAGES else ("fortran",)
+        families = {
+            edge.spec.name
+            for edge in self.compiler_requests.get(key, ())
+            if not edge.virtuals or set(group).intersection(edge.virtuals)
+        }
+        if len(families) > 1:
+            raise Unsupported(f"{key}: conflicting compiler families for {group}")
+        family = next(iter(families), self.virtuals.get(language))
+        if family not in ("gcc", "llvm") or (language == "fortran" and family != "gcc"):
+            raise Unsupported(f"{key}: unsupported {language} provider {family}")
+        return family
+
+    def dependency_domain(self, parent, index, request):
+        if self.recipes and parent != "root" and request.name in (*LANGUAGES, "fortran"):
+            family = self.compiler_for(parent, request.name, index)
+            key = self.domain(Spec(family), compiler=True)
+            if not any(s.satisfies(request.name) for s in self.domains[key]):
+                raise Unsupported(f"no configured {family} provides {request.name}")
+            return key
+        return self.domain(request)
+
+    def supported_compilers(self, key, target):
+        cache_key = (key, target)
+        if cache_key not in self.cache.compiler_targets:
+            supported = set()
+            for i, compiler in enumerate(self.externals[key]):
+                try:
+                    family = "clang" if compiler.name == "llvm" else "gcc"
+                    target.optimization_flags(family, compiler.version.dotted_numeric_string)
+                except (spack.vendor.archspec.cpu.UnsupportedMicroarchitecture, ValueError):
+                    continue
+                supported.add(i)
+            self.cache.compiler_targets[cache_key] = supported
+        return self.cache.compiler_targets[cache_key]
+
+    def index_reuse(self, factory):
+        from spack.externals_config import external_config_with_implicit_externals
+        from spack.solver.reuse import ReusableSpecsSelector
+
+        if not self.recipes:
+            raise Unsupported("local reuse requires builtin recipes")
+        context = spack.context.default()
+        if self.cache.selector is None:
+            packages = external_config_with_implicit_externals(context)
+            self.cache.nonbuildable = {
+                name for name, entry in packages.items() if not entry.get("buildable", True)
+            }
+            self.cache.selector = ReusableSpecsSelector(
+                context=context, packages_with_externals=packages, factory=factory
+            )
+        selector = self.cache.selector
+        self.add_inventory(selector.reusable_specs(self.roots, policy=self.recipes.policy))
+
+    def add_inventory(self, specs):
+        seen = {s.dag_hash() for group in self.inventory.values() for s in group}
+        arch = spack.spec.ArchSpec.default_arch()
+        for spec in specs:
+            if not spec.concrete:
+                raise ValueError("reuse requires concrete specs")
+            if spec.dag_hash() in seen:
+                continue
+            seen.add(spec.dag_hash())
+            # Configured Clang belongs to the compiler slot, not the libllvm domain.
+            if spec.fullname in ("builtin.gcc", "builtin.glibc", "builtin.gcc-runtime") or (
+                spec.fullname == "builtin.llvm" and spec.external and spec.satisfies("c")
+            ):
+                continue
+            if (
+                spec.architecture.platform != arch.platform
+                or spec.architecture.os != arch.os
+                or spec.spliced
+                or spec.architecture.target not in self.recipes.target_rank
+            ):
+                continue
+            self.inventory.setdefault(spec.fullname, []).append(spec)
+
+    def reusable_candidates(self, key):
+        # Like the local selector, do not select the injected compiler wrapper
+        # independently, even when a previous round offered its whole closure.
+        return () if key == "builtin.compiler-wrapper" else self.inventory.get(key, ())
+
+    def domain(self, request, *, compiler=False):
+        local(request)
+        if not request.name:
+            raise Unsupported(f"unnamed request: {request}")
+        # Version ranges filter the resulting domain, not the provider lookup.
+        clang = compiler and request.name == "llvm"
+        simple = not (clang or request.namespace or request.variants or request.architecture)
+        if simple and request.name in self.domain_keys:
+            return self.domain_keys[request.name]
+        if request.name == "mpi":
+            if request.variants or request.architecture or request.namespace:
+                raise Unsupported(f"only MPI version constraints are supported: {request}")
+            if MPI not in self.domains:
+                eligible = {s.name for s in self.repo.providers_for("mpi")}
+                if not self.providers:
+                    raise Unsupported("no MPI provider pool configured")
+                for name in self.providers:
+                    if name not in eligible:
+                        raise Unsupported(f"{name} is not an MPI provider")
+                    key = self.domain(Spec(name))
+                    for i, candidate in enumerate(self.domains[key]):
+                        spack.repo.freeze_provided_virtuals([candidate], repo=self.repo)
+                        if candidate.satisfies("mpi"):
+                            self.proxies.append((key, i))
+                            if len(self.proxies) > LIMIT:
+                                raise Unsupported("MPI provider domain exceeds candidate budget")
+                self.domains[MPI] = [self.domains[k][i] for k, i in self.proxies]
+                self.new_domains[MPI] = list(range(len(self.proxies)))
+            return MPI
+        if request.name in self.virtuals:
+            provider = self.virtuals[request.name]
+            if (
+                self.repo.repo_for_pkg(provider).namespace != "builtin"
+                or request.variants
+                or request.architecture
+                or request.namespace
+            ):
+                raise Unsupported(f"unmodeled virtual: {request}")
+            key = self.domain(Spec(provider))
+            spack.repo.freeze_provided_virtuals(self.domains[key], repo=self.repo)
+            if not any(s.satisfies(request.name) for s in self.domains[key]):
+                raise Unsupported(f"no configured {provider} provides {request.name}")
+            self.domain_keys[request.name] = key
+            return key
+        if any(e.spec.name == request.name for e in self.c_edges):
+            raise Unsupported(f"cannot constrain fixed toolchain separately: {request}")
+        if self.repo.is_virtual_safe(request.fullname):
+            raise Unsupported(f"unmodeled virtual: {request}")
+        pkg = self.repo.get_pkg_class(request.fullname)
+        # An external Clang and an independently built libllvm can coexist.
+        key = CLANG if clang else pkg.fullname
+        if self.recipes and request.variants:
+            self.recipes.request(pkg, request)
+        if key not in self.domains:
+            self.packages[key] = pkg
+            if self.cache.default_rules and pkg.name not in self.cache.package_rules:
+                self.cache.load_rules(self.cache.default_rules, pkg)
+            if (
+                key in ("builtin.gcc", CLANG, "builtin.glibc", "builtin.gcc-runtime")
+                and not self.externals
+            ):
+                self.externals.update(host_toolchain(self.repo))
+            if key in ("builtin.gcc", CLANG) and key not in self.externals:
+                raise Unsupported(f"no configured host compiler for {key}")
+            if key == "builtin.gcc-runtime" and "builtin.gcc" not in self.externals:
+                raise Unsupported("GCC runtime requires configured GCC")
+            if key in self.externals:
+                self.domains[key] = self.externals[key]
+            elif key == "builtin.gcc-runtime":
+                runtimes = {
+                    c.version: GccRuntime(c, self.repo) for c in self.externals["builtin.gcc"]
+                }
+                self.domains[key] = candidates(pkg, list(runtimes))
+                if self.recipes:
+                    variants = []
+                    # One runtime may serve clients built for incomparable targets.
+                    targets = self.recipes.targets
+                    if len(targets) > 1:
+                        targets = [
+                            t
+                            for t in self.recipes.target_rank
+                            if any(t == p or t in p.ancestors for p in self.recipes.targets)
+                        ]
+                    for node, target in itertools.product(self.domains[key], targets):
+                        runtime = node.copy()
+                        runtime.architecture.target = target
+                        variants.append(runtime)
+                    self.domains[key] = variants
+                if self.recipes:
+                    spack.repo.freeze_provided_virtuals(self.domains[key], repo=self.repo)
+                    for runtime in self.domains[key]:
+                        required = runtimes[runtime.version].fortran
+                        if set(required) != {
+                            "gcc-runtime",
+                            "fortran-rt",
+                            "libgfortran",
+                        } or not all(runtime.satisfies(s) for s in required.values()):
+                            raise Unsupported(f"unmodeled GCC Fortran ABI for {runtime}")
+                if self.inventory:
+                    # A projection can constrain a fresh runtime without requiring one.
+                    self.new_domains["@runtime"] = list(range(len(self.domains[key]) + 1))
+            elif self.recipes:
+                for scope in self.scopes if self.scoped else (self.propagated,):
+                    for name, values in scope.items():
+                        accepted = propagated_values(pkg, name, values)
+                        if accepted:
+                            options = self.recipes.axes.setdefault(key, {}).setdefault(name, [])
+                            if accepted not in options:
+                                options.append(accepted)
+                self.domains[key] = self.recipes.domain(pkg)
+                if self.reusable_candidates(key):
+                    # Keep cached recipe IDs stable, including after a domain restart.
+                    self.domains[key] = self.domains[key] + self.inventory[key]
+                    if len(self.domains[key]) > LIMIT * min(2, len(self.recipes.targets)):
+                        raise Unsupported(f"{key}: reuse exceeds candidate budget")
+            else:
+                self.domains[key] = candidates(pkg)
+            self.new_domains[key] = list(range(len(self.domains[key])))
+        for name in request.variants:
+            if not pkg.has_variant(name):
+                raise Unsupported(f"{key}: unknown variant {name}")
+            pkg.variant_definitions(name)[0][1].validate_or_raise(request.variants[name], pkg.name)
+        if simple:
+            self.domain_keys[request.name] = key
+        return key
+
+    def reject_deprecated(self, key):
+        """One rejected release can expose a whole run of unavailable candidates."""
+        assert self.recipes is not None
+        pkg = self.packages[key]
+        for when, _ in self.recipes.permanent_deprecations(pkg):
+            for i, candidate in enumerate(self.domains[key]):
+                if not candidate.concrete and candidate.satisfies(when):
+                    self.rejected[key, i] = f"{label(candidate)} deprecated when {when}"
+
+    def active_rules(self, key, index):
+        if key == "root":
+            rules = [Rule(s, dt.NONE, f"root {i}: {s}") for i, s in enumerate(self.roots)]
+            if self.partial:
+                return rules
+            if self.recipes and not self.inventory and len(rules) > 1:
+                if self.root_conflicts is None:
+                    self.root_conflicts = self.direct_root_conflicts()
+                forced, _ = self.root_conflicts
+                if forced:
+                    # These two constraints already refute the entire request, irrespective
+                    # of choices for the remaining roots. Retain the recipe origin in the proof.
+                    cause = forced[0]
+                    i = cause["root"]
+                    origin = f"{self.roots[i]} depends_on({cause['requires']})"
+                    if cause["when"]:
+                        origin += f" when {cause['when']}"
+                    self.root_proof = [rules[cause["against"]].origin, rules[i].origin, origin]
+                    self.rejected[key, index] = "; ".join(self.root_proof)
+                    return []
+            if self.recipes and not self.limits and not self.inventory:
+                proof = self.recipes.build_conflict()
+                if proof:
+                    self.build_proof = proof
+                    i = proof["root"]
+                    self.root_proof = [
+                        rules[i].origin,
+                        f"permitted releases {proof['releases']} build with "
+                        f"{proof['tool']} and {proof['sibling']}",
+                        f"{proof['tool']} conflicts({proof['conflict']}) when {proof['when']}",
+                        f"{proof['sibling']} deprecated releases: {list(proof['deprecated'])}",
+                        *(f"dependency cycle: {cycle}" for cycle in proof["cycles"]),
+                    ]
+                    self.rejected[key, index] = "; ".join(self.root_proof)
+                    return []
+            return rules
+        pkg = self.packages[key]
+        spec = self.domains[key][index]
+        if key in self.externals:
+            return []
+        for when, entries in pkg.deprecations.items():
+            if not spec.satisfies(local(when)):
+                continue
+            if not self.recipes:
+                raise Unsupported(f"{key}: deprecation policy for {when}")
+            for entry in entries:
+                refused = self.recipes.policy.refused(pkg.name, entry)
+                if refused is not None:
+                    if spack.deprecation.can_be_fixed(refused.labels):
+                        raise Unsupported(f"{key}: patch-dependent deprecation for {when}")
+                    self.reject_deprecated(key)
+                    return []
+        if self.recipes:
+            for when, requirements in pkg.requirements.items():
+                if when.edges_to_dependencies() or not spec.satisfies(when):
+                    continue
+                for options, policy, message in requirements:
+                    if any(s.edges_to_dependencies() or s.name for s in options):
+                        continue
+                    count = sum(spec.satisfies(s) for s in options)
+                    if not count or (policy == "one_of" and count != 1):
+                        for option in options:
+                            self.recipes.request(pkg, option)
+                        self.rejected[key, index] = message or f"{label(spec)} requires {options}"
+                        return []
+        rules = []
+        parent = label(spec)
+        guards = self.recipes.guards.get((pkg.fullname, index), {}) if self.recipes else {}
+        for when, deps in pkg.dependencies.items():
+            if not any(d.depflag & ~dt.TEST for d in deps.values()):
+                continue
+            active = (
+                self.recipes.active(spec, when, guards)
+                if self.recipes
+                else spec.satisfies(local(when))
+            )
+            if not active:
+                continue
+            for dep in deps.values():
+                flags = dep.depflag & ~dt.TEST
+                if flags:
+                    origin = f"{parent} depends_on({dep.spec})"
+                    if str(when):
+                        origin += f" when {when}"
+                    rules.append(Rule(dep.spec, flags, origin))
+        if self.recipes:
+            self.recipes.restrict(rules, guards)
+            self.recipes.exclude_conflicts(pkg, spec, rules)
+        languages = [r for r in rules if r.spec.name in (*LANGUAGES, "fortran")]
+        compiled = bool(languages) and key.startswith("builtin.")
+        for compiler, reason, when, constraint in active_conflicts(
+            pkg, spec, compiled, self.recipes
+        ):
+            if compiler is None:
+                # active_conflicts has already requested any Boolean escapes.
+                # Only this node-local predicate, not a compiler exclusion, generalizes.
+                if self.recipes:
+                    for i, candidate in enumerate(self.domains[key]):
+                        if (
+                            not candidate.concrete
+                            and candidate.satisfies(when)
+                            and candidate.satisfies(constraint)
+                        ):
+                            self.rejected[key, i] = (
+                                f"{label(candidate)} conflicts({constraint}) "
+                                f"when {str(when) or 'always'}"
+                            )
+                self.rejected[key, index] = reason
+                return []
+            self.compiler_conflicts.setdefault((key, index), []).append((compiler, reason))
+        if compiled:
+            if any(r.flags != dt.BUILD for r in languages):
+                raise Unsupported(f"{key}: expected build-only compiler dependencies")
+            families = {self.compiler_for(key, r.spec.name, index) for r in languages}
+            origin = f"{parent} built with {', '.join(sorted(families))}"
+            rules.extend(
+                [
+                    Rule(Spec("compiler-wrapper"), dt.BUILD, f"{origin} needs compiler-wrapper"),
+                    Rule(Spec("libc"), dt.LINK, f"{origin} links the detected libc"),
+                ]
+            )
+            if "gcc" in families:
+                rules.append(Rule(Spec("gcc-runtime"), dt.LINK, f"{origin} links gcc-runtime"))
+            if self.recipes and any(r.spec.name == "fortran" for r in languages):
+                for capability in ("fortran-rt", "libgfortran"):
+                    rules.append(Rule(Spec(capability), dt.LINK, f"{origin} links {capability}"))
+        if key == "builtin.gcc-runtime":
+            rules.append(
+                Rule(
+                    Spec(f"gcc@={spec.version}"), dt.BUILD, f"{label(spec)} requires matching GCC"
+                )
+            )
+        return rules
+
+    def route_builds(self, key, index, requires, flags):
+        # Merge all constraints from this parent before letting it choose a slot.
+        for child, allowed in list(requires.items()):
+            if child == MPI or child in self.externals or flags[child] != dt.BUILD:
+                continue
+            pkg = self.packages[child]
+            if not {"build-tools", "compiler"}.intersection(getattr(pkg, "tags", ())):
+                continue
+            limit = self.limits.get(pkg.name, self.limits.get("default", 1))
+            if limit == 1:
+                continue
+            if not 1 <= limit <= LIMIT or len(self.domains[child]) * limit > LIMIT:
+                raise Unsupported(f"{child}: duplicate budget exceeded")
+            route = f"@route:{key}:{index}:{child}"
+            self.routes[key, index, child] = route
+            origins = self.origins[key, index, child]
+            self.origins[key, index, route] = origins
+            # Distinguish the preferred release from fallback releases on each
+            # build edge, without multiplying every slot by the whole domain.
+            domain = self.domains[child]
+            preferred = domain[min(allowed)].version
+            first = {i for i in allowed if domain[i].version == preferred}
+            choices: List[int] = []
+            for number in range(limit):
+                slot = f"{child}#{number}" if number else child
+                if slot not in self.domains:
+                    self.slots[slot] = child
+                    self.domains[slot] = self.domains[child]
+                    self.packages[slot] = pkg
+                    self.new_domains[slot] = list(range(len(self.domains[child])))
+                for penalty, group in enumerate((first, allowed - first)):
+                    if group:
+                        choice = len(choices)
+                        choices.append(choice)
+                        self.choices[route, choice] = (slot, group)
+                        self.route_costs[route, choice] = (penalty, number)
+                        self.origins[route, choice, slot] = origins
+            self.new_domains[route] = choices
+            del requires[child]
+            requires[route] = set(choices)
+
+    def impose_reuse(self, key, index, requires, flags):
+        from spack.solver.clauses import libc_is_compatible
+
+        spec = self.domains[key][index]
+        for edge in spec.edges_to_dependencies(depflag=dt.LINK | dt.RUN):
+            dep = edge.spec
+            child = self.domain(Spec(dep.name))
+            if child != dep.fullname:
+                raise Unsupported(f"installed dependency resolves to another package: {dep}")
+            domain = self.domains[child]
+            origin = f"{spec} requires {dep}"
+            if dep.fullname == "builtin.gcc-runtime":
+                allowed = {i for i, s in enumerate(domain) if s.version >= dep.version}
+                if len(allowed) != len(domain):
+                    # The final ID is available only when no fresh runtime is selected.
+                    requires["@runtime"] = allowed | {len(domain)}
+                    self.origins[key, index, "@runtime"] = [origin]
+                continue
+            elif "libc" in edge.virtuals:
+                allowed = {i for i, s in enumerate(domain) if libc_is_compatible(s, dep)}
+            else:
+                digest = dep.dag_hash()
+                allowed = {
+                    i for i, s in enumerate(domain) if s.concrete and s.dag_hash() == digest
+                }
+            if not allowed:
+                self.rejected[key, index] = f"unavailable installed dependency: {origin}"
+                return
+            requires.setdefault(child, allowed).intersection_update(allowed)
+            self.reuse_pins[key, index, child] = requires[child]
+            flags[child] = flags.get(child, dt.NONE) | (edge.depflag & (dt.LINK | dt.RUN))
+            self.origins.setdefault((key, index, child), []).append(origin)
+        for edge in spec.edges_to_dependencies(depflag=dt.BUILD):
+            if edge.depflag != dt.BUILD or not {"c", "cxx", "fortran"}.intersection(edge.virtuals):
+                continue
+            # Charge once per historical compiler hash, never pin a build-only edge.
+            if edge.spec.fullname not in ("builtin.gcc", "builtin.llvm"):
+                raise Unsupported(f"unmodeled build compiler: {edge.spec}")
+            compiler = self.domain(Spec(edge.spec.name), compiler=True)
+            digest = edge.spec.dag_hash()
+            proxy = f"@compiler:{digest}"
+            if (proxy, 2) not in self.compiler_prices:
+                matches = {
+                    i for i, s in enumerate(self.domains[compiler]) if s.dag_hash() == digest
+                }
+                self.new_domains[proxy] = [0, 1, 2]
+                self.compiler_prices[proxy, 2] = 1
+                self.choices[proxy, 0] = ("@building", {0})
+                self.choices[proxy, 1] = (compiler, matches)
+            requires[proxy] = {0, 1, 2}
+        self.edges[key, index] = flags
+
+    def expand(self, key, index):
+        self.new_domains = {}
+        self.requests.append((key, index))
+        requires = {}
+        flags: Dict[str, dt.DepFlag] = {}
+        if (
+            self.propagated
+            and key in self.packages
+            and not self.accepts(key, index, self.propagated)
+        ):
+            self.rejected[key, index] = f"{key}: incompatible propagated variant"
+        elif key in self.packages and self.cache.policy_cost(self.domains[key][index]) is None:
+            self.rejected[key, index] = f"{key}: violates package configuration"
+        elif (key, index) in self.choices:
+            slot, allowed_ids = self.choices[key, index]
+            requires[slot] = allowed_ids
+        elif key == MPI:
+            real, candidate = self.proxies[index]
+            requires[real] = {candidate}
+        elif (
+            key in self.packages
+            and self.packages[key].name in self.cache.nonbuildable
+            and not self.domains[key][index].concrete
+        ):
+            self.rejected[key, index] = f"{key}: buildable: false"
+        elif key != "root" and key not in self.externals and self.domains[key][index].concrete:
+            self.impose_reuse(key, index, requires, flags)
+        else:
+            cache = {}
+            if self.recipes and key in self.recipes.cached:
+                cache = self.recipes.rules_cache.setdefault(key, {})
+            if index in cache:
+                rules, conflicts = cache[index]
+                self.compiler_conflicts[key, index] = conflicts
+            else:
+                rules = self.active_rules(key, index)
+                if (key, index) not in self.rejected:
+                    cache[index] = (rules, self.compiler_conflicts.get((key, index), ()))
+            self.rules[key, index] = rules
+            compiler_requests = () if self.partial else self.compiler_requests.get(key, ())
+            if compiler_requests:
+                languages = {r.spec.name for r in rules if r.spec.name in (*LANGUAGES, "fortran")}
+                if not languages or any(
+                    not languages.issuperset(edge.virtuals) for edge in compiler_requests
+                ):
+                    self.rejected[key, index] = f"{key}: requested compiler language not active"
+                    rules = []
+            for position, rule in enumerate(rules):
+                if rule.spec.name == "c" and self.c_edges:
+                    if (
+                        str(rule.spec) != "c"
+                        or rule.flags != dt.BUILD
+                        or not key.startswith("builtin_mock.")
+                    ):
+                        raise Unsupported(rule.origin)
+                    continue
+                if (rule.spec.name == "fortran" and not self.recipes) or (
+                    rule.spec.name in LANGUAGES
+                    and key != "root"
+                    and not key.startswith("builtin.")
+                ):
+                    raise Unsupported(f"no fixed toolchain for {rule.origin}")
+                if self.recipes and self.recipes.sparse and rule.flags & (dt.LINK | dt.RUN):
+                    parent = self.domains[key][index].architecture.target
+                    if parent != self.recipes.targets[0] and not self.recipes.full_targets:
+                        names = (
+                            self.providers
+                            if rule.spec.name == "mpi"
+                            else [self.virtuals.get(rule.spec.name, rule.spec.name)]
+                        )
+                        for name in names:
+                            targets = self.recipes.requested_targets.setdefault(name, set())
+                            if parent in targets or parent not in self.recipes.targets:
+                                continue
+                            targets.add(parent)
+                            real = self.repo.get_pkg_class(name).fullname
+                            if real in self.recipes.cached:
+                                del self.recipes.cached[real]
+                                self.recipes.matches_cache.pop(real, None)
+                                self.recipes.rules_cache.pop(real, None)
+                                raise DomainChanged(real)
+                child = self.dependency_domain(key, index, rule.spec)
+                if child == key:
+                    raise Unsupported(f"self dependency: {rule.origin}")
+                flags[child] = flags.get(child, dt.NONE) | rule.flags
+                self.origins.setdefault((key, index, child), []).append(rule.origin)
+                domain = self.domains[child]
+                matching = {}
+                if self.recipes and child in self.recipes.cached:
+                    matching = self.recipes.matches_cache.setdefault(child, {})
+                if rule.spec not in matching:
+                    matching[rule.spec] = {
+                        i for i, s in enumerate(domain) if s.satisfies(rule.spec)
+                    }
+                allowed = matching[rule.spec]
+                if key == "root" and child in self.compiler_requests:
+                    families = {
+                        e.spec.name
+                        for e in self.original_roots[position].edges_to_dependencies()
+                        if not e.virtuals or set(LANGUAGES).intersection(e.virtuals)
+                    }
+                    allowed = {
+                        i
+                        for i in allowed
+                        if (
+                            domain[i].satisfies(self.original_roots[position])
+                            if domain[i].concrete
+                            else not families
+                            or (child, i) not in self.recipes.families
+                            or families == {self.recipes.families[child, i]}
+                        )
+                    }
+                if self.recipes and rule.flags & (dt.LINK | dt.RUN):
+                    parent = self.domains[key][index].architecture.target
+                    compatible = [parent, *parent.ancestors]
+                    allowed = {i for i in allowed if domain[i].architecture.target in compatible}
+                if self.recipes and key == "root" and not allowed:
+                    raise Unsupported(f"outside declared domain: {rule.spec}")
+                if key == "root" and position in self.root_pins:
+                    allowed = {
+                        i
+                        for i in allowed
+                        if domain[i].concrete and domain[i].dag_hash() == self.root_pins[position]
+                    }
+                    if not allowed:
+                        raise Unsupported(f"unavailable concrete input: {rule.spec}")
+                if self.partial and key == "root":
+                    proxy = f"@input:{position}"
+                    self.new_domains[proxy] = [0, 1]
+                    self.choices[proxy, 0] = (child, allowed)
+                    self.origins[proxy, 0, child] = [rule.origin]
+                    self.origins[key, index, proxy] = [rule.origin]
+                    requires[proxy] = {0, 1}
+                    continue
+                requires[child] = (
+                    requires[child] & allowed if child in requires else allowed.copy()
+                )
+                if rule.guards:
+                    assert self.recipes is not None
+                    requires[child] = {
+                        i
+                        for i in requires[child]
+                        if self.recipes.matches(domain[i], i, rule.guards)
+                    }
+                if compiler_requests and rule.spec.name in (*LANGUAGES, "fortran"):
+                    for edge in compiler_requests:
+                        if edge.spec.name != domain[0].name:
+                            continue
+                        matches = {i for i, s in enumerate(domain) if s.satisfies(edge.spec)}
+                        if not matches:
+                            raise Unsupported(f"no configured host compiler matches {edge.spec}")
+                        requires[child] &= matches
+                        self.origins[key, index, child].append(f"{key} requires %{edge.spec}")
+                if child in ("builtin.gcc", CLANG) and rule.spec.name in (*LANGUAGES, "fortran"):
+                    if self.recipes and key != "root":
+                        target = self.domains[key][index].architecture.target
+                        requires[child] &= self.supported_compilers(child, target)
+                    for constraint, reason in self.compiler_conflicts.get((key, index), ()):
+                        excluded = {i for i in requires[child] if domain[i].satisfies(constraint)}
+                        if excluded:
+                            requires[child] -= excluded
+                            self.origins[key, index, child].append(reason)
+                if not requires[child]:
+                    # A custom unavailability leaf has no child key. Retain only its causes.
+                    self.rejected[key, index] = "; ".join(self.origins[key, index, child])
+                    break
+            if (
+                key == "root"
+                and self.recipes
+                and len(rules) > 1
+                and (key, index) not in self.rejected
+            ):
+                self.recipes.competing_edges(self.packages, self.domains, partial=self.partial)
+            if (key, index) not in self.rejected:
+                self.edges[key, index] = flags
+                if self.limits and key != "root":
+                    self.route_builds(key, index, requires, flags)
+                for position, rule in enumerate(rules):
+                    if not rule.spec.variants or not self.recipes:
+                        continue
+                    child = self.dependency_domain(key, index, rule.spec)
+                    route = self.routes.get((key, index, child))
+                    if route:
+                        sources = [
+                            (self.choices[route, i][0], route, i) for i in sorted(requires[route])
+                        ]
+                    elif self.partial and key == "root":
+                        sources = [(child, f"@input:{position}", 0)]
+                    else:
+                        sources = [(child, key, index)]
+                    for slot, source, choice in sources:
+                        for name, variant in rule.spec.variants.items():
+                            for value in variant.values:
+                                source_key = (slot, (name, value))
+                                self.imposed.setdefault(source_key, set()).add((source, choice))
+        if key == "builtin.gcc-runtime" and self.inventory:
+            requires["@runtime"] = {index}
+            self.origins[key, index, "@runtime"] = [f"fresh runtime {self.domains[key][index]}"]
+        return {
+            "domains": self.new_domains,
+            "requires": [(k, sorted(ids)) for k, ids in requires.items()],
+            "unavailable": self.rejected.get((key, index)),
+        }
+
+    def accepts(self, key, index, scope):
+        node = self.domains[key][index]
+        for name, values in scope.items():
+            if name in node.variants:
+                accepted = propagated_values(self.packages[key], name, values, node)
+                if accepted and set(node.variants[name].values) != set(accepted):
+                    return False
+        return True
+
+    def explain(self, causes):
+        origins = []
+        for key, index, child in causes:
+            if key.startswith("@scope:") or (child and child.startswith("@scope:")):
+                origins.append(f"propagated variant constraint: {key} -> {child}")
+            elif child in self.cuts:
+                origins.append(self.cuts[child])
+            elif key == MPI:
+                provider = self.domains[key][index]
+                capability = next(v for v in provider.provided_virtuals if v.name == "mpi")
+                origins.append(f"{label(provider)} provides {capability}")
+            elif (key, index) in self.rejected:
+                origins.append(self.rejected[key, index])
+            else:
+                origins.extend(self.origins[key, index, child])
+        return list(dict.fromkeys(origins))
+
+    def conflicting_root_edges(self):
+        """Find incompatible requests in the root link/run unification set."""
+        by_name: Dict[str, list] = {}
+        for j, other in enumerate(self.roots):
+            by_name.setdefault(other.name, []).append((j, other))
+        for i, root in enumerate(self.roots):
+            if root.name in self.virtuals or self.repo.is_virtual_safe(root.fullname):
+                continue
+            pkg = self.repo.get_pkg_class(root.fullname)
+            if pkg.fullname in ("builtin.gcc", "builtin.glibc"):
+                continue
+            for when, deps in pkg.dependencies.items():
+                if when.edges_to_dependencies() or not root.intersects(when):
+                    continue
+                for name in sorted(deps.keys() & by_name.keys()):
+                    dep = deps[name]
+                    if not dep.depflag & (dt.LINK | dt.RUN):
+                        continue
+                    for j, other in by_name[name]:
+                        if i == j or other.intersects(dep.spec):
+                            continue
+                        yield i, j, when, dep.spec
+
+    def proven_root_conflict(self, reusable):
+        """Follow only mandatory link/run edges, never a preferred candidate."""
+        if self.partial or self.root_pins or len(self.roots) < 2:
+            return None
+        targets: Dict[str, list] = {}
+        for root in self.roots:
+            if root.variants or root.versions != spack.version.any_version:
+                targets.setdefault(root.name, []).append(root)
+        if not targets:
+            return None
+        # Historical parents may not have the current recipe's edges.
+        historical = {s.name for s in spack.traverse.traverse_nodes(reusable)}
+        special = {"gcc", "llvm", "gcc-runtime", "glibc"}
+        pending = deque((root, ()) for root in self.roots)
+        seen = set()
+        # This budget limits proof discovery only. Exhaustion resumes normal search.
+        while pending and len(seen) < 512:
+            parent, path = pending.popleft()
+            if parent in seen or parent.name in historical or parent.name in special:
+                continue
+            seen.add(parent)
+            if not self.repo.exists(parent.fullname) or self.repo.is_virtual_safe(parent.fullname):
+                continue
+            pkg = self.repo.get_pkg_class(parent.fullname)
+            for when, deps in pkg.dependencies.items():
+                if when.edges_to_dependencies() or not parent.satisfies(when):
+                    continue
+                for dep in deps.values():
+                    required = dep.spec
+                    if not dep.depflag & (dt.LINK | dt.RUN) or required.name in special:
+                        continue
+                    chain = (*path, (parent, when, required))
+                    for child in targets.get(required.name, ()):
+                        reason = self.root_mismatch(child, required)
+                        if reason:
+                            lines = [
+                                f"Cannot unify '{child}' and '{chain[0][0]}': {reason}.",
+                                f"  '{child}' was requested explicitly.",
+                            ]
+                            for source, guard, target in chain:
+                                condition = f" when {guard}" if str(guard) else ""
+                                lines.append(f"  '{source}' requires '{target}'{condition}.")
+                            return "\n".join(lines)
+                    if len(chain) < 3 and required not in seen:
+                        pending.append((required, chain))
+        return None
+
+    def root_mismatch(self, child, required):
+        if not child.versions.intersects(required.versions):
+            return f"disjoint version constraints for '{child.name}'"
+        for name, value in required.variants.items():
+            if name not in child.variants or value.values not in ((True,), (False,)):
+                continue
+            if child.variants[name].values != (not value.values[0],):
+                continue
+            pkg = self.repo.get_pkg_class(child.fullname)
+            if not pkg.has_variant(name):
+                continue
+            definitions = pkg.variant_definitions(name)
+            if len(definitions) != 1:
+                continue
+            guard, variant = definitions[0]
+            if variant.variant_type == spack.variant.VariantType.BOOL and required.satisfies(
+                guard
+            ):
+                return f"conflicting values for '{child.name}' variant '{name}'"
+        return None
+
+    def direct_root_conflicts(self):
+        """Separate forced root conflicts from rules avoidable by changing a default."""
+        forced: List[dict] = []
+        conditional: List[dict] = []
+        assert self.recipes is not None
+        preferred = {}
+        for i, j, when, required in self.conflicting_root_edges():
+            root = self.roots[i]
+            if root.satisfies(when):
+                conflicts = forced
+            else:
+                if i not in preferred:
+                    pkg = self.repo.get_pkg_class(root.fullname)
+                    preferred[i] = next(
+                        (s for s in self.recipes.domain(pkg) if s.satisfies(root)), None
+                    )
+                if preferred[i] is None or not preferred[i].satisfies(when):
+                    continue
+                conflicts = conditional
+            conflicts.append(
+                {"root": i, "against": j, "requires": str(required), "when": str(when)}
+            )
+        return forced, conditional
+
+    def reconstruct(self, selected):
+        nodes: Dict[str, Spec] = {}
+        visiting, reasons = set(), []
+        if self.inventory:
+            from spack.solver.asp import ConcreteSpecsByHash
+
+            stored = ConcreteSpecsByHash()
+            for key, index in selected.items():
+                if key not in self.packages or key in self.externals:
+                    continue
+                spec = self.domains[key][index]
+                if not spec.concrete:
+                    continue
+                for child in self.edges[key, index]:
+                    if selected[child] not in self.reuse_pins[key, index, child]:
+                        raise RuntimeError(f"installed dependency changed: {spec} -> {child}")
+                stored.add(spec)
+                nodes[key] = stored[spec.dag_hash()]
+                self.reused[key] = spec.dag_hash()
+                reasons.append(f"reuse {spec}")
+
+        def visit(request, parent="root"):
+            key = self.dependency_domain(parent, selected[parent], request)
+            route = self.routes.get((parent, selected[parent], key))
+            if route:
+                key, allowed = self.choices[route, selected[route]]
+                if selected[key] not in allowed:
+                    raise RuntimeError(f"incorrect slot assignment for {request}")
+            if key == MPI:
+                key, index = self.proxies[selected[MPI]]
+                if selected[key] != index:
+                    raise RuntimeError("provider selection disagrees with virtual")
+            if key in visiting:
+                raise Unsupported(f"cycle through {key}")
+            if key in nodes:
+                return nodes[key]
+            visiting.add(key)
+            index = selected[key]
+            node = self.domains[key][index].copy()
+            pkg = self.packages[key]
+            if key not in self.externals and pkg.needs_commit(node.version):
+                commit = pkg.versions[node.version].get("commit") or ""
+                if not spack.version.is_git_commit_sha(commit):
+                    raise Unsupported(f"{label(node)}: unresolved Git provenance")
+                pkg._resolve_git_provenance(node)
+            nodes[key] = node
+            for rule in self.rules[key, index]:
+                if rule.spec.name == "c" and self.c_edges:
+                    for edge in self.c_edges:
+                        node.add_dependency_edge(
+                            edge.spec, depflag=edge.depflag, virtuals=edge.virtuals, direct=True
+                        )
+                    reasons.append(f"{rule.origin} via fixed GCC closure")
+                    continue
+                child = visit(rule.spec, key)
+                virtuals = (rule.spec.name,) if rule.spec.name != child.name else ()
+                node.add_dependency_edge(child, depflag=rule.flags, virtuals=virtuals, direct=True)
+                reasons.append(f"{rule.origin} -> {label(child)}")
+            visiting.remove(key)
+            return node
+
+        requests = [
+            s for i, s in enumerate(self.roots) if not self.partial or selected[f"@input:{i}"] == 0
+        ]
+        roots = [visit(s) for s in requests]
+        if self.cache.package_rules or self.cache.virtual_providers or self.cache.default_rules:
+            for node in spack.traverse.traverse_nodes(roots):
+                if self.cache.default_rules and node.name not in self.cache.package_rules:
+                    self.cache.load_rules(
+                        self.cache.default_rules, self.repo.get_pkg_class(node.name)
+                    )
+                if self.cache.policy_cost(node) is None:
+                    raise Unsupported(f"reconstructed {node} violates package configuration")
+                for edge in node.edges_to_dependencies():
+                    for virtual in edge.virtuals:
+                        permitted = self.cache.virtual_providers.get(virtual)
+                        if permitted and edge.spec.name not in permitted:
+                            raise Unsupported(f"reused {edge.spec} violates {virtual} policy")
+        spack.repo.freeze_provided_virtuals(roots, repo=self.repo)
+        for root in roots:
+            spack.spec._inject_patches_variant(root, repo=self.repo)
+        spack.spec.assign_hashes(roots, repo=self.repo)
+        scopes = [
+            scope
+            for i, scope in enumerate(self.scopes)
+            if not self.partial or selected[f"@input:{i}"] == 0
+        ]
+        for root, scope in zip(roots, scopes):
+            if not scope:
+                continue
+            for node in root.traverse():
+                for name, values in scope.items():
+                    if name in node.variants:
+                        pkg = self.repo.get_pkg_class(node.fullname)
+                        accepted = propagated_values(pkg, name, values, node)
+                        if accepted and set(node.variants[name].values) != set(accepted):
+                            raise Unsupported(f"{node.name}: propagation mismatch for {name}")
+        for root, abstract in zip(roots, requests if self.partial else self.original_roots):
+            if not root.satisfies(abstract):
+                raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")
+        for key, node in nodes.items():
+            if key in self.reused:
+                continue
+            if self.recipes and key not in self.externals:
+                self.recipes.validate(self.packages[key], node)
+                guards = self.recipes.guards.get((node.fullname, selected[key]), {})
+                for when, deps in self.packages[key].dependencies.items():
+                    if not any(d.depflag & ~dt.TEST for d in deps.values()):
+                        continue
+                    if when.edges_to_dependencies() and node.satisfies(
+                        when
+                    ) != self.recipes.active(node, when, guards):
+                        raise Unsupported(f"{key}: inconsistent dependency guard {when}")
+            for rule in self.rules[key, selected[key]]:
+                if not any(
+                    edge.spec.satisfies(rule.spec) and edge.depflag & rule.flags == rule.flags
+                    for edge in node.edges_to_dependencies()
+                ):
+                    raise RuntimeError(f"missing dependency: {rule.origin}")
+        problem = unification_problem(self, selected, nodes)
+        if problem:
+            raise Unsupported(problem[0])
+        return roots, reasons
+
+
+def exchange(metadata):
+    with subprocess.Popen(
+        [encoding.BINARY, "--live"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as proc:
+        assert proc.stdout is not None and proc.stdin is not None
+        try:
+            for number, line in enumerate(proc.stdout, 1):
+                metadata.ipc_bytes += len(line.encode())
+                message = json.loads(line)
+                if message.get("protocol") != 1:
+                    raise RuntimeError("unsupported provider protocol")
+                if "status" in message:
+                    if proc.wait() != 0:
+                        raise RuntimeError("provider failed after verdict")
+                    return message
+                if message.get("request") != number:
+                    raise RuntimeError("out of sequence metadata request")
+                start = time.perf_counter()
+                try:
+                    reply = metadata.expand(*message["expand"])
+                finally:
+                    metadata.expansion_s += time.perf_counter() - start
+                for key, ids in reply["domains"].items():
+                    if key in metadata.prefer:
+                        ids.sort(key=lambda i: i != metadata.prefer[key])
+                metadata.stream_edges[tuple(message["expand"])] = [k for k, _ in reply["requires"]]
+                payload = json.dumps(dict(reply, protocol=1, request=number))
+                metadata.ipc_bytes += len(payload.encode()) + 1
+                print(payload, file=proc.stdin, flush=True)
+            raise RuntimeError("provider exited without a verdict")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+
+
+def stream_preferences(metadata, selected):
+    """Try one alternate ordering, not a proof of optimality like MaxSAT."""
+    graph = {k: metadata.stream_edges[k, i] for k, i in selected.items()}
+    order = graphlib.TopologicalSorter(graph).static_order()
+    parents: Dict[str, int] = {}
+    for children in graph.values():
+        for child in children:
+            parents[child] = parents.get(child, 0) + 1
+    prefer = {}
+    score = [0, 0, 0, 0]
+    private: Dict[str, int] = {}
+    for key in order:
+        private[key] = sum(private[c] for c in graph[key] if parents[c] == 1)
+        if not metadata.recipes or key not in metadata.recipes.costs:
+            continue
+        index = selected[key]
+        costs = metadata.recipes.costs[key]
+        rank, changes = costs[index]
+        private[key] += rank
+        root = key in graph["root"]
+        level = 0 if root else 2
+        score[level] += rank
+        score[level + 1] += changes
+        if root and changes:
+            # Equal local penalties can impose different costs on shared dependencies.
+            for i, cost in enumerate(costs):
+                if (
+                    cost == costs[index]
+                    and metadata.domains[key][i] != metadata.domains[key][index]
+                ):
+                    prefer[key] = i
+                    break
+        elif not root:
+            # An older release can avoid a private build subtree with costly pins.
+            saving = sum(
+                private[child]
+                for child, flags in metadata.edges[key, index].items()
+                if flags == dt.BUILD and parents[child] == 1
+            )
+            for i, (other, _) in enumerate(costs):
+                if rank < other < rank + saving:
+                    prefer[key] = i
+                    break
+    return score, prefer
+
+
+def cut_cycle(metadata, packages, selected):
+    # Alternatives can form a cycle even though no valid installation may do so.
+    graph: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+    for key, index in selected.items():
+        for child, _ in packages[key][index].get("requires", ()):
+            graph.add(child, key)
+    try:
+        graph.prepare()
+        return False
+    except graphlib.CycleError as exc:
+        cycle = exc.args[1]
+    # One edge must be absent. Each active edge rules out its own position
+    # as the witness; this also works in the PubGrub explanation replay.
+    cut = f"@cycle:{len(metadata.cuts)}"
+    metadata.cuts[cut] = "dependency cycle: " + " -> ".join(cycle)
+    positions = range(len(cycle) - 1)
+    packages[cut] = [{"id": i, "requires": []} for i in positions]
+    for i, (parent, child) in enumerate(zip(cycle, cycle[1:])):
+        for candidate in packages[parent]:
+            if any(name == child for name, _ in candidate.get("requires", ())):
+                candidate["requires"].append((cut, [j for j in positions if j != i]))
+    return True
+
+
+def unification_problem(metadata, selected, nodes=None):
+    """Check root and sibling build sets, including their link/run closures."""
+    if metadata.partial and metadata.compiler_requests:
+        for i, request in enumerate(metadata.original_roots):
+            proxy = f"@input:{i}"
+            if selected[proxy]:
+                continue
+            key, _ = metadata.choices[proxy, 0]
+            index = selected[key]
+            if metadata.domains[key][index].concrete:
+                # The input proxy already checked the artifact's historical compiler.
+                continue
+            for edge in request.edges_to_dependencies():
+                languages = {
+                    rule.spec.name
+                    for rule in metadata.rules[key, index]
+                    if rule.spec.name in (*LANGUAGES, "fortran")
+                    and metadata.compiler_for(key, rule.spec.name, index) == edge.spec.name
+                }
+                if not languages or not languages.issuperset(edge.virtuals):
+                    return f"{request}: inactive compiler language", {proxy: [0], key: [index]}
+                compiler = CLANG if edge.spec.name == "llvm" else "builtin.gcc"
+                domain = metadata.domains[compiler]
+                if not domain[selected[compiler]].satisfies(edge.spec):
+                    # A deferred input must not constrain another root or a reused build.
+                    return f"{request}: incompatible compiler", {
+                        proxy: [0],
+                        key: [j for j, s in enumerate(metadata.domains[key]) if not s.concrete],
+                        compiler: [j for j, s in enumerate(domain) if not s.satisfies(edge.spec)],
+                    }
+    for parent, value in selected.items():
+        edges = metadata.edges.get((parent, value), {})
+        pending: List[Tuple[str, str, Tuple[str, ...]]] = [
+            (parent, child, ())
+            for child, flags in edges.items()
+            if parent == "root" or flags & dt.BUILD
+        ]
+        if parent == "root" and metadata.partial:
+            pending = [
+                (key, metadata.choices[key, 0][0], ())
+                for key, choice in selected.items()
+                if key.startswith("@input:") and choice == 0
+            ]
+        seen: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
+        while pending:
+            source, child, path = pending.pop()
+            index = selected[source]
+            path += (source,)
+            if child == MPI:
+                path += (MPI,)
+                child, _ = metadata.proxies[selected[MPI]]
+            route = metadata.routes.get((source, index, child))
+            if route:
+                path += (route,)
+                slot, _ = metadata.choices[route, selected[route]]
+            else:
+                slot = child
+            if child in seen:
+                other, previous = seen[child]
+                if other == slot:
+                    continue
+                return (
+                    f"{parent}: incompatible {child} slots in one build environment",
+                    {key: [selected[key]] for key in previous + path},
+                )
+            seen[child] = (slot, path)
+            children = metadata.edges.get((slot, selected[slot]), {})
+            pending.extend(
+                (slot, name, path) for name, flag in children.items() if flag & (dt.LINK | dt.RUN)
+            )
+        if not metadata.recipes:
+            continue
+        for child, (slot, path) in seen.items():
+            if metadata.domains[slot][selected[slot]].concrete:
+                continue
+            for when, constraint in metadata.recipes.cross_conflicts.get(child, ()):
+                target = f"{metadata.packages[child].namespace}.{constraint.name}"
+                if target not in seen:
+                    continue
+                other, previous = seen[target]
+                participants = ((slot, when), (other, constraint))
+                if not all(
+                    (nodes[k] if nodes else metadata.domains[k][selected[k]]).satisfies(pred)
+                    for k, pred in participants
+                ):
+                    continue
+                keys = {key: [selected[key]] for key in previous + path}
+                for k, pred in participants:
+                    if k not in keys:
+                        keys[k] = [
+                            i for i, s in enumerate(metadata.domains[k]) if s.satisfies(pred)
+                        ]
+                return f"{parent}: {child} conflicts({constraint}) when {when}", keys
+    return None
+
+
+def cut_unification(metadata, packages, selected):
+    problem = unification_problem(metadata, selected)
+    if not problem:
+        return False
+    message, keys = problem
+    cut = f"@unify:{len(metadata.cuts)}"
+    metadata.cuts[cut] = message
+    packages[cut] = [{"id": i, "requires": []} for i in range(len(keys))]
+    for i, (key, indices) in enumerate(keys.items()):
+        allowed = [j for j in range(len(keys)) if j != i]
+        for index in indices:
+            candidate = packages[key][index]
+            if "requires" not in candidate:
+                candidate["requires"] = []
+                metadata.incomplete.add((key, index))
+            candidate["requires"].append((cut, allowed))
+    return True
+
+
+def propagate_scopes(metadata, packages, offsets):
+    """Mirror selected paths, not every syntactically reachable recipe edge."""
+    domains = [
+        key
+        for key in packages
+        if key in metadata.domains or key.startswith(("@route:", "@target:"))
+    ]
+    for position, scope in enumerate(metadata.scopes):
+        if not scope:
+            continue
+        prefix = f"@scope:{position}:"
+        if prefix not in offsets:
+            source = f"@input:{position}" if metadata.partial else "root"
+            child = metadata.domain(metadata.roots[position])
+            allowed = list(range(len(packages[child])))
+            packages[source][0]["requires"].append((prefix + child, allowed))
+            offsets[prefix] = []
+        for key in domains:
+            shadow = prefix + key
+            if shadow in packages:
+                continue
+            offsets[shadow] = [0] * len(packages[key])
+            packages[shadow] = []
+            for i in range(len(packages[key])):
+                valid = key not in metadata.packages or metadata.accepts(key, i, scope)
+                packages[shadow].append({"id": i, "requires": [(key, [i] if valid else [])]})
+                if valid and key in metadata.packages:
+                    for name, values in scope.items():
+                        for value in values:
+                            sources = metadata.imposed.setdefault((key, (name, value)), set())
+                            sources.add((shadow, i))
+        for key in domains:
+            shadow = prefix + key
+            for i, candidate in enumerate(packages[key]):
+                edges = candidate.get("requires", ())
+                for child, allowed in edges[offsets[shadow][i] :]:
+                    if prefix + child in packages:
+                        packages[shadow][i]["requires"].append((prefix + child, allowed))
+                offsets[shadow][i] = len(edges)
+
+
+def reachable_discounts(metadata, unseen, groups):
+    """Overapproximate reachable directives, merging duplicate slots by recipe name."""
+    targets = [(metadata.packages[child].name, variant) for _, _, child, variant, _ in groups]
+    all_targets = set(targets)
+    reachable = {}
+    paths = {}
+    direct = {}
+    for key, pkg in metadata.packages.items():
+        reachable.setdefault(pkg.name, set())
+        if key in metadata.externals:
+            continue
+        for i, node in enumerate(metadata.domains[key]):
+            edges = {"gcc"} if pkg.name == "gcc-runtime" else set()
+            discounts = set()
+            for when, deps in pkg.dependencies.items():
+                if not node.satisfies(when, deps=False):
+                    continue
+                for dep in deps.values():
+                    if not dep.depflag & ~dt.TEST:
+                        continue
+                    child = dep.spec.name
+                    if child == "mpi":
+                        edges.update(metadata.providers)
+                    else:
+                        edges.add(metadata.virtuals.get(child, child))
+                    if child in (*LANGUAGES, "fortran"):
+                        edges.update(
+                            ("compiler-wrapper", "gcc-runtime", metadata.virtuals["libc"])
+                        )
+                    if child == "fortran":
+                        for capability in ("fortran-rt", "libgfortran"):
+                            edges.add(metadata.virtuals.get(capability, capability))
+                    for name, variant in dep.spec.variants.items():
+                        discounts.update((child, (name, v)) for v in variant.values)
+            direct[key, i] = discounts, edges
+            reachable[pkg.name].update(discounts & all_targets)
+            paths.setdefault(pkg.name, set()).update(edges)
+
+    # Unknown domains can introduce arbitrary new paths. Iterate to a fixed
+    # point because the union of alternative recipes need not be acyclic.
+    changed = True
+    while changed:
+        changed = False
+        for parent, edges in paths.items():
+            before = len(reachable[parent])
+            for child in edges:
+                reachable[parent].update(reachable.get(child, all_targets))
+            changed |= before != len(reachable[parent])
+    sources = {}
+    for candidate in unseen:
+        if candidate not in direct:
+            possible = all_targets
+        else:
+            possible, edges = direct[candidate]
+            for child in edges:
+                possible.update(reachable.get(child, all_targets))
+        for target in possible & all_targets:
+            sources.setdefault(target, []).append(candidate)
+    return [sources.get(target, []) for target in targets]
+
+
+def hidden_imposers(
+    encoding, packages, prices, roles, variants, cost, incomplete, metadata=None, groups=None
+):
+    """Bound the benefit of any as-yet unseen directives in the current domains."""
+    unseen = [
+        (key, i)
+        for key, domain in packages.items()
+        for i, candidate in enumerate(domain)
+        if "requires" not in candidate or (key, i) in incomplete
+    ]
+    if not unseen or not any(cost[level] for level, *_ in variants):
+        return []
+    discounts = (
+        reachable_discounts(metadata, unseen, groups)
+        if metadata is not None and not metadata.scoped
+        else [unseen] * len(variants)
+    )
+    if not any(discounts):
+        return []
+    if sum(map(len, discounts)) > 1_000_000:
+        raise Unsupported("variant verification exceeds the small-graph budget")
+    optimistic = [
+        (level, name, ids, sources + extra, weight)
+        for (level, name, ids, sources, weight), extra in zip(variants, discounts)
+    ]
+    bound = encoding.maxsat(
+        packages, prices, price_roles=roles, variant_prices=optimistic, lazy_cycle_checks=True
+    )
+    if bound["status"] != "optimal" or bound["cost"] > cost:
+        raise RuntimeError("invalid optimistic variant bound")
+    if bound["cost"] == cost:
+        return []
+    pending = [(k, i) for k, i in unseen if bound["selected"].get(k) == i]
+    if not pending:
+        raise RuntimeError("variant bound improved without an unexplored selection")
+    return pending
+
+
+def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
+    """Optimize a lower bound, then reveal the selected candidates' missing edges."""
+    packages: Dict[str, List[dict]] = {"root": [{"id": 0}]}
+    objectives: List[Dict[Tuple[str, int], int]] = [
+        dict() for _ in range(4 if metadata.recipes else 1)
+    ]
+    root_names = {root.name for root in metadata.roots}
+    price_roles = {}
+    variant_groups = {}
+    source_count = 0
+    scope_offsets = {}
+    inputs_by_key: Dict[str, Dict[str, Spec]] = {}
+    builds: Dict[Tuple[str, int], int] = {}
+    compiler_ties: Dict[Tuple[str, int], int] = {}
+    family_costs: Dict[Tuple[str, int], int] = {}
+    if metadata.inventory:
+        packages["@building"] = [{"id": i, "requires": []} for i in (0, 1)]
+    installed: List[Dict[Tuple[str, int], int]] = [{}, {}, {}, {}]
+    missing_defaults = (
+        {id(group[level]): {} for group in (objectives, installed) for level in (1, 3)}
+        if metadata.recipes
+        else {}
+    )
+    if metadata.limits:
+        objectives.extend(({}, {}, {}))
+    guard_ties: Dict[Tuple[str, int], int] = {}
+    requirement_costs: Dict[Tuple[str, int], int] = {}
+    external_ties: Dict[Tuple[str, int], int] = {}
+    target_costs: Dict[Tuple[str, int], int] = {}
+    runtime_costs: Dict[Tuple[str, int], int] = {}
+    built_mismatches: Dict[Tuple[str, int], int] = {}
+    reused_mismatches: Dict[Tuple[str, int], int] = {}
+    has_externals = any(s.external for group in metadata.inventory.values() for s in group)
+    price_targets = metadata.recipes and (metadata.inventory or len(metadata.recipes.targets) > 1)
+    skipped = {}
+    if metadata.partial:
+        # A witness prevents a zero-progress optimum when every remaining input fails.
+        packages["@progress"] = []
+        for i in range(len(metadata.roots)):
+            proxy = f"@input:{i}"
+            skipped[proxy, 1] = 1
+            packages["@progress"].append({"id": i, "requires": [(proxy, [0])]})
+            metadata.origins["@progress", i, proxy] = [f"solve input {i}"]
+        metadata.origins["root", 0, "@progress"] = ["at least one input must be solved"]
+    pending = [("root", 0)]
+    rounds: List[dict] = []
+    sent: Dict[str, List[int]] = {}
+    while True:
+        changed = False
+        for key, index in pending:
+            start = time.perf_counter()
+            try:
+                reply = metadata.expand(key, index)
+            except DomainChanged:
+                # Collect other new requests in this frontier before restarting.
+                changed = True
+                continue
+            finally:
+                metadata.expansion_s += time.perf_counter() - start
+            if metadata.partial and key == "root":
+                for (proxy, _), request in zip(skipped, metadata.roots):
+                    target, _ = metadata.choices[proxy, 0]
+                    inputs_by_key.setdefault(target, {})[proxy] = request
+            for child, ids in reply["domains"].items():
+                packages[child] = [{"id": i} for i in ids]
+                if metadata.recipes:
+                    # After a restart, replay previously learned rules on unchanged
+                    # domains in this frontier, not in another sequence of solves.
+                    cached = metadata.recipes.rules_cache.get(child, {})
+                    pending.extend((child, i) for i in cached)
+                # All proxy edges are known. Revealing them together avoids a
+                # zero-cost trial for each otherwise unexpanded provider or slot.
+                if child == MPI:
+                    for entry, (provider, candidate) in zip(packages[child], metadata.proxies):
+                        entry["requires"] = [(provider, [candidate])]
+                        if "mpi" in metadata.cache.virtual_providers:
+                            rank = metadata.providers.index(metadata.packages[provider].name)
+                            if rank:
+                                requirement_costs[child, entry["id"]] = rank
+                elif child == "@runtime" or child.startswith(("@compiler:", "@input:")):
+                    for entry in packages[child]:
+                        choice = metadata.choices.get((child, entry["id"]))
+                        entry["requires"] = [(choice[0], sorted(choice[1]))] if choice else []
+                elif child.startswith("@route:"):
+                    for entry in packages[child]:
+                        slot, allowed = metadata.choices[child, entry["id"]]
+                        entry["requires"] = [(slot, sorted(allowed))]
+                        penalty, number = metadata.route_costs[child, entry["id"]]
+                        # Prefer grouping build clients before breaking ties by release.
+                        if number:
+                            objectives[-2][child, entry["id"]] = number
+                        if penalty:
+                            objectives[-1][child, entry["id"]] = penalty
+                elif child in ("builtin.gcc", CLANG):
+                    domain = metadata.domains[child]
+                    ranks = compiler_version_ranks(domain)
+                    separate = metadata.inventory or (
+                        metadata.recipes and metadata.recipes.family_choices
+                    )
+                    penalties = compiler_ties if separate else objectives[0]
+                    ordered = sorted(ids, key=lambda i: ranks[domain[i].version])
+                    for rank, i in enumerate(ordered):
+                        if rank:
+                            penalties[child, i] = rank
+                else:
+                    pkg = metadata.packages[child]
+                    if price_targets and child not in metadata.externals:
+                        for i, candidate in enumerate(metadata.domains[child]):
+                            weight = metadata.recipes.target_rank[candidate.architecture.target]
+                            if weight:
+                                runtime = child == "builtin.gcc-runtime"
+                                costs_by_target = runtime_costs if runtime else target_costs
+                                costs_by_target[child, i] = weight
+                    if metadata.recipes and pkg.fullname in metadata.recipes.costs:
+                        root = child not in metadata.slots and pkg.name in root_names
+                        inputs = inputs_by_key.get(child, {})
+                        if inputs:
+                            root_key, dep_key = f"@root:{child}", f"@dep:{child}"
+                            price_roles[child] = (root_key, dep_key, list(inputs))
+                            levels = [(0, root_key), (2, dep_key)]
+                        else:
+                            levels = [(0 if root and not metadata.partial else 2, child)]
+                        costs = metadata.recipes.costs[pkg.fullname]
+                        if has_externals:
+                            externals = sorted(
+                                (s.dag_hash(), i)
+                                for i, s in enumerate(metadata.domains[child])
+                                if s.external
+                            )
+                            for rank, (_, i) in enumerate(externals):
+                                if rank:
+                                    external_ties[child, i] = rank
+                        for i, candidate in enumerate(metadata.domains[child]):
+                            family = metadata.recipes.families.get((child, i))
+                            if family and family != metadata.virtuals["c"]:
+                                family_costs[child, i] = 1
+                            fresh = i < len(costs)
+                            penalties = objectives if fresh else installed
+                            if fresh:
+                                rank = costs[i][0]
+                                changes = metadata.recipes.changed_variants[pkg.fullname, i]
+                            else:
+                                rank, changes = metadata.recipes.candidate_cost(pkg, candidate)
+                            for level, name in levels:
+                                if rank:
+                                    penalties[level][name, i] = rank
+                                for variant, weight, missing in changes:
+                                    if variant[1] in metadata.propagated.get(variant[0], ()):
+                                        continue
+                                    priority = penalties[level + 1]
+                                    if missing:
+                                        priority = missing_defaults[id(priority)]
+                                    group = (id(priority), name, child, variant, weight)
+                                    variant_groups.setdefault(group, []).append(i)
+                            if not fresh:
+                                continue
+                            n = sum(metadata.recipes.guards[pkg.fullname, i].values())
+                            # Preserve default dependency guards on ties, including
+                            # in partial rounds where the choice can be reused later.
+                            for guard in metadata.recipes.optional_guards.get(pkg.fullname, ()):
+                                n += not candidate.satisfies(guard)
+                            if n:
+                                guard_ties[child, i] = n
+                        if metadata.inventory or metadata.partial:
+                            builds.update({(child, i): 1 for i in range(len(costs))})
+                    elif child != "builtin.gcc-runtime":
+                        # The runtime's matching compiler already carries its version cost.
+                        objectives[0].update({(child, i): i for i in ids if i})
+                    if child in metadata.slots:
+                        objectives[-3].update({(child, i): 1 for i in ids})
+                if child in metadata.packages and metadata.cache.package_rules:
+                    for i, spec in enumerate(metadata.domains[child]):
+                        cost = metadata.cache.policy_cost(spec)
+                        if cost:
+                            requirement_costs[child, i] = cost
+            requires = reply["requires"]
+            if price_targets and key in metadata.packages and reply["unavailable"] is None:
+                parent = metadata.domains[key][index].architecture.target
+                for position, (child, allowed) in enumerate(requires):
+                    flags = metadata.edges[key, index].get(child, dt.NONE)
+                    if not flags & (dt.LINK | dt.RUN) or child in (
+                        "builtin.gcc-runtime",
+                        "builtin.glibc",
+                    ):
+                        continue
+                    groups = [[], [], []]
+                    for i in allowed:
+                        node = metadata.domains[child][i]
+                        mismatch = node.architecture.target != parent
+                        groups[1 + int(node.concrete) if mismatch else 0].append(i)
+                    if not groups[1] and not groups[2]:
+                        continue
+                    # Only the selected parent pays, once per link/run child.
+                    proxy = f"@target:{key}:{index}:{child}"
+                    entries = []
+                    for group, ids in enumerate(groups):
+                        if not ids:
+                            continue
+                        choice = len(entries)
+                        entries.append({"id": choice, "requires": [(child, ids)]})
+                        if group:
+                            penalties = built_mismatches if group == 1 else reused_mismatches
+                            penalties[proxy, choice] = 1
+                    packages[proxy] = entries
+                    origins = metadata.origins[key, index, child]
+                    metadata.origins[key, index, proxy] = origins
+                    for entry in entries:
+                        metadata.origins[proxy, entry["id"], child] = origins
+                    requires[position] = (proxy, list(range(len(entries))))
+            if key == "root" and metadata.partial:
+                requires.append(("@progress", list(range(len(metadata.roots)))))
+            if metadata.inventory and (key, index) in builds:
+                requires.append(("@building", [1]))
+            if reply["unavailable"] is not None:
+                packages.setdefault("@rejected", [])
+                requires = [("@rejected", [])]
+                for name, i in metadata.rejected:
+                    if name == key and i != index and "requires" not in packages[key][i]:
+                        packages[key][i]["requires"] = requires.copy()
+            packages[key][index].setdefault("requires", []).extend(requires)
+            metadata.incomplete.discard((key, index))
+
+        if changed:
+            raise DomainChanged
+        if metadata.scoped:
+            propagate_scopes(metadata, packages, scope_offsets)
+        if engine == "pubgrub":
+            result = encoding.solve(packages, measure=True, lazy_cycle_checks=True)
+        else:
+            prices = objectives
+            if metadata.partial and not metadata.inventory:
+                prices = [*objectives[:4], builds, *objectives[4:]]
+            if metadata.inventory:
+                prices = [
+                    *objectives[:4],
+                    builds,
+                    *objectives[4:],
+                    *installed[:2],
+                    metadata.compiler_prices,
+                    *installed[2:],
+                    compiler_ties,
+                ]
+            if metadata.recipes and metadata.recipes.family_choices:
+                prices = [*prices[:2], family_costs, *prices[2:]]
+                if not metadata.inventory:
+                    prices.append(compiler_ties)
+            if (
+                metadata.cache.package_rules
+                or metadata.cache.virtual_providers
+                or metadata.cache.default_rules
+            ):
+                prices = [requirement_costs, *prices]
+            if metadata.partial:
+                prices = [skipped, *prices]
+            if price_targets:
+                order = [built_mismatches, target_costs]
+                if metadata.cache.target_first:
+                    order.reverse()
+                prices = [*prices, *order, reused_mismatches, runtime_costs]
+            if has_externals:
+                prices = [*prices, external_ties]
+            if metadata.recipes:
+                # Keep levels stable across frames, including empty missing-default levels.
+                expanded = []
+                for price in prices:
+                    expanded.append(price)
+                    if id(price) in missing_defaults:
+                        expanded.append(missing_defaults[id(price)])
+                prices = expanded
+            priorities = {id(price): i for i, price in enumerate(prices)}
+            variant_prices = [
+                (
+                    priorities[level],
+                    name,
+                    ids,
+                    sorted(metadata.imposed.get((child, variant), ())),
+                    weight,
+                )
+                for (level, name, child, variant, weight), ids in variant_groups.items()
+            ]
+            result = encoding.maxsat(
+                packages,
+                [*prices, guard_ties] if metadata.recipes else prices,
+                worker=worker,
+                price_roles=price_roles,
+                variant_prices=variant_prices,
+                lazy_cycle_checks=True,
+                sent=sent if worker else None,
+            )
+            for field in metadata.worker_s:
+                metadata.worker_s[field] += result[field]
+            for i, level in enumerate(result["levels"]):
+                if len(metadata.levels) == i:
+                    metadata.levels.append({"seconds": 0.0, "calls": 0, "retained": 0})
+                for field in metadata.levels[i]:
+                    metadata.levels[i][field] += level[field]
+        metadata.ipc_bytes += result["request_bytes"] + result["response_bytes"]
+        metadata.rounds += 1
+        # Newly revealed imposing edges can remove an earlier variant charge.
+        count = sum(map(len, metadata.imposed.values()))
+        if (
+            rounds
+            and result["status"] == "optimal"
+            and count == source_count
+            and result["cost"] < rounds[-1]["cost"]
+        ):
+            raise RuntimeError("relaxed optimum decreased after adding dependencies")
+        source_count = count
+        rounds.append(
+            {
+                "expanded": len(pending),
+                "cost": result.get("cost"),
+                "sat_calls": result.get("sat_calls"),
+                "optimize_s": result.get("optimize_s"),
+                "peak_rss_kib": result["peak_rss_kib"],
+            }
+        )
+        recipes = metadata.recipes
+        if (
+            recipes
+            and not recipes.full_targets
+            and any(r.architecture and r.architecture.target for r in metadata.roots)
+            and (
+                result["status"] == "unsat"
+                or (metadata.partial and any(result["selected"][proxy] for proxy, _ in skipped))
+            )
+        ):
+            recipes.targets = list(recipes.target_rank)
+            recipes.full_targets = True
+            recipes.cached.clear()
+            recipes.matches_cache.clear()
+            recipes.rules_cache.clear()
+            raise DomainChanged
+        if result["status"] == "unsat":
+            if not explain:
+                # The factory needs clingo's full-domain verdict and diagnostic.
+                raise Unsupported("no solution in the restricted MaxSAT domains")
+            # Independently verify the relaxed contradiction and recover
+            # rule origins using PubGrub's existing derivation reporter.
+            proof = result
+            if engine != "pubgrub":
+                replay = time.perf_counter()
+                proof = encoding.solve(packages, measure=True, lazy_cycle_checks=True)
+                metadata.worker_s["replay_s"] = time.perf_counter() - replay
+                if proof["status"] != "unsat":
+                    raise RuntimeError("PubGrub did not confirm the MaxSAT conflict")
+                metadata.ipc_bytes += proof["request_bytes"] + proof["response_bytes"]
+            return {
+                "status": "unsat",
+                "diagnostic": proof["diagnostic"],
+                "causes": proof["causes"],
+                "expanded": metadata.requests,
+                "rounds": rounds,
+                "explanation_engine": "pubgrub",
+            }
+        selected = result["selected"]
+        if cut_cycle(metadata, packages, selected):
+            pending = []
+            continue
+        pending = [
+            (key, index)
+            for key, index in selected.items()
+            if "requires" not in packages[key][index] or (key, index) in metadata.incomplete
+        ]
+        if not pending and not cut_unification(metadata, packages, selected):
+            if engine == "maxsat-verify" and metadata.recipes:
+                pending = hidden_imposers(
+                    encoding,
+                    packages,
+                    [*prices, guard_ties],
+                    price_roles,
+                    variant_prices,
+                    result["cost"],
+                    metadata.incomplete,
+                    metadata,
+                    variant_groups,
+                )
+                if pending:
+                    continue
+            break
+    return {
+        "status": "sat",
+        "selected": selected,
+        "expanded": metadata.requests,
+        "rounds": rounds,
+        "rank_cost": sum(result["cost"]) if engine != "pubgrub" else None,
+        "objective_costs": result.get("cost"),
+    }
+
+
+def independent_results(indexed):
+    results = {}
+    for index, result in indexed:
+        if result["status"] != "sat":
+            return dict(result, failed_index=index)
+        results[index] = result
+    return {"status": "sat", "results": [results[i] for i in range(len(results))]}
+
+
+def resolve(
+    roots,
+    providers=None,
+    toolchain=None,
+    *,
+    engine="pubgrub",
+    duplicates="none",
+    reuse=False,
+    specs_factory=None,
+    cache=None,
+    unify=True,
+):
+    start = time.perf_counter()
+    if unify == "when_possible":
+        if engine not in ("maxsat", "maxsat-cold", "maxsat-factored", "maxsat-verify"):
+            return {"status": "unsupported", "diagnostic": "when_possible requires MaxSAT"}
+        remaining = list(range(len(roots)))
+        cache = RecipeCache()
+        inventory = {}
+        passes = []
+        hashes = {}
+        while remaining:
+            result = solve_round(
+                [roots[i] for i in remaining],
+                providers,
+                toolchain,
+                engine,
+                duplicates,
+                reuse if not passes else False,
+                specs_factory,
+                cache,
+                inventory,
+            )
+            if result["status"] != "sat":
+                return dict(
+                    result, passes=passes, remaining=remaining, wall_s=time.perf_counter() - start
+                )
+            indices = [remaining[i] for i in result.pop("solved")]
+            if not indices:
+                raise RuntimeError("round solved no inputs")
+            hashes.update(zip(indices, result["roots"]))
+            passes.append(dict(result, indices=indices))
+            remaining = [i for i in remaining if i not in hashes]
+        return dict(
+            status="sat",
+            passes=passes,
+            roots=[hashes[i] for i in range(len(roots))],
+            wall_s=time.perf_counter() - start,
+        )
+    if not unify:
+        cache = cache or RecipeCache()
+
+        def independent(root):
+            result = resolve(
+                [root],
+                providers,
+                toolchain,
+                engine=engine,
+                duplicates=duplicates,
+                reuse=reuse,
+                specs_factory=specs_factory,
+                cache=cache,
+            )
+            result["root"] = str(Spec(root))
+            return result
+
+        batch = independent_results((i, independent(root)) for i, root in enumerate(roots))
+        batch["wall_s"] = time.perf_counter() - start
+        return batch
+    return solve_round(
+        roots, providers, toolchain, engine, duplicates, reuse, specs_factory, cache
+    )
+
+
+def solve_round(
+    roots,
+    providers,
+    toolchain,
+    engine,
+    duplicates,
+    reuse,
+    specs_factory,
+    cache,
+    inventory=None,
+    *,
+    seed_versions=None,
+    sparse=False,
+    native=False,
+    timeout=0,
+):
+    start = time.perf_counter()
+    if engine == "maxsat-target-first":
+        if inventory is not None:
+            raise ValueError("target-first requires unified solves")
+        cache = copy.copy(cache) if cache else RecipeCache()
+        cache.target_first = True
+        engine = "maxsat-factored"
+    if engine == "maxsat-sparse":
+        sparse = True
+        engine = "maxsat"
+    if engine == "maxsat-factored":
+        engine = "maxsat"
+        relaxed = [Spec(root) for root in roots]
+        if not any(r.concrete for r in relaxed) and any(
+            r.architecture and r.architecture.target for r in relaxed
+        ):
+            for request in relaxed:
+                request.architecture = None
+            narrowed = copy.copy(cache) if cache else RecipeCache()
+            narrowed.version_filter = {}
+            args = (providers, toolchain, engine, duplicates, reuse, specs_factory)
+
+            # Never publish seed or rejected-round closures into later rounds.
+            def snapshot():
+                if inventory is None:
+                    return None
+                return {key: list(group) for key, group in inventory.items()}
+
+            attempt = solve_round(
+                relaxed,
+                *args,
+                copy.copy(narrowed),
+                snapshot(),
+                seed_versions=narrowed.version_filter,
+            )
+            if attempt["status"] == "sat":
+                seed_s = attempt["wall_s"]
+                attempt = solve_round(roots, *args, narrowed, snapshot())
+                if attempt["status"] == "sat" and (
+                    inventory is None or len(attempt["solved"]) == len(roots)
+                ):
+                    attempt["seed_s"] = seed_s
+                    attempt["wall_s"] = time.perf_counter() - start
+                    return attempt
+            # Restricted failure or incomplete coverage needs an unrestricted retry.
+            result = solve_round(roots, *args, cache, inventory)
+            result["fallback"] = (
+                "partial coverage" if attempt["status"] == "sat" else attempt["status"]
+            )
+            result["wall_s"] = time.perf_counter() - start
+            return result
+    metadata = None
+    deadline = None
+    try:
+        retained = {
+            i: root
+            for i, root in enumerate(roots)
+            if (native or inventory is not None) and isinstance(root, Spec) and root.concrete
+        }
+        requests = [retained[i].name if i in retained else root for i, root in enumerate(roots)]
+        if native and not cache.externals:
+            cache.read_package_rules(spack.context.default())
+        metadata = Metadata(requests, providers, toolchain, cache, partial=inventory is not None)
+        if metadata.recipes:
+            metadata.recipes.sparse = sparse
+        if inventory is not None:
+            metadata.inventory = inventory
+        if retained:
+            metadata.root_pins = {i: spec.dag_hash() for i, spec in retained.items()}
+            # Keep the locked link/run closure, but do not expose historical build
+            # tools as new reuse candidates outside the configured selector.
+            metadata.add_inventory(
+                spack.traverse.traverse_nodes(
+                    list(retained.values()), deptype=("link", "run") if native else "all"
+                )
+            )
+        if duplicates == "minimal":
+            metadata.limits = spack.context.default().config.get(
+                "concretizer:duplicates:max_dupes", {}
+            )
+        elif duplicates != "none":
+            raise Unsupported(f"duplicate strategy: {duplicates}")
+        inventory_start = time.perf_counter()
+        if native and not cache.externals:
+            # Filter against the original requests, before stripping compiler
+            # constraints or replacing retained roots with their package names.
+            selected = cache.selector.reusable_specs(roots, policy=metadata.recipes.policy)
+            conflict = metadata.proven_root_conflict(selected)
+            if conflict:
+                return {"status": "proven_conflict", "diagnostic": conflict}
+            metadata.add_inventory(selected)
+            # Compiler detection must not reintroduce filtered external specs.
+            eligible = {s.dag_hash() for s in selected if s.external}
+            for key, group in host_toolchain(metadata.repo).items():
+                allowed = [s for s in group if s.dag_hash() in eligible]
+                if allowed:
+                    metadata.externals[key] = allowed
+            if "builtin.glibc" not in metadata.externals:
+                raise Unsupported("host libc excluded by reuse policy")
+        elif not native and (
+            reuse
+            or (
+                metadata.recipes
+                and engine.startswith("maxsat")
+                and metadata.cache.selector is None
+            )
+        ):
+            if engine == "pubgrub":
+                raise Unsupported("local reuse requires MaxSAT optimization")
+            config = spack.context.default().config
+            with config.override("concretizer:reuse", local_reuse(reuse, specs_factory)):
+                metadata.index_reuse(specs_factory)
+        ready = time.perf_counter()
+        restarts = 0
+        stream = engine == "pubgrub" and not metadata.limits
+        if timeout:
+            deadline = time.monotonic() + timeout
+        session = (
+            encoding.maxsat_worker(deadline)
+            if engine in ("maxsat", "maxsat-verify")
+            else contextlib.nullcontext()
+        )
+        with session as worker:
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise encoding.SearchTimeout
+                try:
+                    if stream:
+                        result = exchange(metadata)
+                        if result["status"] == "sat":
+                            try:
+                                score, prefer = stream_preferences(metadata, result["selected"])
+                                if unification_problem(metadata, result["selected"]):
+                                    stream = False
+                                    raise DomainChanged
+                            except graphlib.CycleError:
+                                # Replay through snapshots, which can retain cycle cuts.
+                                stream = False
+                                raise DomainChanged from None
+                            if prefer:
+                                trial = Metadata(roots, providers, toolchain)
+                                trial.recipes = metadata.recipes
+                                trial.externals = metadata.externals
+                                trial.prefer = prefer
+                                try:
+                                    alternative = exchange(trial)
+                                    if alternative["status"] == "sat":
+                                        choices = alternative["selected"]
+                                        cost, _ = stream_preferences(trial, choices)
+                                        if cost < score and not unification_problem(
+                                            trial, choices
+                                        ):
+                                            metadata, result, trial = trial, alternative, metadata
+                                except (Unsupported, graphlib.CycleError):
+                                    pass
+                                finally:
+                                    metadata.ipc_bytes += trial.ipc_bytes
+                                    metadata.expansion_s += trial.expansion_s
+                    elif engine in ("pubgrub", "maxsat", "maxsat-cold", "maxsat-verify"):
+                        result = exchange_snapshots(
+                            metadata,
+                            engine=engine,
+                            encoding=encoding,
+                            worker=worker,
+                            explain=not native,
+                        )
+                    else:
+                        raise ValueError(f"unknown live engine: {engine}")
+                    break
+                except DomainChanged:
+                    restarts += 1
+                    previous = metadata
+                    metadata = Metadata(
+                        requests, providers, toolchain, previous.cache, partial=previous.partial
+                    )
+                    metadata.root_pins = previous.root_pins
+                    metadata.recipes = previous.recipes
+                    metadata.limits = previous.limits
+                    metadata.inventory = previous.inventory
+                    metadata.expansion_s = previous.expansion_s
+                    metadata.ipc_bytes = previous.ipc_bytes
+                    metadata.rounds = previous.rounds
+                    metadata.worker_s = previous.worker_s
+                    metadata.levels = previous.levels
+                    metadata.root_conflicts = previous.root_conflicts
+        result["total_rounds"] = metadata.rounds
+        if result["status"] == "unsat" and CLANG in metadata.domains:
+            raise Unsupported("restricted LLVM provider choices cannot prove unsatisfiability")
+        if engine != "pubgrub":
+            result["worker_s"] = metadata.worker_s
+            result["levels"] = metadata.levels
+        result["restarts"] = restarts
+        result["cycle_cuts"] = sum(c.startswith("@cycle:") for c in metadata.cuts)
+        result["unification_cuts"] = len(metadata.cuts) - result["cycle_cuts"]
+        solved = time.perf_counter()
+        if seed_versions is not None and result["status"] == "sat":
+            for key, index in result["selected"].items():
+                if key in metadata.packages:
+                    candidate = metadata.domains[key][index]
+                    seed_versions.setdefault(candidate.fullname, set()).add(candidate.version)
+            return {"status": "sat", "wall_s": time.perf_counter() - start}
+        if result["status"] == "sat":
+            specs, result["reasons"] = metadata.reconstruct(result["selected"])
+            if metadata.partial:
+                result["solved"] = [
+                    i for i in range(len(roots)) if result["selected"][f"@input:{i}"] == 0
+                ]
+                if native and len(result["solved"]) < len(roots):
+                    metadata.add_inventory(spack.traverse.traverse_nodes(specs))
+            if native:
+                return {
+                    "status": "sat",
+                    "specs": specs,
+                    "solved": result.get("solved", list(range(len(roots)))),
+                    "cost": result["objective_costs"],
+                    "rounds": metadata.rounds,
+                    "restarts": restarts,
+                    "reused_hashes": sorted(set(metadata.reused.values())),
+                }
+            result["roots"] = [s.dag_hash() for s in specs]
+            result["nodes"] = {
+                s.dag_hash(): {
+                    "spec": label(s),
+                    "external": s.external,
+                    "target": str(s.target),
+                    "package": s.name,
+                    "version": str(s.version),
+                    "variants": str(s.variants),
+                    "edges": sorted(
+                        (e.spec.dag_hash(), dt.flag_to_tuple(e.depflag), e.virtuals)
+                        for e in s.edges_to_dependencies()
+                    ),
+                }
+                for s in spack.traverse.traverse_nodes(specs)
+            }
+        else:
+            if metadata.root_proof:
+                result["reasons"] = metadata.root_proof
+                result["diagnostic"] = "; ".join(metadata.root_proof)
+                result["explanation_engine"] = "direct root contradiction"
+                if metadata.build_proof:
+                    result["build_conflict"] = metadata.build_proof
+                    result["explanation_engine"] = "mandatory build conflict"
+            else:
+                result["reasons"] = metadata.explain(result["causes"])
+            if metadata.recipes:
+                forced, conditional = metadata.root_conflicts or ([], [])
+                result["direct_conflicts"] = forced
+                result["conditional_conflicts"] = conditional
+        result["phase_s"] = {
+            "setup": inventory_start - start,
+            "expand": metadata.expansion_s,
+            "rust_and_ipc": solved - ready - metadata.expansion_s,
+            "reconstruct_or_explain": time.perf_counter() - solved,
+        }
+        if metadata.cache.selector is not None or metadata.partial:
+            result["phase_s"]["inventory"] = ready - inventory_start
+        if reuse or metadata.partial:
+            result["eligible_hashes"] = sorted(
+                spec.dag_hash()
+                for specs in metadata.inventory.values()
+                for spec in specs
+                if not spec.external
+            )
+            result["reused_hashes"] = sorted(
+                set(metadata.reused.values()).intersection(result["eligible_hashes"])
+            )
+        if metadata.partial and result["status"] == "sat" and len(result["solved"]) < len(roots):
+            metadata.add_inventory(spack.traverse.traverse_nodes(specs))
+        result["ipc_bytes"] = metadata.ipc_bytes
+    except Unsupported as exc:
+        # Python metadata expansion can outlast the worker without touching its pipes.
+        if deadline is not None and time.monotonic() >= deadline:
+            raise encoding.SearchTimeout from exc
+        result = {"status": "unsupported", "diagnostic": str(exc)}
+        if metadata:
+            result["expanded"] = metadata.requests
+            result["active_rules"] = [r.origin for rules in metadata.rules.values() for r in rules]
+    result["wall_s"] = time.perf_counter() - start
+    if metadata:
+        result["domains"] = {key: len(domain) for key, domain in metadata.domains.items()}
+        if metadata.recipes:
+            result["profile"] = "declared-recipes"
+        if MPI in metadata.domains:
+            result["mpi_providers"] = metadata.providers
+    return result
