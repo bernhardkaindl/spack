@@ -20,3 +20,20 @@ versioned requests. No new solver changes or measurements yet.
   small isolated real inputs. Check ordered roots, dependency variants,
   hashes, edges, optimization costs, status and diagnostics as well as
   native calls and grounding. No large benchmark or default change.
+
+## 2026-12-31 - baseline and emitted facts
+
+* Verified this worktree's `bin/spack python` uses 5.5.0 LEGACY, stock
+  `clingo` by default, bootstrap off, and a private empty install tree,
+  config and caches. Restored missing pytest and mypy only in scratch.
+* With the cache off, the p332 implementation solved mock `fftw@1.0+mpi`
+  and `fftw@1.0~mpi` as `fresh` / `fresh` (both ground, call 0). Identical
+  unversioned `fftw+mpi` twice gave `initial` / `reuse` (calls 0 / 1):
+  real control reuse, but **not** a Boolean edit.
+* Compared setup-only output for `quantum-espresso@=1.0+invino` followed
+  by `fftw@1.0+mpi` in the same request, versus both off. Aside from
+  comments, only the two reasons, effect messages, imposed Boolean values,
+  CLI defaults and two additional possible values changed. The imposed
+  `node_version_satisfies` facts stayed fixed, with `=1.0` and `1.0`
+  distinct. Spack's `{name}{@versions}` formatter preserves that distinction.
+  This supports a narrow extension; parity and guard validation are pending.
