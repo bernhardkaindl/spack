@@ -2377,8 +2377,211 @@ python3 "$qa/paired.py" --maxsat-only --check-cold --unify when_possible \
     --duplicates minimal --pairs 2 --case rounds-versions --case rounds-variants
 ```
 
-**Next: P3.6.** Measure and reduce the added cost of conditional pricing
-without weakening the DAG checks. Extend inventory replay to a frozen
-build cache and included environments. Keep source filtering separate
-from retained concrete pins. Virtual-root preferences, propagated
-variants, arbitrary equal-cost ties and production dispatch remain open.
+### P3.6: Proven root roles and reuse sources
+
+The [decision notes](../solver/maxsat-design-considerations.rst) separate
+required policy from optional optimization. If the synthetic root requires
+an input and earlier objective clauses forbid every alternative to solving
+it, reuse the candidate literals as root prices and suppress dependency
+prices. Ambiguous roles retain both gates. Never infer a permanent role
+from one optimal model.
+
+The QA adapter accepts explicit `from` policies through Spack's selector.
+A temporary included lockfile test checks inclusion, exclusion and a
+retained hash independent of the exclusion. `--buildcache` on the paired
+runner feeds `--inventory` records to the mirror query instead of the
+local factory. This tests mirror eligibility and selection, not network
+access or fetching binaries. The snapshot was taken from the local store,
+not a survey of actual mirror contents.
+
+Median process seconds, two reversed pairs each, `when_possible`, minimal
+duplicates, answer cache off. All eight pairs matched on round coverage,
+typed DAGs and reuse decisions. A cross-revision run was discarded.
+
+| HPC 100 | Source | clingo | MaxSAT |
+| --- | --- | ---: | ---: |
+| Compatible | none | 33.611 | 17.688 |
+| Serial HDF5 | none | 46.476 | 21.340 |
+| Compatible | frozen mirror | 44.272 | 19.996 |
+| Serial HDF5 | frozen mirror | 57.942 | 24.696 |
+
+Mirror replay selected 64 hashes in round one. The serial case again
+split 99 + 1 and reused eight hashes in round two with either source.
+The no-reuse results do **not** demonstrate recovery of the P3.5 slowdown.
+Next isolate gate construction and build-count optimization on identical
+snapshots before changing more policy.
+
+```bash
+qa=share/spack/qa/pubgrub
+inventory=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inventory"
+python3 "$qa/paired.py" --maxsat-only --unify when_possible --duplicates minimal \
+    --pairs 2 --case hpc-100 --case serial-hdf5-100
+python3 "$qa/paired.py" --maxsat-only --unify when_possible --duplicates minimal \
+    --pairs 2 --case serial-hdf5-100 --case hpc-100 --reuse true --inventory "$inventory" --buildcache
+rm "$inventory"
+```
+
+### P3.8: Configured host externals
+
+The builtin MaxSAT adapter now runs Spack's reusable-spec selector even
+with `reuse: false`: this disables installed binaries, not configured
+externals. The selector uses Spack's completion parser. Normalized
+`buildable: false` rules reject fresh candidates, not concrete hashes.
+External targets may be ancestors of the host target on the same OS
+and platform. The fixed GCC/glibc path remains separate.
+
+`BuiltinRecipes.test_configured_externals` compares competing M4 versions
+against clingo under `architecture_only` and `default_variants`, then
+checks a pinned external and a missing version with builds forbidden.
+This does not establish parity for arbitrary toolchains, module-only
+entries, declared external dependency graphs or equal-version ties.
+
+One `paired.py --maxsat-only --unify when_possible --duplicates minimal
+--pairs 1 --case serial-hdf5-100 --case hpc-100` regression run matched
+both DAGs. Process seconds (clingo / MaxSAT): 52.07 / 24.35 for the split,
+36.57 / 19.54 for compatible inputs. These are host-default workloads,
+not external-heavy benchmarks; tests ran concurrently.
+
+### P3.7: Isolating optimization costs
+
+After rebuilding the P3.6 worker, run:
+
+```bash
+bin/spack python share/spack/qa/pubgrub/profile_rounds.py
+bin/spack python share/spack/qa/pubgrub/profile_rounds.py --conflict
+```
+
+The [profiler](../../../../share/spack/qa/pubgrub/profile_rounds.py)
+captures each live delta and answer once. Replay the same sequence,
+including domain restarts and worker boundaries, twice in opposite orders.
+Full replay must match every objective vector and selected candidate.
+Static pricing treats every pending slot as a root. The no-build control
+empties the build priority without renumbering later levels. Neither
+control is a valid replacement solver: a different selection would
+normally change which edges Python learns next.
+
+HPC 100, `when_possible`, minimal duplicates, no initial reuse. Median
+seconds summed over frames; worker time includes serialization and IPC
+but not capture, subprocess launch or Python graph processing.
+
+| Inputs | Pricing | Build cost | Worker s | Encode s | Optimize s | SAT calls | New cores |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Compatible | conditional | yes | 6.817 | 1.295 | 4.659 | 6225 | 5627 |
+| Compatible | static | yes | 6.518 | 1.270 | 4.477 | 6225 | 5627 |
+| Compatible | conditional | no | 5.638 | 1.242 | 3.664 | 3553 | 3028 |
+| Compatible | static | no | 5.607 | 1.283 | 3.621 | 3553 | 3028 |
+| Serial HDF5 | conditional | yes | 9.223 | 1.706 | 6.403 | 8008 | 7146 |
+| Serial HDF5 | static | yes | 8.800 | 1.709 | 6.070 | 8008 | 7146 |
+| Serial HDF5 | conditional | no | 8.064 | 1.699 | 5.369 | 4751 | 3981 |
+| Serial HDF5 | static | no | 7.543 | 1.700 | 4.946 | 4751 | 3981 |
+
+Single capture expansion / reconstruction times were 5.09 / 2.18 s
+compatible and 5.89 / 2.23 s split 99 + 1. Build optimization itself
+used 680 calls and 565 new cores (0.660 s), or 752 and 604 (0.752 s)
+on the split. More calls disappeared at later priorities than at the
+build level itself. Static pricing saved 0.18–0.33 s of optimizer time
+with builds enabled but no calls. These controls do not explain the
+entire end-to-end gap to P3.4. Keep both policies and defer the more
+complex [slot cost experiment](../solver/maxsat-build-count.md).
+
+### P3.9: External graphs and mixed inventories
+
+The QA scope supplies six external entries including a module-only CMake
+and an M4 link to libsigsegv by ID. Spack resolves IDs before the adapter
+pins concrete link/run dependencies. Compare external hashes in the DAG,
+not as local binary reuse. A first mixed run missed installed Bison:
+both candidates were 3.8.2, but the external targeted generic x86_64.
+Rank host then ancestor targets after reuse preferences. A final external
+hash rank makes otherwise tied choices independent of declaration order;
+it matched the two M4 prefixes tested, not a guaranteed clingo tie rule.
+This is not general target configuration or compiler mixing support.
+
+```bash
+qa=share/spack/qa/pubgrub
+inventory=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inventory"
+for reuse in false true; do
+    python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 1 \
+        --config-scope "$qa/external-scope" --case m4 --case hpc-100 \
+        --reuse "$reuse" --inventory "$inventory"
+done
+rm "$inventory"
+```
+
+Single concurrent HPC 100 pairs matched graphs: clingo / MaxSAT process
+seconds 35.53 / 18.33 without local reuse and 41.13 / 18.06 with 64
+reused hashes. Initial M4 inventory setup took 0.27 s with this scope
+versus 0.17 s in two host-default runs. This includes selector setup,
+not just external parsing; timings are exploratory.
+
+### P3.10: Bounded target selection
+
+The builtin adapter uses Spack's `NoStaticAnalysis.candidate_targets`
+and `target_sort_key` for granularity, host compatibility and
+`packages:all:target`. To avoid multiplying every recipe domain by the
+whole architecture family, fresh recipes get the preferred target and
+the best match for each requested root target or range. Reused nodes
+retain their concrete targets. Link/run children must run on the parent
+target; build-only tools can keep the preferred host target. Check GCC
+optimization flag support before accepting a language edge.
+
+`BuiltinRecipes.test_target_domains` compares ordered root hashes with
+clingo. On Zen 2, a Haswell M4 with host compatibility disabled required
+a shared x86_64_v3 GCC runtime for Haswell and Zen 2 clients. Runtime
+candidates therefore include ancestors when targets differ. With generic
+granularity, M4 and Bison selected the same external hashes as clingo
+despite a frozen local inventory containing Zen 2 builds.
+
+Single concurrent `--duplicates minimal --maxsat-only --pairs 1 --case m4
+--case hpc-100` regression runs (clingo / MaxSAT process seconds): default
+M4 14.71 / 1.37 and HPC 100 37.77 / 17.35; with the P3.9 scope and local
+reuse M4 15.07 / 1.66 and HPC 100 42.33 / 17.43. All matched DAGs.
+These are not measurements of multi-target HPC solves.
+
+This is not full target parity. In particular, other shared libraries
+may need intermediate ancestors, target mismatch penalties are not
+modeled separately, and a sparse-domain failure does not prove general
+infeasibility. Platform, OS and compiler family remain fixed.
+
+### P3.11: Target refinement and mismatch costs
+
+For explicit targets, retry a sparse contradiction or skipped input with
+all configured targets before accepting the conflict or reduced coverage.
+Invalidate candidate, match and rule caches together. The shared-target
+regression uses Haswell libpng and Zen 2 libtiff: their shared zlib-ng
+needs x86_64_v3, not either client's target. Contradictory M4 roots
+remain unsatisfiable after refinement. The retry is bounded: the streamed
+worker accepts up to 8192 candidates for mixed targets (Boost exceeded
+4096); the single-target recipe budget stays at 4096. Larger domains
+remain unsupported. A successful sparse solve does not prove optimality
+over every unmaterialized target.
+
+An auxiliary edge choice groups allowed children into matches, mismatched
+builds and mismatched concrete nodes. Only a selected parent pays, once
+per link/run child. Order built mismatches before target rank, then reused
+mismatches and runtime target rank. Exclude GCC runtime and libc edges
+from mismatch charges. With one target and no inventory, skip these levels.
+Only propagating targets down from explicit parents was faster but returned
+different hashes: build tools can also benefit from matching shared children.
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 1 \
+    --case target-10 --case target-100 --case hpc-100
+```
+
+Single pairs on Zen 2, run concurrently with tests, matched all DAGs.
+Mixed cases pin HDF5 to x86_64 and NetCDF-C to Zen 2. Process seconds:
+
+| Inputs | clingo | MaxSAT |
+|---|---:|---:|
+| Mixed 10 | 26.17 | 5.26 |
+| Mixed 100 | 39.50 | 151.43 |
+| Default 100 | 38.85 | 19.73 |
+
+The mixed 100 regression blocks performance parity. Rust and IPC took
+135.50 s, expansion 12.16 s and reconstruction 2.62 s. Profile the
+objective levels and candidate expansion before changing policy; evaluate
+factoring target choices out of version/variant candidates.

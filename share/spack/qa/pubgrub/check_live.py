@@ -241,6 +241,68 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_shared_target_refinement(self):
+        host = spack.spec.ArchSpec.default_arch().target
+        if host.name not in ("zen2", "haswell"):
+            self.skipTest("requires one of the two x86_64_v3 clients as host")
+        roots = ["libpng target=haswell", "libtiff target=zen2"]
+        with spack.config.CONFIG.override("concretizer:targets:host_compatible", False):
+            expected = reference(roots)
+            trial = resolve(roots)
+            self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+            self.assertEqual(trial["roots"], [s.dag_hash() for s in expected])
+            self.assertGreater(trial["restarts"], 0)
+            conflict = resolve(["m4 target=haswell", "m4 target=zen2"])
+            self.assertEqual(conflict["status"], "unsat")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_target_domains(self):
+        host = spack.spec.ArchSpec.default_arch().target
+        if host.family.name != "x86_64":
+            self.skipTest("x86_64 target cases")
+        other = "haswell" if host.name != "haswell" else "zen"
+        config = spack.config.CONFIG
+        for path, value, root in (
+            ("concretizer:targets:granularity", "generic", "m4+sigsegv"),
+            ("packages:all:target", ["x86_64"], "m4+sigsegv"),
+            ("concretizer:targets:host_compatible", True, "m4+sigsegv target=x86_64"),
+            ("concretizer:targets:host_compatible", True, "m4 target=x86_64:x86_64_v2"),
+            ("concretizer:targets:host_compatible", False, f"m4+sigsegv target={other}"),
+        ):
+            with self.subTest(root=root, path=path), config.override(path, value):
+                expected = reference([root])[0]
+                trial = resolve([root])
+                self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                self.assertEqual(trial["roots"], [expected.dag_hash()])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_external_ties_and_modules(self):
+        entries = [{"spec": "m4@1.4.19", "prefix": f"/opt/{name}"} for name in ("a", "b")]
+        module = {"spec": "m4@1.4.19", "modules": ["m4/1.4.19"]}
+        for choices in (entries, entries[::-1], [module]):
+            with spack.config.CONFIG.override("packages:m4:externals", choices):
+                expected = reference(["m4"])[0]
+                self.assertTrue(expected.external)
+                self.assertEqual(resolve(["m4"])["roots"], [expected.dag_hash()])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_configured_externals(self):
+        config = spack.config.CONFIG
+        entries = [{"spec": f"m4@{v}", "prefix": f"/opt/m4-{v}"} for v in ("1.4.18", "1.4.19")]
+        with config.override("packages:m4:externals", entries):
+            for mode in ("architecture_only", "default_variants"):
+                with config.override("concretizer:externals:completion", mode):
+                    expected = reference(["m4"])[0]
+                    self.assertTrue(expected.external)
+                    trial = resolve(["m4"])
+                    self.assertEqual(trial["status"], "sat", trial)
+                    self.assertEqual(trial["roots"], [expected.dag_hash()])
+            with config.override("packages:m4:buildable", False):
+                expected = reference(["m4@1.4.18"])[0]
+                self.assertEqual(resolve(["m4@1.4.18"])["roots"], [expected.dag_hash()])
+                self.assertEqual(resolve(["m4@1.4.17"])["status"], "unsat")
+
     def test_release_conditional_build_system(self):
         metadata = live["Metadata"](["sz@1.4.12.3"], None, None)
         key = metadata.domain(metadata.roots[0])
@@ -373,8 +435,12 @@ class BuiltinRecipes(unittest.TestCase):
             source.add("libsigsegv@2.15")
             source.add_concrete_spec(Spec("libsigsegv@2.15"), kept)
             source.write()
-            env = ev.create_in_dir(pathlib.Path(directory) / "consumer", with_view=False,
-                                   include_concrete=[source.path])
+            consumer = pathlib.Path(directory) / "consumer"
+            consumer.mkdir()
+            (consumer / "spack.yaml").write_text(
+                "spack:\n  include: [../source/spack.lock]\n  specs: []\n  view: false\n"
+            )
+            env = ev.Environment(str(consumer))
             env.include_concrete_envs()
             factory = ReusableSpecsFactory(env=env, group=DEFAULT_USER_SPEC_GROUP)
             policy = {"from": [{"type": "environment", "include": ["libsigsegv"]}]}

@@ -380,6 +380,7 @@ def main():
         choices=("control", "conflict"),
         help="pin JupyterLab 4.6 and add a compatible or incompatible JSON Schema root",
     )
+    twins.add_argument("--mixed-targets", action="store_true", help="pin HDF5 to the CPU family")
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
     parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
@@ -404,6 +405,12 @@ def main():
     if args.roots and args.conflict:
         parser.error("--conflict applies only to the baseline prefixes")
     roots = args.roots or ROOTS[: args.size]
+    if args.mixed_targets:
+        host = spack.spec.ArchSpec.default_arch().target
+        if args.roots or host == host.family:
+            parser.error("--mixed-targets needs a specialized host and the HPC prefix")
+        roots[0] += f" target={host.family}"
+        roots[1] += f" target={host}"
     if args.conflict:
         roots[0] = "hdf5~mpi"
     if args.jupyter:

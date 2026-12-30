@@ -68,7 +68,7 @@ impl Request {
             self = old;
         }
         for (name, size) in sizes {
-            if self.fixture.packages.contains_key(&name) || size > 4096 {
+            if self.fixture.packages.contains_key(&name) || size > 8192 {
                 return Err(format!("redefined or oversized live domain {name}"));
             }
             let domain = (0..size)

@@ -17,6 +17,8 @@ from typing import Dict, List, NamedTuple, Tuple
 
 import graphlib
 
+import spack.vendor.archspec.cpu
+
 import spack.compilers.config
 import spack.compilers.libraries as libraries
 import spack.context
@@ -24,6 +26,7 @@ import spack.deprecation
 import spack.deptypes as dt
 import spack.externals
 import spack.package_base
+import spack.package_prefs
 import spack.repo
 import spack.spec
 import spack.traverse
@@ -71,10 +74,12 @@ def local(spec):
     return spec
 
 
-def fresh_node(pkg, version):
+def fresh_node(pkg, version, target=None):
     spec = Spec(pkg.fullname)
     spec.versions = spack.version.VersionList([version])
     spec.architecture = spack.spec.ArchSpec.default_arch()
+    if target is not None:
+        spec.architecture.target = target
     for flag in spack.spec.FlagMap.valid_compiler_flags():
         spec.compiler_flags[flag] = []
     return spec
@@ -286,12 +291,45 @@ class RecipeCache:
         self.versions = {}
         self.externals = {}
         self.selector = None
+        self.nonbuildable = set()
+        self.compiler_targets = {}
 
 
 class RecipeDomains:
     """Declared versions and demand-driven variant choices, shared across refinements."""
 
     def __init__(self, roots, providers, repo, cache):
+        from spack.solver.input_analysis import NoStaticAnalysis
+
+        config = spack.context.default().config
+        analysis = NoStaticAnalysis(configuration=config, repo=repo)
+        targets = analysis.candidate_targets()
+        if not targets:
+            raise Unsupported("no configured target candidates")
+        if not config.get("concretizer:targets:host_compatible"):
+            for root in roots:
+                if not root.architecture or not root.architecture.target_concrete:
+                    continue
+                requested = spack.vendor.archspec.cpu.TARGETS.get(str(root.target))
+                if not requested or requested.family != targets[0].family or requested in targets:
+                    continue
+                targets.append(requested)
+                targets.extend(t for t in requested.ancestors if t not in targets)
+        preference = spack.package_prefs.target_sort_key(config)
+        targets.sort(key=lambda t: preference(Spec(f"target={t}")))
+        self.target_rank = {t: i for i, t in enumerate(targets)}
+        # Materialize only the preferred target and alternatives demanded by inputs.
+        self.targets = targets[:1]
+        self.full_targets = False
+        for root in roots:
+            if not root.architecture or not root.architecture.target:
+                continue
+            constraint = Spec(f"target={root.architecture.target}")
+            matches = [t for t in targets if Spec(f"target={t}").satisfies(constraint)]
+            if not matches:
+                raise Unsupported(f"outside configured target domain: {root}")
+            if matches[0] not in self.targets:
+                self.targets.append(matches[0])
         self.repo = repo
         self.roots = roots
         self.by_name: Dict[str, list] = {}
@@ -551,7 +589,7 @@ class RecipeDomains:
                 raise Unsupported(f"conditional variants when {when}")
             if edge.spec.name not in self.preferred:
                 pkg = self.repo.get_pkg_class(edge.spec.name)
-                self.preferred[pkg.name] = fresh_node(pkg, self.versions(pkg)[0])
+                self.preferred[pkg.name] = fresh_node(pkg, self.versions(pkg)[0], self.targets[0])
             if not self.preferred[edge.spec.name].satisfies(edge.spec):
                 return False
         return True
@@ -648,7 +686,8 @@ class RecipeDomains:
         controlling = {name for when, _ in self.definitions[key] for name in when.variants}
         domain: List[Spec] = []
         costs = []
-        for rank, version in enumerate(versions):
+        budget = LIMIT * min(2, len(self.targets))
+        for (rank, version), target in itertools.product(enumerate(versions), self.targets):
             seen: set = set()
             templates = {}
             pending = deque(
@@ -657,7 +696,7 @@ class RecipeDomains:
             )
             while pending:
                 choices = pending.popleft()
-                node = fresh_node(pkg, version)
+                node = fresh_node(pkg, version, target)
                 controls = tuple((k, v) for k, v in choices.items() if k in controlling)
                 if controls not in templates:
                     templates[controls] = self.variants(pkg, node, dict(controls))
@@ -697,7 +736,7 @@ class RecipeDomains:
                     if node.satisfies(when, deps=False):
                         # Repeated predicates on the same edges share a truth value.
                         groups.setdefault(predicate, []).append(when)
-                if len(domain) + 2 ** len(groups) > LIMIT:
+                if len(domain) + 2 ** len(groups) > budget:
                     raise Unsupported(f"{key}: dependency guard budget exceeded")
                 for bits in itertools.product((False, True), repeat=len(groups)):
                     guards = {w: bit for group, bit in zip(groups.values(), bits) for w in group}
@@ -891,6 +930,18 @@ class Metadata:
         self.expansion_s = 0.0
         self.ipc_bytes = 0
 
+    def supported_compilers(self, target):
+        if target not in self.cache.compiler_targets:
+            supported = set()
+            for i, compiler in enumerate(self.externals["builtin.gcc"]):
+                try:
+                    target.optimization_flags("gcc", compiler.version.dotted_numeric_string)
+                except (spack.vendor.archspec.cpu.UnsupportedMicroarchitecture, ValueError):
+                    continue
+                supported.add(i)
+            self.cache.compiler_targets[target] = supported
+        return self.cache.compiler_targets[target]
+
     def index_reuse(self, factory):
         from spack.externals_config import external_config_with_implicit_externals
         from spack.solver.reuse import ReusableSpecsSelector
@@ -899,9 +950,13 @@ class Metadata:
             raise Unsupported("local reuse requires builtin recipes")
         context = spack.context.default()
         if self.cache.selector is None:
+            packages = external_config_with_implicit_externals(context)
+            self.cache.nonbuildable = {
+                name for name, entry in packages.items() if not entry.get("buildable", True)
+            }
             self.cache.selector = ReusableSpecsSelector(
                 context=context,
-                packages_with_externals=external_config_with_implicit_externals(context),
+                packages_with_externals=packages,
                 factory=factory,
             )
         selector = self.cache.selector
@@ -918,8 +973,14 @@ class Metadata:
             seen.add(spec.dag_hash())
             if spec.fullname in ("builtin.gcc", "builtin.glibc", "builtin.gcc-runtime"):
                 continue
-            if spec.external or spec.architecture != arch or spec.spliced:
+            if (
+                spec.architecture.platform != arch.platform
+                or spec.architecture.os != arch.os
+                or spec.spliced
+            ):
                 raise Unsupported(f"outside local host reuse scope: {spec}")
+            if spec.architecture.target not in self.recipes.target_rank:
+                continue
             self.inventory.setdefault(spec.fullname, []).append(spec)
 
     def reusable_candidates(self, key):
@@ -993,6 +1054,21 @@ class Metadata:
                 }
                 self.domains[key] = candidates(pkg, list(runtimes))
                 if self.recipes:
+                    variants = []
+                    # One runtime may serve clients built for incomparable targets.
+                    targets = self.recipes.targets
+                    if len(targets) > 1:
+                        targets = [
+                            t
+                            for t in self.recipes.target_rank
+                            if any(t == p or t in p.ancestors for p in self.recipes.targets)
+                        ]
+                    for node, target in itertools.product(self.domains[key], targets):
+                        runtime = node.copy()
+                        runtime.architecture.target = target
+                        variants.append(runtime)
+                    self.domains[key] = variants
+                if self.recipes:
                     spack.repo.freeze_provided_virtuals(self.domains[key], repo=self.repo)
                     for runtime in self.domains[key]:
                         required = runtimes[runtime.version].fortran
@@ -1007,7 +1083,7 @@ class Metadata:
                 if self.reusable_candidates(key):
                     # Keep cached recipe IDs stable, including after a domain restart.
                     self.domains[key] = self.domains[key] + self.inventory[key]
-                    if len(self.domains[key]) > LIMIT:
+                    if len(self.domains[key]) > LIMIT * min(2, len(self.recipes.targets)):
                         raise Unsupported(f"{key}: reuse exceeds candidate budget")
             else:
                 self.domains[key] = candidates(pkg)
@@ -1261,6 +1337,12 @@ class Metadata:
         elif key == MPI:
             real, candidate = self.proxies[index]
             requires[real] = {candidate}
+        elif (
+            key in self.packages
+            and self.packages[key].name in self.cache.nonbuildable
+            and not self.domains[key][index].concrete
+        ):
+            self.rejected[key, index] = f"{key}: buildable: false"
         elif key != "root" and key not in self.externals and self.domains[key][index].concrete:
             self.impose_reuse(key, index, requires, flags)
         else:
@@ -1304,6 +1386,10 @@ class Metadata:
                         i for i, s in enumerate(domain) if s.satisfies(rule.spec)
                     }
                 allowed = matching[rule.spec]
+                if self.recipes and rule.flags & (dt.LINK | dt.RUN):
+                    parent = self.domains[key][index].architecture.target
+                    compatible = [parent, *parent.ancestors]
+                    allowed = {i for i in allowed if domain[i].architecture.target in compatible}
                 if self.recipes and key == "root" and not allowed:
                     raise Unsupported(f"outside declared domain: {rule.spec}")
                 if self.partial and key == "root":
@@ -1334,6 +1420,9 @@ class Metadata:
                         if self.recipes.matches(domain[i], i, rule.guards)
                     }
                 if child == "builtin.gcc" and rule.spec.name in LANGUAGES:
+                    if self.recipes and key != "root":
+                        target = self.domains[key][index].architecture.target
+                        requires[child] &= self.supported_compilers(target)
                     for constraint, reason in self.compiler_conflicts.get((key, index), ()):
                         excluded = {i for i in requires[child] if domain[i].satisfies(constraint)}
                         if excluded:
@@ -1722,6 +1811,13 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
     if metadata.limits:
         objectives.extend(({}, {}, {}))
     guard_ties: Dict[Tuple[str, int], int] = {}
+    external_ties: Dict[Tuple[str, int], int] = {}
+    target_costs: Dict[Tuple[str, int], int] = {}
+    runtime_costs: Dict[Tuple[str, int], int] = {}
+    built_mismatches: Dict[Tuple[str, int], int] = {}
+    reused_mismatches: Dict[Tuple[str, int], int] = {}
+    has_externals = any(s.external for group in metadata.inventory.values() for s in group)
+    price_targets = metadata.recipes and (metadata.inventory or len(metadata.recipes.targets) > 1)
     skipped = {}
     if metadata.partial:
         # A witness prevents a zero-progress optimum when every remaining input fails.
@@ -1781,6 +1877,13 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                     compiler_ties.update({(child, i): i for i in ids if i})
                 else:
                     pkg = metadata.packages[child]
+                    if price_targets and child not in metadata.externals:
+                        for i, candidate in enumerate(metadata.domains[child]):
+                            weight = metadata.recipes.target_rank[candidate.architecture.target]
+                            if weight:
+                                runtime = child == "builtin.gcc-runtime"
+                                costs_by_target = runtime_costs if runtime else target_costs
+                                costs_by_target[child, i] = weight
                     if metadata.recipes and pkg.fullname in metadata.recipes.costs:
                         root = child not in metadata.slots and pkg.name in root_names
                         inputs = inputs_by_key.get(child, {})
@@ -1798,6 +1901,15 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                         else:
                             levels = [(0 if root and not metadata.partial else 2, child)]
                         costs = metadata.recipes.costs[pkg.fullname]
+                        if has_externals:
+                            externals = sorted(
+                                (s.dag_hash(), i)
+                                for i, s in enumerate(metadata.domains[child])
+                                if s.external
+                            )
+                            for rank, (_, i) in enumerate(externals):
+                                if rank:
+                                    external_ties[child, i] = rank
                         for i, candidate in enumerate(metadata.domains[child]):
                             fresh = i < len(costs)
                             penalties = objectives if fresh else installed
@@ -1823,11 +1935,49 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                                 guard_ties[child, i] = n
                         if metadata.inventory or metadata.partial:
                             builds.update({(child, i): 1 for i in range(len(costs))})
+                    elif child == "builtin.gcc-runtime" and price_targets:
+                        versions = list(dict.fromkeys(s.version for s in metadata.domains[child]))
+                        for i, candidate in enumerate(metadata.domains[child]):
+                            rank = versions.index(candidate.version)
+                            if rank:
+                                objectives[0][child, i] = rank
                     else:
                         objectives[0].update({(child, i): i for i in ids if i})
                     if child in metadata.slots:
                         objectives[-3].update({(child, i): 1 for i in ids})
             requires = reply["requires"]
+            if price_targets and key in metadata.packages and reply["unavailable"] is None:
+                parent = metadata.domains[key][index].architecture.target
+                for position, (child, allowed) in enumerate(requires):
+                    flags = metadata.edges[key, index].get(child, dt.NONE)
+                    if not flags & (dt.LINK | dt.RUN) or child in (
+                        "builtin.gcc-runtime", "builtin.glibc"
+                    ):
+                        continue
+                    groups = [[], [], []]
+                    for i in allowed:
+                        node = metadata.domains[child][i]
+                        mismatch = node.architecture.target != parent
+                        groups[1 + int(node.concrete) if mismatch else 0].append(i)
+                    if not groups[1] and not groups[2]:
+                        continue
+                    # Only the selected parent pays, once per link/run child.
+                    proxy = f"@target:{key}:{index}:{child}"
+                    entries = []
+                    for group, ids in enumerate(groups):
+                        if not ids:
+                            continue
+                        choice = len(entries)
+                        entries.append({"id": choice, "requires": [(child, ids)]})
+                        if group:
+                            penalties = built_mismatches if group == 1 else reused_mismatches
+                            penalties[proxy, choice] = 1
+                    packages[proxy] = entries
+                    origins = metadata.origins[key, index, child]
+                    metadata.origins[key, index, proxy] = origins
+                    for entry in entries:
+                        metadata.origins[proxy, entry["id"], child] = origins
+                    requires[position] = (proxy, list(range(len(entries))))
             if key == "root" and metadata.partial:
                 requires.append(("@progress", list(range(len(metadata.roots)))))
             if metadata.inventory and (key, index) in builds:
@@ -1861,6 +2011,12 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 ]
             if metadata.partial:
                 prices = [skipped, *prices]
+            if price_targets:
+                prices = [
+                    *prices, built_mismatches, target_costs, reused_mismatches, runtime_costs
+                ]
+            if has_externals:
+                prices = [*prices, external_ties]
             result = encoding["maxsat"](
                 packages,
                 [*prices, guard_ties] if metadata.recipes else prices,
@@ -1889,6 +2045,25 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 "peak_rss_kib": result["peak_rss_kib"],
             }
         )
+        recipes = metadata.recipes
+        if (
+            recipes
+            and not recipes.full_targets
+            and any(r.architecture and r.architecture.target for r in metadata.roots)
+            and (
+                result["status"] == "unsat"
+                or (
+                    metadata.partial
+                    and any(result["selected"][proxy] for proxy, _ in skipped)
+                )
+            )
+        ):
+            recipes.targets = list(recipes.target_rank)
+            recipes.full_targets = True
+            recipes.cached.clear()
+            recipes.matches_cache.clear()
+            recipes.rules_cache.clear()
+            raise DomainChanged
         if result["status"] == "unsat":
             # Independently verify the relaxed contradiction and recover
             # rule origins using PubGrub's existing derivation reporter.
@@ -2039,7 +2214,9 @@ def solve_round(
         elif duplicates != "none":
             raise Unsupported(f"duplicate strategy: {duplicates}")
         inventory_start = time.perf_counter()
-        if reuse:
+        if reuse or (
+            metadata.recipes and engine.startswith("maxsat") and metadata.cache.selector is None
+        ):
             if engine == "pubgrub":
                 raise Unsupported("local reuse requires MaxSAT optimization")
             config = spack.context.default().config
@@ -2150,11 +2327,17 @@ def solve_round(
             "rust_and_ipc": solved - ready - metadata.expansion_s,
             "reconstruct_or_explain": time.perf_counter() - solved,
         }
-        if reuse or metadata.partial:
+        if metadata.cache.selector is not None or metadata.partial:
             result["phase_s"]["inventory"] = ready - inventory_start
-            result["reused_hashes"] = sorted(set(metadata.reused.values()))
+        if reuse or metadata.partial:
             result["eligible_hashes"] = sorted(
-                spec.dag_hash() for specs in metadata.inventory.values() for spec in specs
+                spec.dag_hash()
+                for specs in metadata.inventory.values()
+                for spec in specs
+                if not spec.external
+            )
+            result["reused_hashes"] = sorted(
+                set(metadata.reused.values()).intersection(result["eligible_hashes"])
             )
         if metadata.partial and result["status"] == "sat":
             result["solved"] = [

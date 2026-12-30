@@ -43,6 +43,8 @@ CASES["rounds-versions"] = ["libsigsegv@2.14", "libsigsegv@2.16", "libsigsegv@2.
 CASES["rounds-variants"] = ["m4+sigsegv", "m4~sigsegv"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
+HPC["target-10"] = 10
+HPC["target-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
 ENGINES = ("clingo", "pubgrub")
 
@@ -90,8 +92,17 @@ def tree_pss(pid):
     return total
 
 
-def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true", jobs=None,
-          buildcache=False):
+def trial(
+    engine,
+    case,
+    duplicates,
+    reuse="false",
+    inventory=None,
+    unify="true",
+    jobs=None,
+    buildcache=False,
+    config_scope=None,
+):
     command = [
         str(SPACK),
         "python",
@@ -105,6 +116,8 @@ def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true",
         "--unify",
         unify,
     ]
+    if config_scope:
+        command[1:1] = ["-C", str(config_scope)]
     if jobs:
         command.extend(("--jobs", str(jobs)))
     if inventory:
@@ -113,6 +126,8 @@ def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true",
         command.extend(("--size", str(HPC[case])))
         if case.startswith("serial-hdf5"):
             command.append("--conflict")
+        elif case.startswith("target-"):
+            command.append("--mixed-targets")
         elif case.startswith("jupyter-"):
             command.extend(("--jupyter", case.split("-")[1]))
     else:
@@ -351,6 +366,7 @@ def main():
         "--pairs", type=int, default=2, help="pairs per case (default: %(default)s)"
     )
     parser.add_argument("--case", action="append", choices=(*CASES, *HPC))
+    parser.add_argument("--config-scope", type=pathlib.Path, help="Spack -C scope for both")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="none")
     parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
     parser.add_argument("--unify", choices=("true", "false", "when_possible"), default="true")
@@ -405,6 +421,7 @@ def main():
                     args.unify,
                     args.jobs,
                     args.buildcache,
+                    args.config_scope,
                 )
                 for engine in order
             }

@@ -1,0 +1,29 @@
+packages:
+  m4:
+    externals:
+    - spec: m4@1.4.19+sigsegv
+      prefix: /opt/qa/m4
+      dependencies:
+      - id: sigsegv
+        deptypes: link
+  libsigsegv:
+    externals:
+    - spec: libsigsegv@2.14
+      id: sigsegv
+      prefix: /opt/qa/libsigsegv
+  cmake:
+    externals:
+    - spec: cmake@3.31.6
+      modules: [cmake/3.31.6]
+  ninja:
+    externals:
+    - spec: ninja@1.12.1
+      prefix: /opt/qa/ninja
+  bison:
+    externals:
+    - spec: bison@3.8.2
+      prefix: /opt/qa/bison
+  flex:
+    externals:
+    - spec: flex@2.6.4
+      prefix: /opt/qa/flex
