@@ -17,7 +17,7 @@ import spack.version
 from spack.solver import asp
 from spack.solver.core import NodeId
 from spack.solver.result import OptimizationCriteria, OptimizationKind, Result, SpecDict
-from spack.spec import ArchSpec, Spec
+from spack.spec import ArchSpec, Spec, constrains_only_name_and_versions
 from spack.util import tty
 from spack.util.lang import elide_list
 from spack.util.timer import Timer
@@ -60,6 +60,12 @@ def _result(
             return None
         answer[NodeId(str(counts[node.name]), node.name)] = node
         counts[node.name] += 1
+
+    # Result maps a virtual input to the first package advertising that capability.
+    # Don't let traversal order pick a different provider or hide an ambiguous DAG.
+    for name in {s.name for s in specs if context.repo.is_virtual(s.name)}:
+        if sum(context.repo.get(node).provides(name) for node in answer.values()) != 1:
+            return None
 
     result = Result(specs, repo=context.repo)
     result.satisfiable = True
@@ -157,11 +163,24 @@ class Solver(asp.Solver):
                 return f"compiler flags or dependency provenance for {name}"
         if not specs or any(not s.name for s in specs):
             return "missing root name"
-        for root in specs:
-            if self.context.repo.is_virtual(root.name):
-                return f"virtual root: {root.name}"
+        virtuals = [s for s in specs if self.context.repo.is_virtual(s.name)]
+        if virtuals:
+            from . import adapter
+
+            if config.get("concretizer:splice:explicit") or any(
+                s.concrete or s.edges_to_dependencies() or s.architecture for s in specs
+            ):
+                return "virtual root with pinned, dependent, targeted or spliced inputs"
+            for root in virtuals:
+                if (
+                    root.name not in adapter.VIRTUAL_ROOT_PROVIDERS
+                    or not constrains_only_name_and_versions(root)
+                ):
+                    return f"unsupported virtual root: {root}"
         for node in spack.traverse.traverse_nodes([s for s in specs if not s.concrete]):
-            if not node.name or not self.context.repo.exists(node.fullname):
+            if not node.name or (
+                not self.context.repo.exists(node.fullname) and node not in virtuals
+            ):
                 return f"unknown or unnamed package: {node}"
             if node.concrete or node.abstract_hash:
                 return f"concrete dependency or hash constraint: {node.name}"

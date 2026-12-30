@@ -381,6 +381,138 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertEqual(fallback.call_count, 5)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_virtual_roots(self):
+        from spack.solver import maxsat
+
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        cases = [
+            (["zlib-api"], False, None),
+            (["libpng", "zlib-api@1.2", "zlib-ng+compat", "zlib-api", "zlib-api"], False, None),
+            (["mpi"], False, None),
+            (["hdf5+mpi", "mpi@3:", "zlib-api"], True, None),
+            (["zlib-api", "zlib"], True, ("zlib-api", "zlib")),
+            (["mpi@4:"], False, ("mpi", "mpich")),
+        ]
+        for roots, partial, policy in cases:
+            with self.subTest(roots=roots), contextlib.ExitStack() as stack:
+                for key, value in (
+                    ("reuse", False),
+                    ("concretization_cache:enable", False),
+                    ("duplicates:strategy", "minimal"),
+                    ("unify", "when_possible" if partial else True),
+                ):
+                    stack.enter_context(spack.config.CONFIG.override(f"concretizer:{key}", value))
+                if policy:
+                    stack.enter_context(
+                        spack.config.CONFIG.override(f"packages:{policy[0]}:require", [policy[1]])
+                    )
+
+                def solve(solver, specs):
+                    if partial:
+                        (result,) = solver.solve_in_rounds(specs)
+                        return result
+                    return solver.solve(specs)
+
+                reference_solver = asp.Solver(context=spack.context.default())
+                expected = solve(reference_solver, list(map(Spec, roots)))
+                stack.enter_context(spack.config.CONFIG.override("concretizer:solver", "maxsat"))
+                solver = spack.solver.create_solver(context=spack.context.default())
+                self.assertIsInstance(solver, maxsat.Solver)
+                inputs = list(map(Spec, roots))
+                with patch.object(
+                    asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                ), patch.object(
+                    asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+                ):
+                    actual = solve(solver, inputs)
+                self.assertIsNone(solver.fallback_reason)
+                self.assertFalse(actual.unsolved_specs)
+                hashes = [s.dag_hash() for s in expected.specs]
+                self.assertEqual([s.dag_hash() for s in actual.specs], hashes)
+                self.assertEqual([actual.specs_by_input[s].dag_hash() for s in inputs], hashes)
+                self.assertEqual(graph(expected.specs), graph(actual.specs))
+                for request, node in zip(inputs, actual.specs):
+                    self.assertFalse(request.concrete)
+                    self.assertTrue(node.satisfies(request))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_virtual_root_guards(self):
+        external = {"spec": "zlib@1.3", "prefix": "/opt/z"}
+        cases = [
+            (["c"], None),
+            (["blas"], None),
+            (["mpi+debug"], None),
+            (["mpi target=x86_64"], None),
+            (["builtin.zlib-api"], None),
+            (["zlib-api", "libpng ^zlib"], None),
+            (["zlib-api", "zlib"], None),
+            (["mpich", "mpi", "openmpi"], None),
+            (["zlib-api@1", "zlib-api@2"], None),
+            (["mpi"], ("packages:mpi:prefer", ["mpich"])),
+            (["mpi"], ("packages:mpi:require", [{"one_of": ["mpich", "openmpi"]}])),
+            (["zlib-api"], ("packages:zlib-ng:require", "~shared")),
+            (["zlib-api"], ("packages:zlib-ng:version", ["2.2.4"])),
+            # Even reuse:false includes configured external providers.
+            (["zlib-api"], ("packages:zlib:externals", [external])),
+        ]
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("search")
+        ):
+            for roots, policy in cases:
+                with self.subTest(roots=roots, policy=policy), contextlib.ExitStack() as stack:
+                    if policy:
+                        stack.enter_context(spack.config.CONFIG.override(*policy))
+                    solver = spack.solver.create_solver(context=spack.context.default())
+                    inputs = list(map(Spec, roots))
+                    with patch.object(asp.Solver, "solve_with_stats") as fallback:
+                        self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                    fallback.assert_called_once()
+                    self.assertEqual(fallback.call_args.args[0], inputs)
+                    self.assertIn("virtual root", solver.fallback_reason)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_virtual_root_retry(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for roots, reason in (
+                (["mpi@4:"], "outside declared domain"),
+                (["zlib-api", "zlib-ng~shared"], "non-default selection"),
+            ):
+                with self.subTest(roots=roots), patch.object(
+                    asp.Solver, "solve_with_stats"
+                ) as fallback:
+                    inputs = list(map(Spec, roots))
+                    self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                    self.assertEqual(fallback.call_args.args[0], inputs)
+                    self.assertIn(reason, solver.fallback_reason)
+
+            inputs = list(map(Spec, ["m4+sigsegv", "zlib-api", "m4~sigsegv"]))
+            with patch.object(
+                asp.Solver, "solve_in_rounds", return_value=iter(["clingo"])
+            ) as fallback:
+                self.assertEqual(list(solver.solve_in_rounds(inputs)), ["clingo"])
+                self.assertEqual(fallback.call_args.args[0], inputs)
+                self.assertIn("partial coverage", solver.fallback_reason)
+
+    def test_virtual_root_result_mapping(self):
+        from spack.solver.maxsat import _result
+
+        context = spack.context.default()
+        compat, zlib, incompatible = [
+            spack.externals.external_spec({"spec": spec, "prefix": "/opt/z"}, repo=context.repo)
+            for spec in ("zlib-ng@2.3+compat", "zlib@1.3", "zlib-ng@2.3~compat")
+        ]
+        request = Spec("zlib-api")
+        self.assertIsNone(_result([request], {"specs": [incompatible], "cost": []}, context))
+        # Both satisfy the request. Result would otherwise silently use the first.
+        model = {"specs": [compat, zlib], "cost": []}
+        self.assertIsNone(_result([request, Spec("zlib")], model, context))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_default_features(self):
         # Reduced from the 101-root JupyterLab conflict. The Axom default
         # imposes non-default variants on a second, independently requested root.

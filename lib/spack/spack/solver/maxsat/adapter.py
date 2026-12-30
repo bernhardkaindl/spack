@@ -39,6 +39,7 @@ MPI = "virtual:mpi"
 LANGUAGES = ("c", "cxx")
 CLANG = "builtin.llvm:compiler"
 BUILTIN_PROVIDERS = {"c": "gcc", "cxx": "gcc", "libc": "glibc", "iconv": "libiconv"}
+VIRTUAL_ROOT_PROVIDERS = {"zlib-api": ("zlib-ng", "zlib"), "mpi": ("openmpi", "mpich")}
 LIMIT = 4096
 
 
@@ -1201,6 +1202,90 @@ class Metadata:
         self.levels: List[dict] = []
         self.expansion_s = 0.0
         self.ipc_bytes = 0
+
+    def native_virtual_roots(self):
+        """Keep the virtual constraints; the chosen provider is not an equivalent input."""
+        requests: Dict[str, Spec] = {}
+        for root in self.roots:
+            if root.name not in VIRTUAL_ROOT_PROVIDERS or not self.repo.is_virtual(root.name):
+                continue
+            request = requests.setdefault(root.name, Spec(root.name))
+            request.versions.intersect(root.versions)
+            if not request.versions:
+                raise Unsupported(f"disjoint virtual root versions for {root.name}")
+        if not requests:
+            return requests
+
+        packages = spack.context.default().config.get("packages", {})
+        if (
+            self.cache.package_rules
+            or self.cache.default_rules
+            or any(
+                name not in requests or len(pool) != 1
+                for name, pool in self.cache.virtual_providers.items()
+            )
+        ):
+            raise Unsupported("package policy can change the virtual root provider")
+        for name, entry in packages.items():
+            # A redundant preference on a dependency (e.g. iconv) is harmless.
+            if (
+                entry.get("version")
+                or entry.get("target")
+                or (
+                    entry.get("prefer")
+                    and (name in requests or entry["prefer"] != [self.recipes.providers.get(name)])
+                )
+            ):
+                raise Unsupported(f"package preference for {name} with a virtual root")
+        for name in requests:
+            provider = self.recipes.providers.get(name)
+            eligible = self.repo.providers_for(name)
+            names = {s.name for s in eligible}
+            if provider not in VIRTUAL_ROOT_PROVIDERS[name] or provider not in names:
+                raise Unsupported(f"unsupported provider for virtual root {name}")
+            if name not in self.cache.virtual_providers:
+                configured = packages.get("all", {}).get("providers", {}).get(name, [])
+                preferences = [Spec(p) for p in configured]
+                if (
+                    not preferences
+                    or len({p.name for p in preferences}) != len(preferences)
+                    or any(not any(s.satisfies(p) for s in eligible) for p in preferences)
+                ):
+                    raise Unsupported(f"unsupported provider preferences for {name}")
+            if any(s.name != provider and s.name in names for s in self.roots):
+                raise Unsupported(f"ambiguous explicit provider for virtual root {name}")
+        return requests
+
+    def check_virtual_selection(self, requests, selected):
+        if self.partial and any(selected[f"@input:{i}"] for i in range(len(self.roots))):
+            raise Unsupported("partial coverage with a virtual root")
+        # A provider can satisfy disjoint version ranges independently. Spack needs
+        # one virtual version shared by the roots and the selected consumers.
+        for key, index in selected.items():
+            if key == "root":
+                continue
+            for rule in self.rules.get((key, index), ()):
+                if rule.spec.name in requests:
+                    requests[rule.spec.name].versions.intersect(rule.spec.versions)
+        for name, request in requests.items():
+            key = self.domain_keys[self.recipes.providers[name]]
+            index = selected[key]
+            if not request.versions or not self.domains[key][index].satisfies(request):
+                raise Unsupported(f"incompatible virtual root constraints for {name}")
+        # Root versions and variants outrank provider order. Another provider
+        # might avoid a change to any root, not just the provider itself.
+        if requests.keys() - self.cache.virtual_providers.keys():
+            for child in self.edges["root", 0]:
+                slot = self.root_slot(child)
+                costs = self.recipes.costs.get(slot)
+                if not costs or costs[selected[slot]] != (0, 0):
+                    raise Unsupported("non-default selection with a virtual root")
+
+    def root_slot(self, key):
+        """MPI uses a proxy; charge root prices to its unique real provider."""
+        if key == MPI and len(self.providers) == 1:
+            return self.domain_keys[self.providers[0]]
+        return key
 
     def compiler_for(self, key, language, index):
         # C and C++ are provided together. Fortran may use a separate family.
@@ -2489,7 +2574,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
     objectives: List[Dict[Tuple[str, int], int]] = [
         dict() for _ in range(4 if metadata.recipes else 1)
     ]
-    root_names = {root.name for root in metadata.roots}
+    root_slots = set()
     price_roles = {}
     variant_groups = {}
     source_count = 0
@@ -2542,10 +2627,13 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 continue
             finally:
                 metadata.expansion_s += time.perf_counter() - start
-            if metadata.partial and key == "root":
-                for (proxy, _), request in zip(skipped, metadata.roots):
-                    target, _ = metadata.choices[proxy, 0]
-                    inputs_by_key.setdefault(target, {})[proxy] = request
+            if key == "root":
+                if metadata.partial:
+                    for (proxy, _), request in zip(skipped, metadata.roots):
+                        target, _ = metadata.choices[proxy, 0]
+                        inputs_by_key.setdefault(metadata.root_slot(target), {})[proxy] = request
+                else:
+                    root_slots = {metadata.root_slot(k) for k, _ in reply["requires"]}
             for child, ids in reply["domains"].items():
                 packages[child] = [{"id": i} for i in ids]
                 if metadata.recipes:
@@ -2597,14 +2685,13 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                 costs_by_target = runtime_costs if runtime else target_costs
                                 costs_by_target[child, i] = weight
                     if metadata.recipes and pkg.fullname in metadata.recipes.costs:
-                        root = child not in metadata.slots and pkg.name in root_names
                         inputs = inputs_by_key.get(child, {})
                         if inputs:
                             root_key, dep_key = f"@root:{child}", f"@dep:{child}"
                             price_roles[child] = (root_key, dep_key, list(inputs))
                             levels = [(0, root_key), (2, dep_key)]
                         else:
-                            levels = [(0 if root and not metadata.partial else 2, child)]
+                            levels = [(0 if child in root_slots else 2, child)]
                         costs = metadata.recipes.costs[pkg.fullname]
                         if has_externals:
                             externals = sorted(
@@ -3035,6 +3122,7 @@ def solve_round(
         if native and not cache.externals:
             cache.read_package_rules(spack.context.default())
         metadata = Metadata(requests, providers, toolchain, cache, partial=inventory is not None)
+        virtual_roots = metadata.native_virtual_roots() if native else {}
         if metadata.recipes:
             metadata.recipes.sparse = sparse
         if inventory is not None:
@@ -3059,12 +3147,17 @@ def solve_round(
             # Filter against the original requests, before stripping compiler
             # constraints or replacing retained roots with their package names.
             selected = cache.selector.reusable_specs(roots, policy=metadata.recipes.policy)
-            conflict = metadata.proven_root_conflict(selected)
-            if conflict:
-                return {"status": "proven_conflict", "diagnostic": conflict}
-            metadata.add_inventory(selected)
+            if not virtual_roots:
+                conflict = metadata.proven_root_conflict(selected)
+                if conflict:
+                    return {"status": "proven_conflict", "diagnostic": conflict}
+                metadata.add_inventory(selected)
             externals = [s for s in selected if s.external]
             metadata.externals.update(host_toolchain(metadata.repo, externals=externals))
+            if virtual_roots:
+                host = {s.dag_hash() for group in metadata.externals.values() for s in group}
+                if any(s.dag_hash() not in host for s in selected):
+                    raise Unsupported("reuse can change the virtual root provider")
         elif not native and (
             reuse
             or (
@@ -3168,6 +3261,8 @@ def solve_round(
                     seed_versions.setdefault(candidate.fullname, set()).add(candidate.version)
             return {"status": "sat", "wall_s": time.perf_counter() - start}
         if result["status"] == "sat":
+            if virtual_roots:
+                metadata.check_virtual_selection(virtual_roots, result["selected"])
             specs, result["reasons"] = metadata.reconstruct(result["selected"])
             if metadata.partial:
                 result["solved"] = [
