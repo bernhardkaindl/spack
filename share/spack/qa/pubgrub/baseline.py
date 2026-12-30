@@ -387,6 +387,7 @@ def main():
     parser.add_argument("--jobs", type=int, help="limit independent-root workers")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--inventory", type=pathlib.Path, help="replay a frozen local store")
+    source.add_argument("--buildcache", type=pathlib.Path, help="replay frozen mirror specs")
     source.add_argument("--freeze-local", action="store_true", help="emit installed specs as JSON")
     args = parser.parse_args()
     if args.freeze_local:
@@ -396,6 +397,10 @@ def main():
         return
     reuse = {"true": True, "false": False, "dependencies": "dependencies"}[args.reuse]
     factory = FrozenInventory(args.inventory) if args.inventory and reuse else None
+    if args.buildcache:
+        if not reuse:
+            parser.error("--buildcache requires reuse")
+        reuse = {"roots": reuse is True, "from": [{"type": "buildcache"}]}
     if args.roots and args.conflict:
         parser.error("--conflict applies only to the baseline prefixes")
     roots = args.roots or ROOTS[: args.size]
@@ -423,6 +428,11 @@ def main():
         "error_on_timeout": True,
     }
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(sys.stderr):
+        if args.buildcache:
+            mirror = FrozenInventory(args.buildcache)
+            stack.enter_context(
+                patch("spack.solver.reuse._specs_from_mirror", lambda **kwargs: list(mirror.specs))
+            )
         for path, value in settings.items():
             if path == "reuse" and value:
                 if args.engine != "clingo":

@@ -39,6 +39,8 @@ CASES["independent-reuse"] = ["m4+sigsegv", "libsigsegv", "m4~sigsegv"]
 CASES["independent-conflict"] = ["m4+sigsegv", "libiconv@1.14"]
 CASES["rounds-conflict"] = CASES["independent-conflict"]
 CASES["rounds-split"] = ["hdf5~mpi", "netcdf-c+mpi", "h5bench"]
+CASES["rounds-versions"] = ["libsigsegv@2.14", "libsigsegv@2.16", "libsigsegv@2.15"]
+CASES["rounds-variants"] = ["m4+sigsegv", "m4~sigsegv"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
@@ -88,7 +90,8 @@ def tree_pss(pid):
     return total
 
 
-def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true", jobs=None):
+def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true", jobs=None,
+          buildcache=False):
     command = [
         str(SPACK),
         "python",
@@ -105,7 +108,7 @@ def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true",
     if jobs:
         command.extend(("--jobs", str(jobs)))
     if inventory:
-        command.extend(("--inventory", str(inventory)))
+        command.extend(("--buildcache" if buildcache else "--inventory", str(inventory)))
     if case in HPC:
         command.extend(("--size", str(HPC[case])))
         if case.startswith("serial-hdf5"):
@@ -353,6 +356,7 @@ def main():
     parser.add_argument("--unify", choices=("true", "false", "when_possible"), default="true")
     parser.add_argument("--jobs", type=int, help="limit independent-root workers")
     parser.add_argument("--inventory", type=pathlib.Path, help="frozen local store JSON")
+    parser.add_argument("--buildcache", action="store_true", help="use inventory as mirror specs")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
@@ -364,6 +368,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if args.buildcache and (not args.inventory or args.reuse == "false"):
+        parser.error("--buildcache requires --inventory and reuse")
     if args.unify != "true" and not args.maxsat_only:
         parser.error("independent and round trials require --maxsat-only")
     if args.unify != "when_possible" and any(c.startswith("rounds-") for c in args.case or ()):
@@ -398,6 +404,7 @@ def main():
                     args.inventory,
                     args.unify,
                     args.jobs,
+                    args.buildcache,
                 )
                 for engine in order
             }

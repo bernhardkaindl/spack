@@ -1,0 +1,59 @@
+MaxSAT design considerations
+============================
+
+The goal is a valid Spack graph with the same policy choices as clingo,
+not a reproduction of its grounding algorithm. In the decisions below,
+**required** means that removing the behavior can change an observable
+result. **Optional** describes an implementation technique that must earn
+its cost. See :doc:`maxsat-design` for the underlying algorithm.
+
+Correctness and policy
+----------------------
+
+* **Required: dependency support and cycle rejection.** A parent must
+  select a compatible child. Conversely a selected package must be
+  needed. Two otherwise unreachable packages can support one another,
+  so checking incoming edges alone is insufficient. Learning a cut only
+  when a cycle occurs is optional; eager acyclicity constraints would
+  also work but charge every solve for potential cycles.
+* **Required: separate build contexts.** A bootstrap tool may need an
+  older release of itself through another build dependency. One version
+  per package rejects legal builds; unrestricted copies can violate
+  sibling constraints. Numbered slots are one possible representation.
+* **Required: ordered objectives.** A better dependency version must not
+  compensate for failing an additional input. Preserve all ties until
+  lower priorities are optimized. A particular assignment among models
+  tied at every priority is not proof of better policy, but different
+  hashes matter to lockfile stability. Report differences separately.
+* **Required for partial solves: conditional pricing.** A price is an
+  optimization penalty, not money. If serial HDF5 is deferred while
+  NetCDF needs parallel HDF5, HDF5 is a dependency in that round. Pricing
+  it as a root gives its preferences undue priority. If two solved inputs
+  request the same slot, charge once. The semantics are necessary; two
+  extra Boolean variables per candidate are not. A role proven constant
+  after maximizing coverage can use ordinary prices. A single feasible
+  model is not proof: another equally large subset may win later.
+* **Required: distinguish reuse from retention.** A mirror or environment
+  offers artifacts subject to source policy. Reusing a build pins its
+  dependency hashes. A retained concrete input is already a decision,
+  not a preference that a source exclusion can erase. Compare actual
+  reuse decisions because rebuilding can produce the same hash.
+
+Performance trade-offs
+----------------------
+
+Lazy recipe expansion is optional but avoids evaluating much of the
+repository. It requires rechecking every selected candidate and restarting
+when domains change. The persistent process and delta protocol save
+startup and transfer overhead; cold snapshots remain a correctness
+control. Reusing old lower bounds without proof is unsafe. Revalidating
+unit-cost cores reduced build-count SAT calls from 13,598 to 608 in the
+P3.2 HPC experiment. That is a call count, not a wall-time ratio.
+
+P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
+from 16.45 to 21.26 seconds without local reuse. This comparison does
+not isolate pricing from other changes. Optimize the representation,
+not the policy. Check compatible and conflicting cases, with and without
+reuse, and reject comparisons with different coverage, edges or hashes.
+Frozen inventories are optional measurement controls: they isolate
+selection from network and index changes, not mirror download performance.

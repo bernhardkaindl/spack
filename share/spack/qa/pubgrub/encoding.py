@@ -70,6 +70,7 @@ def maxsat(
     trace=None,
     shrink=False,
     cardinality=False,
+    price_roles=None,
     worker=None,
     lazy_cycle_checks=False,
     sent=None,
@@ -81,13 +82,17 @@ def maxsat(
         if worker is None or not lazy_cycle_checks:
             raise ValueError("live deltas require a persistent worker and lazy cycle checks")
         sizes, graph = _delta(packages, sent)
+    roles = {
+        key: role for key, role in (price_roles or {}).items() if sizes is None or key in sizes
+    }
+    projections = {name for root, dep, _ in roles.values() for name in (root, dep)}
     request = {
         "fixture": {"packages": graph},
         "objectives": [
             [
                 (name, value, cost)
                 for (name, value), cost in prices.items()
-                if sizes is None or name in sizes
+                if sizes is None or name in sizes or name in projections
             ]
             for prices in objectives
         ],
@@ -95,6 +100,8 @@ def maxsat(
         "shrink": shrink,
         "cardinality": cardinality,
     }
+    if roles:
+        request["price_roles"] = roles
     if sizes is not None:
         request["new_domains"] = sizes
     if lazy_cycle_checks:
@@ -110,6 +117,12 @@ def maxsat(
     cost = tuple(sum(prices.get(item, 0) for item in selected.items()) for prices in objectives)
     if cost != tuple(result["cost"]) or (first_limit is not None and cost[0] > first_limit):
         raise RuntimeError(f"MaxSAT objective disagrees with the selected candidates: {result}")
+    for key, (root, dep, inputs) in (price_roles or {}).items():
+        active = any(selected[name] == 0 for name in inputs)
+        actual = selected.pop(root, None), selected.pop(dep, None)
+        candidate = selected.get(key)
+        if actual != ((candidate, None) if active else (None, candidate)):
+            raise RuntimeError(f"incorrect price role for {key}")
     result["cost"] = cost
     return result
 

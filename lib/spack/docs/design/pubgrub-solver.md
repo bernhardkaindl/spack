@@ -825,7 +825,7 @@ parity unless explicitly identified as implementation-specific.
 | --- | --- | --- |
 | `force` (normally off) | Shared | Keep [environment preparation](../../spack/environment/environment.py) in charge of clearing or retaining concrete roots. Test incremental additions, included environments, group `needs`, forced re-solves and unchanged lockfiles on failure. This is not `reuse: false`. |
 | `unify: true` or `false` | Partial | [P3.3](#p33-independent-roots) compares joint and separate QA solves. Conflicting pins can succeed separately. Still need production dispatch for the new backend, retained concrete inputs and UI events. |
-| `unify: when_possible` | Missing | Implement [rounds](../../spack/solver/when_possible.lp): maximize the number of jointly solved inputs per round, then apply policy; disable skipped inputs' conditions, offer solved closures for reuse, retry the remainder and require progress. A greedy split is not equivalent. |
+| `unify: when_possible` | Partial | [P3.4](#p34-maximum-coverage-rounds) maximizes coverage, offers solved closures for reuse and requires progress. [P3.5](#p35-conditional-root-prices) prices active slots and tests an environment edit. Still need full conditional inputs, general tie-breaking and production environment integration. |
 | `reuse: true`, `false`, `dependencies` or mapping | Partial | [P3.1](#p31-exact-local-reuse) checks the three modes with a local store and [ReusableSpecsSelector](../../spack/solver/reuse.py). Still need arbitrary `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides, environment `path` and the environment factory. Test mirror and included-environment hashes and exclusions. |
 | `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | P2 supports `none` and a subset of `minimal` for build-only edges, with configured default and per-name limits. Share the [counter policy](../../spack/solver/input_analysis.py) before ASP emission. Complete virtual, compiler and nested unification handling. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
 | `targets.granularity: microarchitectures` or `generic`; `host_compatible: true` or `false` | Partial | One host architecture. Share `candidate_targets`, apply target ranges, compiler support, package preferences and edge compatibility. Test generic-only, ancestor downgrade and a non-host target in the same family. |
@@ -2261,11 +2261,124 @@ compare --unify true --reuse true --case hpc-100
 rm "$inventory"
 ```
 
-**Next: P3.4, `unify: when_possible`.** Match
-[Spack's rounds](../../spack/solver/asp.py) and
-[input objective](../../spack/solver/when_possible.lp). Maximize the
-number of jointly solved roots before ordinary preferences, disable all
-constraints from skipped inputs and offer solved closures for reuse in
-later rounds. Compare per-round coverage, final graphs and progress on
-compatible roots, conflicting subsets, retained roots and an impossible
-remainder. Measure the full request, not only the first round.
+### P3.4: Maximum coverage rounds
+
+The [live adapter](../../../../share/spack/qa/pubgrub/live.py) now accepts
+`unify="when_possible"` for MaxSAT. An input has a solve choice imposing
+its constraints and a skip choice imposing none. Minimize skips before all
+ordinary costs. Require at least one solve choice through a witness, so an
+impossible remainder produces a contradiction rather than an empty round.
+Only selected inputs start root unification paths. Keep the original input
+indices, including when a skipped package still occurs as a dependency.
+
+Select the initial local inventory once. Add the validated closures of
+successful rounds even with local reuse off. The injected compiler wrapper
+can occur in those closures but is not independently selectable for reuse.
+Start a fresh optimization for remaining inputs. The Python API also pins
+retained concrete inputs by hash; a regression checks a non-default
+dependency survives. A failed request reports the successful passes and
+remaining indices, not a successful partial root list.
+
+The first conflicting HPC runs exposed a missing alternative: a guarded
+dependency can force another root away from its defaults and trigger a
+local conflict. In partial mode also consider disabling the edge. In this
+case clingo selected `axom~umpire` and avoided an MPI requirement on
+Umpire. The rule is generic. Joint-mode choices were checked separately.
+
+#### P3.4 paired results
+
+Same host and recipe revision as P3.3. Median whole-process seconds for
+two reversed-order pairs per case, `minimal` duplicates, answer cache
+off. The reference runs [solve_in_rounds](../../spack/solver/asp.py).
+Reject mismatched input revisions, round coverage, hashes, typed edges,
+inventories or reuse decisions. Two trials spanning revision changes
+were discarded before collecting the local-reuse pairs.
+
+| Workload | Local reuse | Coverage | clingo s | MaxSAT s |
+| --- | --- | --- | ---: | ---: |
+| HPC 100 compatible | false | 100 | 32.264 | 14.782 |
+| HPC 100 serial HDF5 | false | 99 + 1 | 44.024 | 16.447 |
+| HPC 100 serial HDF5 | true | 99 + 1 | 50.504 | 17.865 |
+| Serial HDF5, parallel NetCDF and H5bench | false | 2 + 1 | 23.675 | 1.742 |
+| M4 and impossible libiconv | false | 1 then failure | 25.732 | 0.998 |
+
+Both 99-root rounds deferred input zero. Without local reuse the second
+round selected eight of 392 offered hashes. With 86 local records the
+first round selected 64 of 80 and the second eight of 407. The failure
+case identified input one and its GCC conflict on both engines.
+
+```bash
+qa=share/spack/qa/pubgrub
+inventory=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inventory"
+python3 "$qa/paired.py" --maxsat-only --unify when_possible --duplicates minimal \
+    --pairs 2 --case serial-hdf5-100 --case hpc-100 --case rounds-split --case rounds-conflict
+python3 "$qa/paired.py" --maxsat-only --unify when_possible --duplicates minimal \
+    --pairs 2 --case serial-hdf5-100 --reuse true --inventory "$inventory"
+rm "$inventory"
+```
+
+Coverage is optimal within the generated domains, not a proof of full
+Spack policy parity. P3.4 classified root preferences from all pending
+input names, even when a skipped input occurred only as a dependency.
+
+### P3.5: Conditional root prices
+
+The [native design](../solver/maxsat-design.rst) describes the new cost
+gates. For a requested slot, charge root prices if **any** input for it
+is solved, dependency prices otherwise. Charge a selected candidate only
+once. The worker delays these auxiliary literals until the first priority
+that needs them. Python checks both the objective vector and the active
+role before removing the auxiliary choices. This works for fresh and
+installed candidates. The cold and delta regression changes a slot from
+two active requests to one to none while keeping the package selected.
+
+In the three-root HDF5 split, deferring `hdf5~mpi` previously moved one
+variant penalty from dependency to root. The first round now has exactly
+the same costs after coverage as solving the two MPI clients alone.
+Explicitly requested root variants do not incur a default penalty. Count
+fresh builds even without a local inventory: clingo and MaxSAT both
+choose `m4~sigsegv` before `m4+sigsegv` in either input order. Among
+incompatible libsigsegv pins `2.14`, `2.16`, `2.15`, both choose `2.16`,
+then `2.15`, then `2.14`. These cases have equal coverage but different
+lower-priority costs, not an arbitrary tie at all priorities.
+
+The [environment regression](../../../../share/spack/qa/pubgrub/check_live.py)
+writes and reopens an environment with M4 built against libsigsegv 2.15,
+then requests 2.16 separately. It passes Spack's new and kept input pairs
+to the QA adapter and compares both hashes with the lockfile written by
+production clingo after the edit. MaxSAT does not write the lockfile.
+
+#### P3.5 paired results
+
+Same host, `minimal` duplicates and answer cache off. Median process
+seconds across two pairs in opposite order. All ten pairs agreed on
+coverage, ordered hashes, typed edges and reuse decisions. The two
+small cases also matched cold MaxSAT on costs and decisions.
+
+| Workload | Local reuse | Coverage | clingo s | MaxSAT s |
+| --- | --- | --- | ---: | ---: |
+| HPC 100 compatible | false | 100 | 31.642 | 17.102 |
+| HPC 100 serial HDF5 | false | 99 + 1 | 43.934 | 21.261 |
+| HPC 100 serial HDF5 | true | 99 + 1 | 49.993 | 20.576 |
+| Three release pins | false | 1 + 1 + 1 | 30.942 | 0.877 |
+| Opposite M4 variants | false | 1 + 1 | 20.731 | 0.884 |
+
+The large MaxSAT cases are still faster than clingo but slower than
+P3.4 (14.782, 16.447 and 17.865 s respectively). These are separate
+measurements, not an isolated estimate of the price gates' cost.
+Rebuild the worker after the protocol change. Use the P3.4 commands for
+the large cases and the following for the new controls:
+
+```bash
+qa=share/spack/qa/pubgrub
+cargo build --manifest-path "$qa/Cargo.toml" --locked --release --features maxsat
+python3 "$qa/paired.py" --maxsat-only --check-cold --unify when_possible \
+    --duplicates minimal --pairs 2 --case rounds-versions --case rounds-variants
+```
+
+**Next: P3.6.** Measure and reduce the added cost of conditional pricing
+without weakening the DAG checks. Extend inventory replay to a frozen
+build cache and included environments. Keep source filtering separate
+from retained concrete pins. Virtual-root preferences, propagated
+variants, arbitrary equal-cost ties and production dispatch remain open.

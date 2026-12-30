@@ -17,6 +17,9 @@ use std::time::Instant;
 struct Request {
     fixture: Fixture,
     objectives: Vec<Vec<(String, u32, u64)>>,
+    // Two price-only projections of a domain, conditioned on any input being solved.
+    #[serde(default)]
+    price_roles: BTreeMap<String, (String, String, Vec<String>)>,
     // Live frames declare only new dense domains. The fixture contains edge additions.
     new_domains: Option<BTreeMap<String, u32>>,
     first_limit: Option<u64>,
@@ -39,8 +42,18 @@ impl Request {
             return Err("unsupported live optimizer options".into());
         }
         let updates = std::mem::take(&mut self.fixture.packages);
+        let mut priced = std::collections::BTreeSet::new();
+        for (key, (root, dep, _)) in &self.price_roles {
+            if !sizes.contains_key(key) {
+                return Err(format!("role without new domain: {key}"));
+            }
+            priced.extend([root, dep]);
+        }
         for additions in &self.objectives {
-            if additions.iter().any(|(key, _, _)| !sizes.contains_key(key)) {
+            if additions
+                .iter()
+                .any(|(key, _, _)| !sizes.contains_key(key) && !priced.contains(key))
+            {
                 return Err("prices must accompany a new domain".into());
             }
         }
@@ -51,6 +64,7 @@ impl Request {
             for (prices, additions) in old.objectives.iter_mut().zip(self.objectives) {
                 prices.extend(additions);
             }
+            old.price_roles.extend(self.price_roles);
             self = old;
         }
         for (name, size) in sizes {
@@ -98,6 +112,79 @@ type Core = Vec<(String, u32)>;
 type History = Vec<Vec<Core>>;
 
 impl Optimizer {
+    fn price_roles<'a>(
+        &mut self,
+        input: &'a Request,
+        domains: &mut Domains<'a>,
+        forbidden: &std::collections::BTreeSet<i32>,
+    ) -> Result<(), String> {
+        // A mandatory input whose alternatives have all been fixed false
+        // is solved in every optimum, not just in the last SAT model.
+        let mandatory = input.fixture.packages["root"]
+            .iter()
+            .find(|c| c.id == 0)
+            .unwrap();
+        let fixed: std::collections::BTreeSet<_> = mandatory
+            .requires
+            .iter()
+            .filter(|(key, ids)| {
+                ids.contains(&0)
+                    && ids.iter().all(|id| {
+                        *id == 0
+                            || domains[key.as_str()]
+                                .get(id)
+                                .is_none_or(|lit| forbidden.contains(lit))
+                    })
+            })
+            .map(|(key, _)| key)
+            .collect();
+        for (name, (root, dep, inputs)) in &input.price_roles {
+            let mut solved = Vec::new();
+            for key in inputs {
+                let lit = domains
+                    .get(key.as_str())
+                    .and_then(|d| d.get(&0))
+                    .ok_or_else(|| format!("unknown role input {key}"))?;
+                solved.push(*lit);
+            }
+            if inputs.iter().any(|key| fixed.contains(key)) {
+                let domain = domains.get(name.as_str()).ok_or("unknown price domain")?;
+                let inactive = domain
+                    .keys()
+                    .map(|id| (*id, -domains["root"][&0]))
+                    .collect();
+                if domains.insert(root, domain.clone()).is_some()
+                    || domains.insert(dep, inactive).is_some()
+                {
+                    return Err(format!("duplicate price domain for {name}"));
+                }
+                continue;
+            }
+            let active = self.variable();
+            for &lit in &solved {
+                self.sat.add_clause([-lit, active]);
+            }
+            self.sat.add_clause(std::iter::once(-active).chain(solved));
+            for (projection, role) in [(root, active), (dep, -active)] {
+                let mut prices = BTreeMap::new();
+                let domain = domains
+                    .get(name.as_str())
+                    .ok_or_else(|| format!("unknown role domain {name}"))?;
+                for (&id, &candidate) in domain {
+                    let price = self.variable();
+                    self.sat.add_clause([-price, candidate]);
+                    self.sat.add_clause([-price, role]);
+                    self.sat.add_clause([-candidate, -role, price]);
+                    prices.insert(id, price);
+                }
+                if domains.insert(projection, prices).is_some() {
+                    return Err(format!("duplicate price domain {projection}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn variable(&mut self) -> i32 {
         self.variables += 1;
         self.variables
@@ -297,15 +384,28 @@ impl Optimizer {
         Ok(0)
     }
 
-    fn optimize(
+    fn optimize<'a>(
         &mut self,
-        input: &Request,
-        domains: &Domains,
+        input: &'a Request,
+        domains: &mut Domains<'a>,
         mut history: Option<&mut History>,
     ) -> Result<Value, String> {
         let mut costs = Vec::new();
+        let mut roles_pending = !input.price_roles.is_empty();
+        let mut forbidden = std::collections::BTreeSet::new();
         for (level, prices) in input.objectives.iter().enumerate() {
             let start = Instant::now();
+            // Coverage does not need the candidate price gates. Add them only
+            // after earlier optima have restricted the active input choices.
+            if roles_pending
+                && (level + 1 == input.objectives.len()
+                    || prices
+                        .iter()
+                        .any(|(key, _, _)| !domains.contains_key(key.as_str())))
+            {
+                self.price_roles(input, domains, &forbidden)?;
+                roles_pending = false;
+            }
             let calls = self.solves;
             let probes = self.probes;
             let cores = self.cores;
@@ -319,6 +419,9 @@ impl Optimizer {
                     .and_then(|domain| domain.get(id))
                     .ok_or_else(|| format!("unknown cost candidate: {name} {id}"))?;
                 if *weight > 0 {
+                    if *lit == -domains["root"][&0] {
+                        continue;
+                    }
                     penalties.push((*lit, *weight));
                 }
                 if unit {
@@ -348,6 +451,9 @@ impl Optimizer {
                     // Fix only the optimum, not this model's choices among ties.
                     if level + 1 < input.objectives.len() {
                         for &(lit, _) in &penalties {
+                            if roles_pending {
+                                forbidden.insert(lit);
+                            }
                             self.sat.add_clause([-lit]);
                         }
                     }
@@ -419,7 +525,7 @@ impl Optimizer {
             }
         }
         let mut selected = BTreeMap::new();
-        for (&name, domain) in domains {
+        for (&name, domain) in domains.iter() {
             for (&id, &lit) in domain {
                 if self.sat.value(lit) == Some(true) {
                     selected.insert(name, id);
@@ -440,9 +546,9 @@ fn solve(
     }
     let start = Instant::now();
     let mut optimizer = Optimizer::default();
-    let domains = optimizer.encode(&request.fixture);
+    let mut domains = optimizer.encode(&request.fixture);
     let setup = start.elapsed();
-    let mut result = optimizer.optimize(request, &domains, history)?;
+    let mut result = optimizer.optimize(request, &mut domains, history)?;
     result["optimize_s"] = json!((start.elapsed() - setup).as_secs_f64());
     result["encode_s"] = json!(setup.as_secs_f64());
     result["sat_calls"] = json!(optimizer.solves);

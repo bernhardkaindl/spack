@@ -39,6 +39,8 @@ LIMIT = 4096
 
 
 def local_reuse(reuse, factory):
+    if isinstance(reuse, dict) and "from" in reuse:
+        return reuse
     if reuse is False:
         return False
     if reuse is not True and reuse != "dependencies":
@@ -528,7 +530,7 @@ class RecipeDomains:
             self.releases[pkg.fullname] = tuple(versions)
         return self.releases[pkg.fullname]
 
-    def installed_cost(self, pkg, spec):
+    def candidate_cost(self, pkg, spec, explicit=()):
         versions = self.versions(pkg)
         rank = versions.index(spec.version) if spec.version in versions else len(versions)
         defaults: Dict[str, tuple] = {}
@@ -538,7 +540,7 @@ class RecipeDomains:
         changes = sum(
             spec.variants[name].values != value
             for name, value in defaults.items()
-            if name in spec.variants
+            if name in spec.variants and name not in explicit
         )
         return rank, changes
 
@@ -1710,6 +1712,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
         dict() for _ in range(4 if metadata.recipes else 1)
     ]
     root_names = {root.name for root in metadata.roots}
+    price_roles = {}
+    inputs_by_key: Dict[str, Dict[str, Spec]] = {}
     builds: Dict[Tuple[str, int], int] = {}
     compiler_ties: Dict[Tuple[str, int], int] = {}
     if metadata.inventory:
@@ -1743,6 +1747,10 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 continue
             finally:
                 metadata.expansion_s += time.perf_counter() - start
+            if metadata.partial and key == "root":
+                for (proxy, _), request in zip(skipped, metadata.roots):
+                    target, _ = metadata.choices[proxy, 0]
+                    inputs_by_key.setdefault(target, {})[proxy] = request
             for child, ids in reply["domains"].items():
                 packages[child] = [{"id": i} for i in ids]
                 if metadata.recipes:
@@ -1775,26 +1783,46 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                     pkg = metadata.packages[child]
                     if metadata.recipes and pkg.fullname in metadata.recipes.costs:
                         root = child not in metadata.slots and pkg.name in root_names
-                        level = 0 if root else 2
+                        inputs = inputs_by_key.get(child, {})
+                        explicit: Dict[int, set] = {}
+                        if inputs:
+                            root_key, dep_key = f"@root:{child}", f"@dep:{child}"
+                            price_roles[child] = (root_key, dep_key, list(inputs))
+                            levels = [(0, root_key), (2, dep_key)]
+                            # Compatible requests on the same active slot can all be solved.
+                            # An explicitly requested value is not a preference violation.
+                            for proxy, request in inputs.items():
+                                if request.variants:
+                                    for i in metadata.choices[proxy, 0][1]:
+                                        explicit.setdefault(i, set()).update(request.variants)
+                        else:
+                            levels = [(0 if root and not metadata.partial else 2, child)]
                         costs = metadata.recipes.costs[pkg.fullname]
-                        for i, (rank, changes) in enumerate(costs):
-                            if rank:
-                                objectives[level][child, i] = rank
-                            if changes:
-                                objectives[level + 1][child, i] = changes
+                        for i, candidate in enumerate(metadata.domains[child]):
+                            fresh = i < len(costs)
+                            penalties = objectives if fresh else installed
+                            rank, changes = (
+                                costs[i]
+                                if fresh
+                                else metadata.recipes.candidate_cost(pkg, candidate)
+                            )
+                            for level, name in levels:
+                                if rank:
+                                    penalties[level][name, i] = rank
+                                penalty = changes
+                                if changes and level == 0 and i in explicit:
+                                    _, penalty = metadata.recipes.candidate_cost(
+                                        pkg, candidate, explicit[i]
+                                    )
+                                if penalty:
+                                    penalties[level + 1][name, i] = penalty
+                            if not fresh:
+                                continue
                             n = sum(metadata.recipes.guards[pkg.fullname, i].values())
                             if n:
                                 guard_ties[child, i] = n
-                        if metadata.inventory:
+                        if metadata.inventory or metadata.partial:
                             builds.update({(child, i): 1 for i in range(len(costs))})
-                            for i, spec in enumerate(
-                                metadata.reusable_candidates(pkg.fullname), len(costs)
-                            ):
-                                rank, changes = metadata.recipes.installed_cost(pkg, spec)
-                                if rank:
-                                    installed[level][child, i] = rank
-                                if changes:
-                                    installed[level + 1][child, i] = changes
                     else:
                         objectives[0].update({(child, i): i for i in ids if i})
                     if child in metadata.slots:
@@ -1802,7 +1830,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
             requires = reply["requires"]
             if key == "root" and metadata.partial:
                 requires.append(("@progress", list(range(len(metadata.roots)))))
-            if (key, index) in builds:
+            if metadata.inventory and (key, index) in builds:
                 requires.append(("@building", [1]))
             if reply["unavailable"] is not None:
                 packages.setdefault("@rejected", [])
@@ -1819,6 +1847,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
             result = encoding["solve"](packages, measure=True, lazy_cycle_checks=True)
         else:
             prices = objectives
+            if metadata.partial and not metadata.inventory:
+                prices = [*objectives[:4], builds, *objectives[4:]]
             if metadata.inventory:
                 prices = [
                     *objectives[:4],
@@ -1835,6 +1865,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 packages,
                 [*prices, guard_ties] if metadata.recipes else prices,
                 worker=worker,
+                price_roles=price_roles,
                 lazy_cycle_checks=True,
                 sent=sent if worker else None,
             )

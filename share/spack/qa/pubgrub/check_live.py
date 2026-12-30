@@ -9,6 +9,7 @@ import functools
 import pathlib
 import runpy
 import sys
+import tempfile
 import unittest
 from typing import Dict, List
 from unittest.mock import patch
@@ -17,10 +18,12 @@ import spack.concretize
 import spack.config
 import spack.context
 import spack.deptypes as dt
+import spack.environment as ev
 import spack.paths
 import spack.repo
 import spack.solver.asp as asp
 import spack.spec_filter
+from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
 from spack.spec import Spec
 
 live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
@@ -88,6 +91,30 @@ class MockRecipes(unittest.TestCase):
             self.assertEqual(check()["cost"], (1, 0, 0))
             packages["app"][1]["requires"] = [("blocked", [])]
             self.assertEqual(check()["status"], "unsat")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_role_prices_follow_selected_inputs_across_deltas(self):
+        encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
+        packages = {
+            "root": [{"id": 0, "requires": [("a", [0, 1]), ("b", [0, 1]), ("lib", [0])]}],
+            "lib": [{"id": 0}],
+            "a": [{"id": 0}, {"id": 1}],
+            "b": [{"id": 0}, {"id": 1}],
+        }
+        solve = functools.partial(
+            encoding["maxsat"],
+            packages,
+            [{("a", 1): 1, ("b", 1): 1}, {("root-price", 0): 2}, {("dep-price", 0): 3}],
+            price_roles={"lib": ("root-price", "dep-price", ["a", "b"])},
+            lazy_cycle_checks=True,
+        )
+        sent = {}
+        with encoding["maxsat_worker"]() as worker:
+            for expected, forced in [((0, 2, 0), None), ((1, 2, 0), "a"), ((2, 0, 3), "b")]:
+                if forced:
+                    packages["root"][0]["requires"].append((forced, [1]))
+                self.assertEqual(solve(worker=worker, sent=sent)["cost"], expected)
+                self.assertEqual(solve()["cost"], expected)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_replay_disjoint_cores_across_domain_changes(self):
@@ -310,6 +337,10 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertEqual(result["status"], "sat", result)
         first, second = result["passes"]
         self.assertEqual(first["indices"], [1, 2])
+        alone = resolve(roots[1:], unify="when_possible", duplicates="minimal")["passes"][0]
+        # HDF5 is selected only as a dependency. Its cost must not move to
+        # the root priorities merely because the skipped request names it.
+        self.assertEqual(first["objective_costs"][1:], alone["objective_costs"][1:])
         self.assertEqual(second["indices"], [0])
         self.assertEqual(result["roots"], second["roots"] + first["roots"])
         self.assertTrue(second["reused_hashes"])
@@ -321,6 +352,64 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertEqual([step["indices"] for step in failed["passes"]], [[0]])
         self.assertNotIn("roots", failed)
         self.assertIn("conflicts(@1.14)", str(failed["reasons"]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_round_ties(self):
+        roots = ["libsigsegv@2.14", "libsigsegv@2.16", "libsigsegv@2.15"]
+        result = resolve(roots, unify="when_possible")
+        self.assertEqual(result["status"], "sat", result)
+        self.assertEqual([p["indices"] for p in result["passes"]], [[1], [2], [0]])
+        for step in result["passes"]:
+            self.assertEqual(step["roots"], [result["roots"][step["indices"][0]]])
+        for variants in (["m4+sigsegv", "m4~sigsegv"], ["m4~sigsegv", "m4+sigsegv"]):
+            trial = resolve(variants, unify="when_possible")
+            self.assertEqual(trial["passes"][0]["indices"], [variants.index("m4~sigsegv")])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_included_environment_filters_and_pins(self):
+        kept = reference(["libsigsegv@2.15"])[0]
+        with tempfile.TemporaryDirectory() as directory:
+            source = ev.create_in_dir(pathlib.Path(directory) / "source", with_view=False)
+            source.add("libsigsegv@2.15")
+            source.add_concrete_spec(Spec("libsigsegv@2.15"), kept)
+            source.write()
+            env = ev.create_in_dir(pathlib.Path(directory) / "consumer", with_view=False,
+                                   include_concrete=[source.path])
+            env.include_concrete_envs()
+            factory = ReusableSpecsFactory(env=env, group=DEFAULT_USER_SPEC_GROUP)
+            policy = {"from": [{"type": "environment", "include": ["libsigsegv"]}]}
+            included = resolve(["libsigsegv"], reuse=policy, specs_factory=factory)
+            self.assertEqual(included["reused_hashes"], [kept.dag_hash()])
+            excluded = {"from": [{"type": "environment", "exclude": ["libsigsegv"]}]}
+            fresh = resolve(["libsigsegv"], reuse=excluded, specs_factory=factory)
+            self.assertNotIn(kept.dag_hash(), fresh["eligible_hashes"])
+            pinned = resolve([kept], reuse=excluded, specs_factory=factory, unify="when_possible")
+            self.assertEqual(pinned["roots"], [kept.dag_hash()])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_incremental_environment_rounds(self):
+        root = Spec("m4+sigsegv")
+        kept = reference([str(root), "libsigsegv@2.15"])[0]
+        with tempfile.TemporaryDirectory() as directory, spack.config.CONFIG.override(
+            "concretizer:unify", "when_possible"
+        ), spack.config.CONFIG.override("concretizer:reuse", False):
+            env = ev.create_in_dir(directory, with_view=False)
+            env.add(root)
+            env.add_concrete_spec(root, kept)
+            env.write()
+            env = ev.Environment(directory)
+            env.add("libsigsegv@2.16")
+            planner = ev.EnvironmentConcretizer(env)
+            new, retained = planner._partition_user_specs(group=DEFAULT_USER_SPEC_GROUP)
+            pairs = planner._user_spec_pairs(new, retained)
+            trial = resolve([c or str(a) for a, c in pairs], unify="when_possible")
+            self.assertEqual(trial["status"], "sat", trial)
+            self.assertEqual(len(trial["passes"]), 2)
+            self.assertEqual(trial["roots"][1], kept.dag_hash())
+            env.concretize(force=False)
+            env.write()
+            locked = dict(ev.Environment(directory).concretized_specs())
+            self.assertEqual(trial["roots"], [locked[a].dag_hash() for a, _ in pairs])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_local_reuse(self):
