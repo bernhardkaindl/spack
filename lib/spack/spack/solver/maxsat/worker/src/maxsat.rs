@@ -24,6 +24,35 @@ fn reject_incompatible_protocol_before_solving() {
     assert!(error.to_string().contains("unsupported MaxSAT protocol"));
 }
 
+#[test]
+fn sparse_candidate_ids_survive_dependencies_and_price_projections() {
+    // ID 1 is absent from pkg, even though its second entry exists and is free.
+    let request = Request::parse(
+        br#"{
+            "protocol":1,
+            "fixture":{"packages":{
+                "root":[{"id":0,"requires":[["input",[0,1]]]}],
+                "input":[{"id":9},{"id":0,"requires":[["pkg",[1,19,4294967295]]]},
+                         {"id":3},{"id":1}],
+                "pkg":[{"id":4294967295},{"id":0},{"id":5},{"id":19},
+                       {"id":11},{"id":42},{"id":8}]
+            }},
+            "price_roles":{"pkg":["root-pkg","dep-pkg",["input"]]},
+            "objectives":[[["input",1,1]],
+                          [["root-pkg",19,2],["root-pkg",4294967295,1],["dep-pkg",4294967295,7]]]
+        }"#,
+    )
+    .unwrap();
+    let mut optimizer = Optimizer::default();
+    let mut domains = optimizer.encode(&request.fixture);
+    let result = optimizer.optimize(&request, &mut domains, None).unwrap();
+    assert_eq!(result["cost"], json!([0, 1]));
+    assert_eq!(
+        result["selected"],
+        json!({"root": 0, "input": 0, "pkg": u32::MAX, "root-pkg": u32::MAX})
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -130,7 +159,44 @@ struct Optimizer {
     levels: Vec<Value>,
 }
 
-type Domains<'a> = BTreeMap<&'a str, BTreeMap<u32, i32>>;
+#[derive(Clone)]
+struct Domain {
+    // ID order also determines clause order, which can break ties in the SAT model.
+    entries: Vec<(u32, i32)>,
+}
+
+impl Domain {
+    fn get(&self, id: &u32) -> Option<&i32> {
+        // Live domains are dense. Offline fixtures may have sparse, unordered IDs.
+        if let Some((key, lit)) = self.entries.get(*id as usize) {
+            if key == id {
+                return Some(lit);
+            }
+        }
+        let i = self.entries.binary_search_by_key(id, |p| p.0).ok()?;
+        Some(&self.entries[i].1)
+    }
+
+    fn project(&self, mut price: impl FnMut(i32) -> i32) -> Self {
+        Self {
+            entries: self
+                .entries
+                .iter()
+                .map(|&(id, lit)| (id, price(lit)))
+                .collect(),
+        }
+    }
+}
+
+impl std::ops::Index<&u32> for Domain {
+    type Output = i32;
+
+    fn index(&self, id: &u32) -> &i32 {
+        self.get(id).expect("missing candidate in validated domain")
+    }
+}
+
+type Domains<'a> = BTreeMap<&'a str, Domain>;
 // Per priority, disjoint cores over original unit-price candidates, never SAT variables.
 type Core = Vec<(String, u32)>;
 type History = Vec<Vec<Core>>;
@@ -173,12 +239,10 @@ impl Optimizer {
             }
             if inputs.iter().any(|key| fixed.contains(key)) {
                 let domain = domains.get(name.as_str()).ok_or("unknown price domain")?;
-                let inactive = domain
-                    .keys()
-                    .map(|id| (*id, -domains["root"][&0]))
-                    .collect();
+                let inactive = -domains["root"][&0];
+                let prices = domain.project(|_| inactive);
                 if domains.insert(root, domain.clone()).is_some()
-                    || domains.insert(dep, inactive).is_some()
+                    || domains.insert(dep, prices).is_some()
                 {
                     return Err(format!("duplicate price domain for {name}"));
                 }
@@ -190,17 +254,16 @@ impl Optimizer {
             }
             self.sat.add_clause(std::iter::once(-active).chain(solved));
             for (projection, role) in [(root, active), (dep, -active)] {
-                let mut prices = BTreeMap::new();
                 let domain = domains
                     .get(name.as_str())
                     .ok_or_else(|| format!("unknown role domain {name}"))?;
-                for (&id, &candidate) in domain {
+                let prices = domain.project(|candidate| {
                     let price = self.variable();
                     self.sat.add_clause([-price, candidate]);
                     self.sat.add_clause([-price, role]);
                     self.sat.add_clause([-candidate, -role, price]);
-                    prices.insert(id, price);
-                }
+                    price
+                });
                 if domains.insert(projection, prices).is_some() {
                     return Err(format!("duplicate price domain {projection}"));
                 }
@@ -218,12 +281,13 @@ impl Optimizer {
         let mut domains = Domains::new();
         let mut parents: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for (name, candidates) in &fixture.packages {
-            let mut domain = BTreeMap::new();
+            let mut entries = Vec::with_capacity(candidates.len());
+            let pairwise = candidates.len() <= 6;
             let mut prefix = None;
             for (i, candidate) in candidates.iter().enumerate() {
                 let lit = self.variable();
-                if candidates.len() <= 6 {
-                    for &other in domain.values() {
+                if pairwise {
+                    for &(_, other) in &entries {
                         self.sat.add_clause([-other, -lit]);
                     }
                 } else if let Some(previous) = prefix {
@@ -238,14 +302,19 @@ impl Optimizer {
                 } else {
                     prefix = Some(lit);
                 }
-                domain.insert(candidate.id, lit);
+                entries.push((candidate.id, lit));
+                // Preserve ID order even for the pairwise clauses above.
+                if pairwise || i + 1 == candidates.len() {
+                    entries.sort_unstable_by_key(|p| p.0);
+                }
             }
-            domains.insert(name, domain);
+            domains.insert(name, Domain { entries });
         }
         self.sat.add_clause([domains["root"][&0]]);
         for (name, candidates) in &fixture.packages {
-            for candidate in candidates {
-                let parent = domains[name.as_str()][&candidate.id];
+            let parent_domain = &domains[name.as_str()];
+            for candidate in candidates.iter().filter(|c| !c.requires.is_empty()) {
+                let parent = parent_domain[&candidate.id];
                 for (child, allowed) in &candidate.requires {
                     let domain = &domains[child.as_str()];
                     self.sat.add_clause(
@@ -261,7 +330,7 @@ impl Optimizer {
         for (&name, domain) in &domains {
             if name != "root" {
                 let support = parents.entry(name).or_default();
-                for &lit in domain.values() {
+                for &(_, lit) in &domain.entries {
                     self.sat
                         .add_clause(std::iter::once(-lit).chain(support.iter().copied()));
                 }
@@ -423,6 +492,7 @@ impl Optimizer {
             return Err("invalid variant priority".into());
         }
         let mut roles_pending = !input.price_roles.is_empty();
+        let inactive = -domains["root"][&0];
         let mut forbidden = std::collections::BTreeSet::new();
         for (level, prices) in input.objectives.iter().enumerate() {
             let start = Instant::now();
@@ -486,7 +556,7 @@ impl Optimizer {
                     .and_then(|domain| domain.get(id))
                     .ok_or_else(|| format!("unknown cost candidate: {name} {id}"))?;
                 if *weight > 0 {
-                    if *lit == -domains["root"][&0] {
+                    if *lit == inactive {
                         continue;
                     }
                     penalties.push((*lit, *weight));
@@ -593,7 +663,7 @@ impl Optimizer {
         }
         let mut selected = BTreeMap::new();
         for (&name, domain) in domains.iter() {
-            for (&id, &lit) in domain {
+            for &(id, lit) in &domain.entries {
                 if self.sat.value(lit) == Some(true) {
                     selected.insert(name, id);
                 }
