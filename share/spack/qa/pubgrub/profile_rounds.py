@@ -49,7 +49,8 @@ def capture(conflict, mixed=False):
     with patch.object(runpy, "run_path", instrument), spack.config.CONFIG.override(
         "concretizer:duplicates:strategy", "minimal"
     ):
-        result = baseline["measure_live"](roots, "maxsat", unify=True if mixed else "when_possible")
+        unify = True if mixed else "when_possible"
+        result = baseline["measure_live"](roots, "maxsat", unify=unify)
     if mixed:
         print(json.dumps(dict(levels=result["levels"], phases=result["phase_s"])), flush=True)
         if result["status"] != "sat" or len(streams[0]) != result["total_rounds"]:
@@ -94,8 +95,9 @@ def replay(encoding, streams, roles, builds, omit=()):
                     raise RuntimeError("full replay diverged")
                 for field in ("encode_s", "optimize_s", "sat_calls", "cores"):
                     stats[field] += answer[field]
-                for field in ("calls", "cores", "seconds", "retained"):
-                    stats["build_" + field] += answer["levels"][5][field]
+                if not omit:
+                    for field in ("calls", "cores", "seconds", "retained"):
+                        stats["build_" + field] += answer["levels"][5][field]
     print(json.dumps(dict(roles=roles, builds=builds, omit=omit, **stats)), flush=True)
 
 

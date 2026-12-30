@@ -5,6 +5,7 @@
 """Run alternating fresh-process trials on Linux. Write one checked pair per JSON line."""
 
 import argparse
+import collections
 import json
 import os
 import pathlib
@@ -41,6 +42,7 @@ CASES["rounds-conflict"] = CASES["independent-conflict"]
 CASES["rounds-split"] = ["hdf5~mpi", "netcdf-c+mpi", "h5bench"]
 CASES["rounds-versions"] = ["libsigsegv@2.14", "libsigsegv@2.16", "libsigsegv@2.15"]
 CASES["rounds-variants"] = ["m4+sigsegv", "m4~sigsegv"]
+CASES["rounds-target"] = ["m4+sigsegv target=x86_64", "m4~sigsegv"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
 HPC["target-10"] = 10
@@ -102,6 +104,7 @@ def trial(
     jobs=None,
     buildcache=False,
     config_scope=None,
+    assess_quality=False,
 ):
     command = [
         str(SPACK),
@@ -116,6 +119,8 @@ def trial(
         "--unify",
         unify,
     ]
+    if assess_quality:
+        command.append("--quality")
     if config_scope:
         command[1:1] = ["-C", str(config_scope)]
     if jobs:
@@ -239,6 +244,103 @@ def same_dag(clingo, pubgrub):
         return "different roots"
     graphs = [{h: n["edges"] for h, n in r["nodes"].items()} for r in (clingo, pubgrub)]
     return "same DAG" if graphs[0] == graphs[1] else "different graphs"
+
+
+def quality(record):
+    nodes = {}
+    builds = set()
+    for step in record.get("passes", [record]):
+        nodes.update(step["nodes"])
+        reused = set(step.get("reused_hashes", ()))
+        builds.update(
+            h for h, node in step["nodes"].items() if not node["external"] and h not in reused
+        )
+    return {
+        "nodes": len(nodes),
+        "builds": len(builds),
+        "mismatches": sum(n["mismatches"] for n in nodes.values()),
+        "targets": {
+            role: dict(collections.Counter(
+                n["target"] for n in nodes.values() if n["runtime"] == runtime
+            ))
+            for role, runtime in (("runtime", True), ("build_only", False))
+        },
+        "selections": sorted(
+            (n["package"], n["version"], n["target"], n["external"]) for n in nodes.values()
+        ),
+    }
+
+
+def align_consumers(left, right):
+    """Follow corresponding dependency edges from ordered roots, preserving sharing."""
+    if len(left["root_hashes"]) != len(right["root_hashes"]):
+        return None
+    pending = list(zip(left["root_hashes"], right["root_hashes"]))
+    forward, reverse = {}, {}
+    while pending:
+        a, b = pending.pop()
+        if a in forward or b in reverse:
+            if forward.get(a) != b:
+                return None
+            continue
+        forward[a], reverse[b] = b, a
+        groups = []
+        for step, key in ((left, a), (right, b)):
+            nodes = step["nodes"]
+            edges = nodes[key]["edges"]
+            group = {(nodes[h]["package"], f, tuple(v)): h for h, f, v in edges}
+            if len(group) != len(edges):
+                return None
+            groups.append(group)
+        if left["nodes"][a]["package"] != right["nodes"][b]["package"]:
+            return None
+        if groups[0].keys() != groups[1].keys():
+            return None
+        pending.extend((groups[0][k], groups[1][k]) for k in groups[0])
+    if len(forward) != len(left["nodes"]) or len(reverse) != len(right["nodes"]):
+        return None
+    return forward
+
+
+def compare_quality(reference, candidate):
+    """Pareto comparison, not an assertion that a changed DAG is valid."""
+    if any(r["status"] != "sat" for r in (reference, candidate)):
+        return "incomparable"
+    for field in ("roots", "settings", "spack", "recipes", "python", "arch"):
+        if reference[field] != candidate[field]:
+            return "incomparable"
+    left = reference.get("passes", [reference])
+    right = candidate.get("passes", [candidate])
+    if len(left) != len(right):
+        return "incomparable"
+    deltas = []
+    for a, b in zip(left, right):
+        if a.get("indices") != b.get("indices") or a.get("eligible_hashes", []) != b.get(
+            "eligible_hashes", []
+        ):
+            return "incomparable"
+        if same_dag(a, b) == "same DAG":
+            continue
+        aligned = align_consumers(a, b)
+        if aligned is None:
+            return "incomparable"
+        for h, k in aligned.items():
+            node, other = a["nodes"][h], b["nodes"][k]
+            if node["variants"] != other["variants"]:
+                return "incomparable"
+            if (node["external"] or other["external"]) and h != k:
+                return "incomparable"
+            for field in ("version", "target"):
+                if node[field] != other[field]:
+                    rank = field + "_rank"
+                    if node[rank] is None or other[rank] is None:
+                        return "incomparable"
+                    deltas.append(other[rank] - node[rank])
+    before, after = quality(reference), quality(candidate)
+    deltas.extend(after[k] - before[k] for k in ("builds", "mismatches"))
+    if min(deltas) < 0:
+        return "superior" if max(deltas) <= 0 else "incomparable"
+    return "inferior" if max(deltas) > 0 else "equivalent"
 
 
 def agreement(case, clingo, pubgrub):
@@ -378,16 +480,22 @@ def main():
         "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
     )
     modes.add_argument("--maxsat-only", action="store_true", help="pair clingo with lazy MaxSAT")
+    modes.add_argument("--factored", action="store_true", help="pair clingo with two-pass MaxSAT")
+    modes.add_argument("--sparse", action="store_true", help="probe downward target propagation")
+    modes.add_argument("--target-first", action="store_true", help="prefer rank to matching")
     parser.add_argument(
         "--check-cold", action="store_true", help="also check --maxsat-only against cold solves"
     )
     args = parser.parse_args()
+    assess = args.factored or args.sparse or args.target_first
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     if args.buildcache and (not args.inventory or args.reuse == "false"):
         parser.error("--buildcache requires --inventory and reuse")
-    if args.unify != "true" and not args.maxsat_only:
-        parser.error("independent and round trials require --maxsat-only")
+    if args.unify != "true" and not (
+        args.maxsat_only or (args.factored and args.unify == "when_possible")
+    ):
+        parser.error("use --maxsat-only for independent solves or --factored for rounds")
     if args.unify != "when_possible" and any(c.startswith("rounds-") for c in args.case or ()):
         parser.error("round cases require --unify when_possible")
     if args.jobs is not None and (args.unify != "false" or args.jobs < 1):
@@ -396,13 +504,21 @@ def main():
         parser.error("independent cases require --unify false")
     if args.check_cold and not args.maxsat_only:
         parser.error("--check-cold requires --maxsat-only")
-    if args.reuse != "false" and not (args.maxsat_only and args.inventory):
-        parser.error("local reuse comparisons require --maxsat-only and --inventory")
+    if args.reuse != "false" and not (
+        (args.maxsat_only or assess) and args.inventory
+    ):
+        parser.error("local reuse comparisons require a MaxSAT mode and --inventory")
     if args.duplicates != "minimal" and any(c.startswith("jupyter-") for c in args.case or ()):
         parser.error("Jupyter cases require --duplicates minimal to avoid the build conflict")
     if os.environ.get("SPACK_ENV"):
         parser.error("deactivate the Spack environment before benchmarking")
     engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())
+    if args.factored:
+        engines = ("clingo", "maxsat-factored")
+    if args.sparse:
+        engines = ("clingo", "maxsat-sparse")
+    if args.target_first:
+        engines = ("clingo", "maxsat-target-first")
     if args.maxsat_only:
         engines = ("clingo", "maxsat")
         if args.check_cold:
@@ -422,6 +538,7 @@ def main():
                     args.jobs,
                     args.buildcache,
                     args.config_scope,
+                    assess,
                 )
                 for engine in order
             }
@@ -443,6 +560,11 @@ def main():
                 checks[engines[1]],
             )
             row = dict(case=case, pair=i + 1, order=order, agreement=check, **results)
+            if assess and all(
+                r["status"] == "sat" for r in results.values()
+            ):
+                row["quality"] = {name: quality(r) for name, r in results.items()}
+                row["comparison"] = compare_quality(results["clingo"], results[engines[1]])
             if args.maxsat or args.maxsat_only:
                 row["checks"] = checks
             print(json.dumps(row, sort_keys=True), flush=True)

@@ -6,6 +6,7 @@
 
 import argparse
 import contextlib
+import copy
 import itertools
 import json
 import pathlib
@@ -293,6 +294,8 @@ class RecipeCache:
         self.selector = None
         self.nonbuildable = set()
         self.compiler_targets = {}
+        self.version_filter = {}
+        self.target_first = False
 
 
 class RecipeDomains:
@@ -321,6 +324,8 @@ class RecipeDomains:
         # Materialize only the preferred target and alternatives demanded by inputs.
         self.targets = targets[:1]
         self.full_targets = False
+        self.sparse = False
+        self.requested_targets = {}
         for root in roots:
             if not root.architecture or not root.architecture.target:
                 continue
@@ -330,6 +335,7 @@ class RecipeDomains:
                 raise Unsupported(f"outside configured target domain: {root}")
             if matches[0] not in self.targets:
                 self.targets.append(matches[0])
+            self.requested_targets.setdefault(root.name, set()).add(matches[0])
         self.repo = repo
         self.roots = roots
         self.by_name: Dict[str, list] = {}
@@ -342,6 +348,7 @@ class RecipeDomains:
         self.preferred = {}
         self.definitions = {}
         self.releases = cache.versions
+        self.version_filter = cache.version_filter
         self.checked_roots = False
         self.costs = {}
         self.matches_cache = {}
@@ -503,7 +510,7 @@ class RecipeDomains:
                 if len(value.values) == 1 and isinstance(value.values[0], bool):
                     self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
 
-    def competing_edges(self, packages, domains, *, partial):
+    def competing_edges(self, packages, domains, *, partial, mixed_reuse=False):
         """Two default roots can require incompatible ranges of a third package."""
         if self.checked_roots:
             return
@@ -529,13 +536,13 @@ class RecipeDomains:
                         if target and not target[1].versions.satisfies(dep.spec.versions):
                             alternatives.append((pkg, when))
                         elif (
-                            partial
+                            (partial or mixed_reuse)
                             and target
                             and dep.spec.variants
                             and not target[1].satisfies(dep.spec)
                         ):
-                            # Before dropping an input, consider disabling a guarded edge
-                            # whose imposed values conflict with the target's defaults.
+                            # A guarded dependency may force extra non-default variants
+                            # on another root, changing coverage or reuse preferences.
                             imposed = target[1].copy()
                             imposed.variants.update(dep.spec.variants)
                             if any(
@@ -687,7 +694,14 @@ class RecipeDomains:
         domain: List[Spec] = []
         costs = []
         budget = LIMIT * min(2, len(self.targets))
-        for (rank, version), target in itertools.product(enumerate(versions), self.targets):
+        permitted = self.version_filter.get(key)
+        targets = self.targets
+        if self.sparse and not self.full_targets:
+            requested = self.requested_targets.get(pkg.name, ())
+            targets = [t for t in targets if t == self.targets[0] or t in requested]
+        for (rank, version), target in itertools.product(enumerate(versions), targets):
+            if permitted and version not in permitted:
+                continue
             seen: set = set()
             templates = {}
             pending = deque(
@@ -1372,6 +1386,25 @@ class Metadata:
                     and not key.startswith("builtin.")
                 ):
                     raise Unsupported(f"no fixed toolchain for {rule.origin}")
+                if self.recipes and self.recipes.sparse and rule.flags & (dt.LINK | dt.RUN):
+                    parent = self.domains[key][index].architecture.target
+                    if parent != self.recipes.targets[0] and not self.recipes.full_targets:
+                        names = (
+                            self.providers
+                            if rule.spec.name == "mpi"
+                            else [self.virtuals.get(rule.spec.name, rule.spec.name)]
+                        )
+                        for name in names:
+                            targets = self.recipes.requested_targets.setdefault(name, set())
+                            if parent in targets or parent not in self.recipes.targets:
+                                continue
+                            targets.add(parent)
+                            real = self.repo.get_pkg_class(name).fullname
+                            if real in self.recipes.cached:
+                                del self.recipes.cached[real]
+                                self.recipes.matches_cache.pop(real, None)
+                                self.recipes.rules_cache.pop(real, None)
+                                raise DomainChanged(real)
                 child = self.domain(rule.spec)
                 if child == key:
                     raise Unsupported(f"self dependency: {rule.origin}")
@@ -1438,7 +1471,12 @@ class Metadata:
                 and len(rules) > 1
                 and (key, index) not in self.rejected
             ):
-                self.recipes.competing_edges(self.packages, self.domains, partial=self.partial)
+                self.recipes.competing_edges(
+                    self.packages,
+                    self.domains,
+                    partial=self.partial,
+                    mixed_reuse=bool(self.inventory) and len(self.recipes.targets) > 1,
+                )
             if (key, index) not in self.rejected:
                 self.edges[key, index] = flags
                 if self.limits and key != "root":
@@ -2012,9 +2050,10 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
             if metadata.partial:
                 prices = [skipped, *prices]
             if price_targets:
-                prices = [
-                    *prices, built_mismatches, target_costs, reused_mismatches, runtime_costs
-                ]
+                order = [built_mismatches, target_costs]
+                if metadata.cache.target_first:
+                    order.reverse()
+                prices = [*prices, *order, reused_mismatches, runtime_costs]
             if has_externals:
                 prices = [*prices, external_ties]
             result = encoding["maxsat"](
@@ -2127,7 +2166,7 @@ def resolve(
 ):
     start = time.perf_counter()
     if unify == "when_possible":
-        if engine not in ("maxsat", "maxsat-cold"):
+        if engine not in ("maxsat", "maxsat-cold", "maxsat-factored"):
             return {"status": "unsupported", "diagnostic": "when_possible requires MaxSAT"}
         remaining = list(range(len(roots)))
         cache = RecipeCache()
@@ -2188,9 +2227,69 @@ def resolve(
 
 
 def solve_round(
-    roots, providers, toolchain, engine, duplicates, reuse, specs_factory, cache, inventory=None
+    roots,
+    providers,
+    toolchain,
+    engine,
+    duplicates,
+    reuse,
+    specs_factory,
+    cache,
+    inventory=None,
+    *,
+    seed_versions=None,
+    sparse=False,
 ):
     start = time.perf_counter()
+    if engine == "maxsat-target-first":
+        if inventory is not None:
+            raise ValueError("target-first requires unified solves")
+        cache = copy.copy(cache) if cache else RecipeCache()
+        cache.target_first = True
+        engine = "maxsat-factored"
+    if engine == "maxsat-sparse":
+        sparse = True
+        engine = "maxsat"
+    if engine == "maxsat-factored":
+        engine = "maxsat"
+        relaxed = [Spec(root) for root in roots]
+        if not any(r.concrete for r in relaxed) and any(
+            r.architecture and r.architecture.target for r in relaxed
+        ):
+            for request in relaxed:
+                request.architecture = None
+            narrowed = copy.copy(cache) if cache else RecipeCache()
+            narrowed.version_filter = {}
+            args = (providers, toolchain, engine, duplicates, reuse, specs_factory)
+            # Never publish seed or rejected-round closures into later rounds.
+            def snapshot():
+                if inventory is None:
+                    return None
+                return {key: list(group) for key, group in inventory.items()}
+
+            attempt = solve_round(
+                relaxed,
+                *args,
+                copy.copy(narrowed),
+                snapshot(),
+                seed_versions=narrowed.version_filter,
+            )
+            if attempt["status"] == "sat":
+                seed_s = attempt["wall_s"]
+                attempt = solve_round(roots, *args, narrowed, snapshot())
+                if attempt["status"] == "sat" and (
+                    inventory is None or len(attempt["solved"]) == len(roots)
+                ):
+                    attempt["seed_s"] = seed_s
+                    attempt["wall_s"] = time.perf_counter() - start
+                    return attempt
+            # Restricted failure or incomplete coverage needs an unrestricted retry.
+            result = solve_round(roots, *args, cache, inventory)
+            result["fallback"] = (
+                "partial coverage" if attempt["status"] == "sat" else attempt["status"]
+            )
+            result["wall_s"] = time.perf_counter() - start
+            return result
     metadata = None
     session = contextlib.ExitStack()
     try:
@@ -2201,6 +2300,8 @@ def solve_round(
         }
         requests = [retained[i].name if i in retained else root for i, root in enumerate(roots)]
         metadata = Metadata(requests, providers, toolchain, cache)
+        if metadata.recipes:
+            metadata.recipes.sparse = sparse
         if inventory is not None:
             metadata.partial = True
             metadata.inventory = inventory
@@ -2294,12 +2395,23 @@ def solve_round(
         result["cycle_cuts"] = sum(c.startswith("@cycle:") for c in metadata.cuts)
         result["unification_cuts"] = len(metadata.cuts) - result["cycle_cuts"]
         solved = time.perf_counter()
+        if seed_versions is not None and result["status"] == "sat":
+            for key, index in result["selected"].items():
+                if key in metadata.packages:
+                    candidate = metadata.domains[key][index]
+                    seed_versions.setdefault(candidate.fullname, set()).add(candidate.version)
+            return {"status": "sat", "wall_s": time.perf_counter() - start}
         if result["status"] == "sat":
             specs, result["reasons"] = metadata.reconstruct(result["selected"])
             result["roots"] = [s.dag_hash() for s in specs]
             result["nodes"] = {
                 s.dag_hash(): {
                     "spec": label(s),
+                    "external": s.external,
+                    "target": str(s.target),
+                    "package": s.name,
+                    "version": str(s.version),
+                    "variants": str(s.variants),
                     "edges": sorted(
                         (e.spec.dag_hash(), dt.flag_to_tuple(e.depflag), e.virtuals)
                         for e in s.edges_to_dependencies()

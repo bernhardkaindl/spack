@@ -25,10 +25,13 @@ import spack.concretize
 import spack.config
 import spack.context
 import spack.deptypes as dt
+import spack.package_base
+import spack.package_prefs
 import spack.repo
 import spack.solver
 import spack.solver.asp as asp
 import spack.solver.compat
+import spack.solver.input_analysis
 import spack.spec
 import spack.spec_filter
 import spack.subprocess_context
@@ -102,6 +105,10 @@ def graph(concrete):
         s.dag_hash(): {
             "spec": str(s),
             "external": s.external,
+            "target": str(s.target),
+            "package": s.name,
+            "version": str(s.version),
+            "variants": str(s.variants),
             "edges": sorted(
                 (e.spec.dag_hash(), int(e.depflag), e.virtuals) for e in s.edges_to_dependencies()
             ),
@@ -363,10 +370,56 @@ def measure_separately(roots, engine, reuse, factory, jobs):
     return record
 
 
+def annotate_quality(record):
+    """Rank concrete selections independently of either optimizer's cost vector."""
+    context = spack.context.default()
+    analysis = spack.solver.input_analysis.NoStaticAnalysis(
+        configuration=context.config, repo=context.repo
+    )
+    preference = spack.package_prefs.target_sort_key(context.config)
+    targets = analysis.candidate_targets()
+    targets.sort(key=lambda t: preference(spack.spec.Spec(f"target={t}")))
+    ranks = {str(t): i for i, t in enumerate(targets)}
+    versions = {}
+    for step in record.get("passes", [record]):
+        nodes = step["nodes"]
+        runtime = set()
+        pending = list(step["root_hashes"])
+        while pending:
+            key = pending.pop()
+            if key in runtime:
+                continue
+            runtime.add(key)
+            pending.extend(
+                h for h, flags, _ in nodes[key]["edges"] if flags & (dt.LINK | dt.RUN)
+            )
+        for key, node in nodes.items():
+            node["runtime"] = key in runtime
+        for node in nodes.values():
+            name = node["package"]
+            if name not in versions:
+                pkg = context.repo.get_pkg_class(name)
+                order = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)
+                versions[name] = {str(v): i for i, v in enumerate(order)}
+            node["version_rank"] = versions[name].get(node["version"])
+            node["target_rank"] = ranks.get(node["target"])
+            node["mismatches"] = sum(
+                nodes[h]["target"] != node["target"]
+                for h, flags, _ in node["edges"]
+                if flags & (dt.LINK | dt.RUN)
+                and nodes[h]["package"] not in ("gcc-runtime", "glibc")
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--engine", choices=("clingo", "pubgrub", "maxsat", "maxsat-cold"), default="clingo"
+        "--engine",
+        choices=(
+            "clingo", "pubgrub", "maxsat", "maxsat-cold", "maxsat-factored",
+            "maxsat-sparse", "maxsat-target-first",
+        ),
+        default="clingo",
     )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--size", type=int, choices=(10, 30, 100), default=100)
@@ -386,11 +439,16 @@ def main():
     parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
     parser.add_argument("--unify", choices=("true", "false", "when_possible"), default="true")
     parser.add_argument("--jobs", type=int, help="limit independent-root workers")
+    parser.add_argument("--quality", action="store_true", help="annotate concrete choices")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--inventory", type=pathlib.Path, help="replay a frozen local store")
     source.add_argument("--buildcache", type=pathlib.Path, help="replay frozen mirror specs")
     source.add_argument("--freeze-local", action="store_true", help="emit installed specs as JSON")
     args = parser.parse_args()
+    if args.engine == "maxsat-factored" and args.unify == "false":
+        parser.error("factored targets require unified or round solves")
+    if args.engine in ("maxsat-sparse", "maxsat-target-first") and args.unify != "true":
+        parser.error("experimental target policies require unified solves")
     if args.freeze_local:
         store = spack.context.default().store
         with store.db.read_transaction():
@@ -461,6 +519,8 @@ def main():
             record = measure_live(roots, args.engine, reuse, factory, unify)
         if factory:
             record["inventory_load_s"] = factory.load_s
+        if args.quality and unify and record["status"] == "sat":
+            annotate_quality(record)
     repo = spack.context.default().repo.repo_for_pkg("hdf5")
     record.update(
         engine=args.engine,

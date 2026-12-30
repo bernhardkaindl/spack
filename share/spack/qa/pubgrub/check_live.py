@@ -241,6 +241,76 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    def test_duplicate_consumer_alignment(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+
+        def graph(one, two):
+            return {
+                "root_hashes": ["a", "b"],
+                "nodes": {
+                    "a": {"package": "a", "edges": [(one, dt.BUILD, [])]},
+                    "b": {"package": "b", "edges": [(two, dt.BUILD, [])]},
+                    one: {"package": "tool", "edges": []},
+                    two: {"package": "tool", "edges": []},
+                },
+            }
+
+        left = graph("first", "second")
+        aligned = paired["align_consumers"](left, graph("z", "x"))
+        self.assertEqual(aligned["first"], "z")
+        self.assertEqual(aligned["second"], "x")
+        self.assertIsNone(paired["align_consumers"](left, graph("shared", "shared")))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_target_first(self):
+        host = spack.spec.ArchSpec.default_arch().target
+        if host == host.family:
+            self.skipTest("requires a specialized host")
+        roots = ["m4+sigsegv", f"libsigsegv target={host.family}"]
+        trial = resolve(roots, engine="maxsat-target-first")
+        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+        targets = [trial["nodes"][h]["target"] for h in trial["roots"]]
+        self.assertEqual(targets, [str(host), str(host.family)])
+
+    def test_quality_tradeoffs(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+        compare = paired["compare_quality"]
+
+        def result(target, rank, reused):
+            node = dict(
+                package="m4", version="1.4.19", variants="", external=False, edges=[],
+                target=target, target_rank=rank, mismatches=0, runtime=True,
+            )
+            return dict(
+                roots=["m4"], root_hashes=[target], nodes={target: node}, status="sat",
+                settings={}, spack="test", recipes="test", python="test", arch="test",
+                reused_hashes=[target] if reused else [],
+            )
+
+        generic = result("x86_64", 1, False)
+        native = result("zen2", 0, False)
+        self.assertEqual(compare(generic, native), "superior")
+        self.assertEqual(compare(native, generic), "inferior")
+        self.assertEqual(compare(native, native), "equivalent")
+        self.assertEqual(compare(result("x86_64", 1, True), native), "incomparable")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_factored_targets(self):
+        host = spack.spec.ArchSpec.default_arch().target
+        if host == host.family:
+            self.skipTest("requires a specialized host target")
+        root = f"m4+sigsegv target={host.family}"
+        trial = resolve([root], engine="maxsat-factored")
+        self.assertIn("seed_s", trial)
+        self.assertEqual(trial["roots"], [reference([root])[0].dag_hash()])
+        conflict = resolve([root, f"m4 target={host}"], engine="maxsat-factored")
+        self.assertEqual(conflict["fallback"], "unsat")
+        self.assertEqual(conflict["status"], "unsat")
+        split = resolve([root, "m4~sigsegv"], engine="maxsat-factored", unify="when_possible")
+        self.assertEqual(split["status"], "sat")
+        self.assertEqual(split["passes"][0]["fallback"], "partial coverage")
+        self.assertEqual(sorted(i for p in split["passes"] for i in p["indices"]), [0, 1])
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_shared_target_refinement(self):
         host = spack.spec.ArchSpec.default_arch().target
@@ -493,6 +563,15 @@ class BuiltinRecipes(unittest.TestCase):
 
         def factory(is_usable, configuration):
             return [spack.spec_filter.SpecFilter(lambda: inventory, is_usable)]
+
+        factored = resolve(
+            [f"{root} target={newer.target}"],
+            engine="maxsat-factored",
+            reuse=True,
+            specs_factory=factory,
+        )
+        self.assertEqual(factored["roots"], [newer.dag_hash()])
+        self.assertIn(newer.dag_hash(), factored["reused_hashes"])
 
         def compare(roots, mode, expected):
             with contextlib.ExitStack() as stack:

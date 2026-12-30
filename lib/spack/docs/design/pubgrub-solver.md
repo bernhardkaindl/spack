@@ -2585,3 +2585,136 @@ The mixed 100 regression blocks performance parity. Rust and IPC took
 135.50 s, expansion 12.16 s and reconstruction 2.62 s. Profile the
 objective levels and candidate expansion before changing policy; evaluate
 factoring target choices out of version/variant candidates.
+
+### P3.12: Factored mixed-target experiment
+
+The optional `maxsat-factored` engine first solves without root architecture
+constraints to collect candidate versions, including duplicate slots. This
+seed is not an installable answer. A fresh second solve uses the original
+roots and target constraints, restricting previously selected packages to
+their seed versions. It still chooses variants, guards, providers and
+targets, then reconstructs and validates the graph. If either attempt is
+unsupported or unsatisfiable, retry normal MaxSAT before reporting a verdict.
+No explicit targets means no seed pass. Scope: unified abstract roots,
+installed reuse off. The existing joint optimizer remains the default.
+
+```bash
+qa=share/spack/qa/pubgrub
+bin/spack python "$qa/profile_rounds.py" --mixed-targets
+python3 "$qa/paired.py" --factored --duplicates minimal --pairs 2 \
+    --case target-100 --case target-10
+```
+
+In the joint 100-root capture, the first preference level consumed 57.62 s
+and target rank 21.58 s (29,036 SAT calls). Replaying the same frames
+without mismatch charges still took 97.45 s including transport; without
+all four target levels it took 89.94 s. These controls still encode edge
+choices and duplicated candidates; they do not measure valid alternative
+solves. Removing prices alone would not reach parity.
+
+Two alternating pairs per case, process medians including both passes:
+
+| Mixed roots | clingo | Factored | Nodes | Non-external nodes |
+|---|---:|---:|---:|---:|
+| 100 | 35.94 s | 30.89 s | 395 | 393 |
+| 10 | 23.22 s | 4.10 s | 101 | 99 |
+
+All four matched complete DAGs, versions, targets and build counts.
+The 100-root seed took 13.13–13.34 s. This does not establish global
+optimality: a feasible second pass may miss a better version combination.
+Keep graph equality as a regression signal, not the definition of quality.
+The paired JSON records selections and build counts even on a mismatch.
+Before accepting a different result, check hard constraints, coverage,
+configured preferences, versions, target optimizations, variants and
+install/build costs. A newer release or lower elapsed time alone is not
+proof of improvement. The earlier sparse propagation result remains
+unclassified, not a demonstrated improvement.
+
+### P3.13: Quality comparisons and round-safe factoring
+
+`paired.py --factored` now accepts frozen reuse and `--unify when_possible`.
+Seed and restricted attempts have private inventory lists. A restricted
+round that skips inputs retries joint MaxSAT before publishing any reusable
+closure. Concrete retained inputs bypass factoring. `--sparse` is a separate
+unified-only experiment propagating requested targets down link/run edges.
+
+Both experiments emit `quality` and `comparison` before the strict graph
+check exits on differences. The comparator uses concrete selections, not
+solver costs or elapsed time. It counts distinct non-external builds once
+across rounds, excluding reused hashes, and non-runtime link/run target
+mismatches. For aligned packages it compares recipe version preference
+and configured target ranks. Lower is better: a strict gain with no losses
+is superior, the reverse inferior, no differences equivalent, and trade-offs
+incomparable. Changed variants, ambiguous duplicate alignment, different
+topology, coverage, inventories or unknown changed ranks prevent a dominance
+claim. This is not an independent validity proof or a complete site-policy
+model. Keep strict graph checks and the default joint optimizer.
+
+```bash
+qa=share/spack/qa/pubgrub
+inv=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inv"
+python3 "$qa/paired.py" --factored --duplicates minimal --pairs 1 \
+    --unify when_possible --case rounds-target --case target-100
+python3 "$qa/paired.py" --factored --duplicates minimal --pairs 1 \
+    --reuse true --inventory "$inv" --case target-10 --case target-100
+rm "$inv"
+python3 "$qa/paired.py" --sparse --duplicates minimal --pairs 1 --case target-100
+```
+
+Exploratory process seconds, clingo / experiment (single pairs; concurrent
+load varied). The last two 100-root experimental comparisons below are
+diagnostics, not equivalent-solution speedups.
+
+| Case | Seconds | Outcome |
+|---|---:|---|
+| Factored rounds, mixed 100 | 39.75 / 37.52 | Same DAG |
+| Factored split M4 | 25.74 / 1.92 | Same two passes after unrestricted retry |
+| Factored rounds, mixed 10 with reuse | 32.23 / 3.99 | Same DAG |
+| Factored mixed 100 with reuse | 39.10 / 27.73 | 390 builds each, 129 / 130 mismatches, different variants including Axom's Umpire support |
+| Sparse mixed 100 | 40.33 / 24.05 | 393 builds each, 20 / 368 Zen 2 nodes but 13 / 151 mismatches |
+
+Neither divergence establishes superior quality. More native targets do
+not measure application throughput. Next isolate the reuse variant
+difference and compare duplicate slots by their consumers before considering
+automatic strategy selection.
+
+### P3.14: Architecture-aware quality
+
+The default 100-root clingo solve selected Zen 2 for 393 builds; only
+two externals were generic. `target-100` explicitly pins HDF5 to x86_64
+and NetCDF-C to Zen 2. A generic parent requires compatible link/run
+dependencies, but a Zen 2 parent can consume generic code. Clingo also
+minimizes built-child target mismatches **before** non-preferred targets
+([criteria](../../spack/solver/concretize.lp#L2398)). Shared dependencies
+can therefore pull consumers toward the generic target even when they
+could legally specialize. This is not evidence of a host detection issue.
+
+`paired.py --target-first --case target-100 --pairs 1 --duplicates minimal`
+reverses those two soft priorities in factored MaxSAT only. Starting at
+all ordered roots, follow link/run edges to distinguish runtime-reachable
+nodes from the rest. These counts include externals; reachability is not
+a measure of application hotness. Match duplicates by following typed
+consumer edges and virtuals, requiring a bijection preserving sharing.
+
+| No reuse | Zen 2 runtime / 338 | Zen 2 build-only / 57 | Mismatches | Process s |
+|---|---:|---:|---:|---:|
+| clingo | 11 | 9 | 13 | 40.46 |
+| target-first | 312 | 56 | 151 | 36.23 |
+
+All 395 nodes aligned with identical versions and variants, and both
+plans required 393 builds. The strict check intentionally exits nonzero:
+the extra compatible mismatches trade against specialization. Neither
+runtime speed nor a quality win has been established.
+
+With frozen local reuse, both joint and factored MaxSAT previously kept
+Axom's default `+umpire`. Its MPI guard imposes `umpire+mpi3_shmem`,
+conflicting with Umpire's default `~mpi`. Mixed-target reuse now explores
+boolean alternatives for such conflicts between requested roots, as
+partial solves already do. This exposed `axom~umpire` without naming
+either package in the solver. Enabling the expansion for all reuse also
+changed the single-target answer, so it remains scoped. Clingo exempts
+directive-set variants from penalties; fully modeling that exemption
+remains work. Repeating P3.13's frozen `--factored --reuse true` checks
+matched both complete graphs: mixed 100 clingo / MaxSAT 45.93 / 34.19 s,
+ordinary 100 40.25 / 17.12 s. Single concurrent pairs, not stable medians.
