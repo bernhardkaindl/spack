@@ -3077,14 +3077,13 @@ the partial conflict took **22.60 s** with MaxSAT versus **58.60 s** with
 clingo (individual factory timings, not medians). Both covered 100 then
 one input and produced 397 nodes. **100/101** root hashes matched. Only
 Chai differed: MaxSAT retained its default `~mpi`, clingo chose `+mpi`.
-Explicit `chai+mpi` is tested separately. No default-enabled Boolean
-feature kept by clingo was missing from the 101 MaxSAT roots. This does
-not certify arbitrary recipes, reuse inventories or transitive defaults.
+The P3.26 check for lost defaults missed this **release-blocking
+regression**. The wider P3.27 criterion below supersedes that check.
 
 ```console
 bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_partial_default_features \
-  BuiltinRecipes.test_native_jupyter_default_features
+  BuiltinRecipes.test_jupyter_variant_parity
 ```
 
 #### Integration boundary
@@ -3099,3 +3098,55 @@ bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   restarts. Timeout and interruption do not retry or publish buffered
   rounds. Best-effort timeouts require clingo; incomplete lazy snapshots
   are not safe answers.
+
+### P3.27: Variant parity, competing compiler families and package policies
+
+**Any variant value different from clingo for the same inputs, configuration
+and inventory is a bug and a release blocker.** This applies in both
+directions, to non-Boolean values and missing variants, and to transitive,
+build-only and reused dependencies. Lower cost, a recipe default or a
+faster solve cannot justify a mismatch. Paired QA follows corresponding
+typed edges and reports variant regressions separately from hash or
+reuse changes. Unaligned graphs are not evidence of parity.
+
+#### 101-root JupyterLab workload
+
+The smaller `axom chai umpire` partial solve did **not** predict the
+full clingo answer. With the same empty store, clingo selected
+`axom~umpire chai~mpi` on the three roots and `axom+umpire chai+mpi` on
+the full workload. `chai+mpi` imposes `umpire+mpi`, which can move a
+non-default penalty from one root to another. A fixed preference for
+enabling more features does not reproduce clingo's decisions.
+
+In partial mode the adapter now declines an unpinned dependency guard
+whose imposed values conflict with the preferred configuration of a
+second root. The factory sends the original inputs to clingo before
+native optimization. The guarded run matched all **101/101** input hashes,
+including Chai, with 397 nodes and rounds of 100 then one. It took
+66.67 s versus 57.69 s for the direct clingo reference in individual
+trials; other checks ran concurrently. This is **not native parity**,
+and the earlier 22.60 s result is not acceptable for this workload.
+Native resolution of the unpinned choice remains a blocker. A separate
+101-root control with `axom+mpi+umpire` and `chai+mpi` matched variant
+values throughout the aligned graphs with fallback forbidden.
+
+#### Broader integration
+
+* Fresh candidates for packages with competing partial GCC and Clang
+  requests carry distinct family choices. Test both splitting one
+  package across rounds and sharing a family with another input.
+* Local `one_of` and `any_of` rules use exact-one and at-least-one
+  semantics, respectively. Both charge the earliest matching index.
+  Apply `packages:all` defaults through the requirement parser on demand.
+  Support single named providers for ordinary virtuals and ordered MPI
+  provider alternatives; unsupported policies go to clingo.
+* Differential tests include a non-default installed artifact, a
+  transitive version preference, HDF5 with MPICH and libpng with zlib.
+
+```console
+bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
+  BuiltinRecipes.test_native_competing_compiler_families \
+  BuiltinRecipes.test_native_policy_parity \
+  BuiltinRecipes.test_native_reused_variant_parity \
+  BuiltinRecipes.test_transitive_variant_regression
+```
