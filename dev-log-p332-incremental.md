@@ -124,3 +124,25 @@ measurements yet.
   neither on B, both on return. Seven more nodes behind those two reused
   nodes were checked. Setup remains significant and the first call was
   slower. Not a release benchmark; larger and conflicting inputs remain.
+
+## 2026-12-31 - real MPI edits and diagnosis
+
+At `af60fdccf434`, repeated the stock/selected pair with
+`'hdf5+mpi' 'netcdf-c+mpi' --edit 'hdf5~mpi' 'netcdf-c~mpi' --edit 'hdf5~mpi'`.
+Same isolated configuration and serial priority as m4. Both MPI values
+changed true/true to false/false; the mixed request was a conflict, and the
+original values returned. Equality of all four complete outcomes was checked
+separately, **including byte-identical diagnostic text** and the restored
+first outcome. No cache hits or retries.
+
+| Input | Native calls stock / selected | Wall s | Ground s | Search s |
+| --- | --- | --- | --- | --- |
+| Both on | 0 / 0 | 13.712 / 14.800 | 4.182 / 4.663 | 5.275 / 5.722 |
+| Both off | 0 / 1 | 12.010 / 3.745 | 4.537 / none | 4.541 / 1.374 |
+| HDF5 off only | 0 / 2 | 13.910 / 4.531 | 4.620 / none | 6.032 / 1.358 |
+| Restore | 0 / 3 | 13.269 / 3.346 | 4.497 / none | 5.658 / 0.878 |
+
+All 37 costs matched; conflict error cost 1000, diagnosis 0.992 / 1.088 s.
+SAT sizes were 54 nodes / 374 edges / 227 variants and 34 / 204 / 158.
+Assignment took 0.095-0.151 s on edits. This single pair supports the
+bounded path, not arbitrary edits. Larger uncached repetition is next.
