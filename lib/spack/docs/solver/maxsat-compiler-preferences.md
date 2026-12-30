@@ -1,4 +1,4 @@
-# Deferred work: compiler assignment preferences
+# MaxSAT compiler assignments and remaining preferences
 
 ## Integration boundary
 
@@ -14,15 +14,64 @@ separate optimization. It can wait for an opt-in integration if deviations
 are disclosed and users can retain clingo. Keep the following outside the
 initial supported scope and route to clingo before claiming production support:
 
-- Multiple C/C++ compiler families requested in one fully unified solve
-  and Flang. Partial unification now supports direct GCC and Clang requests,
-  including competing families for the same package in separate rounds.
+- Flang or competing C/C++ compiler families on **one** unified package.
+  Partial unification with mixing enabled supports direct GCC and Clang
+  requests, including competing families for the same package in separate rounds.
 - Compilers with flags or dependency provenance that the host detector cannot
   model. In particular, LLVM built with GCC may inject a minimum GCC runtime
   via the LLVM recipe. Do not infer it from the Clang version. The detected
   external Clang 18 and 20 specs used here had no GCC build edge.
 - Policies requiring a compiler per dependency, a non-default compiler
-  preference hierarchy, or different versions of a family on different nodes.
+  preference hierarchy (including propagated `%%` requests), or different
+  versions of a family on different nodes.
+
+## Compiler mixing on fresh Linux builds
+
+`concretizer:compiler_mixing: false` and `[]` require one compiler identity
+per language across all roots and their transitive link/run/test dependencies.
+A list of package names exempts only those clients, **not their dependencies**.
+Only `true` removes the restriction. A build-only tool is outside the root
+set unless it is also reachable by non-build edges or requested as a root.
+
+The adapter checks compiler hashes on the reconstructed C, C++ and Fortran
+virtual edges. A package using both C and C++ needs the same compiler for
+both. Clang for C/C++ with GCC for Fortran is legal even when mixing is
+disabled. The GCC runtime's build dependency on GCC is not a language edge.
+
+Different roots in a unified solve can explicitly request GCC and Clang.
+The adapter selects one eligible external per family. Using both for C
+requires two `c` virtual slots, and likewise for C++. The default `minimal`
+duplicate policy provides two of each; `none` provides one. An allow-list
+does not override a duplicate limit.
+
+For example, with `compiler_mixing: [libsigsegv]`, `m4 %llvm` and
+`libsigsegv %gcc` can share the same GCC-built `libsigsegv`. With
+`compiler_mixing: [zlib-ng]`, `m4 %llvm` and `zlib-ng %gcc` instead
+require `m4`'s non-exempt link dependency `libsigsegv` to use Clang.
+When the selected root unification set exposes such a mismatch, the adapter
+can retry once with the non-exempt clients' common compiler family as
+the default. This recomputes the wrappers, runtimes and conflicts. The
+default also guides build-only clients; it is not a restriction on them.
+
+Both restricted mixing and explicitly mixed unified solves require fresh
+builds with standalone host compiler and libc externals. The adapter checks
+the selector's actual inventory, not just `reuse: false`. Retained roots,
+other externals, historical builds and simultaneous library and compiler
+roles for LLVM go to clingo in these modes. Partial rounds with restricted
+mixing also use clingo. No failure of this bounded search establishes
+unsatisfiability.
+
+These Linux checks compare typed compiler, wrapper, runtime and libc edges
+and variant values throughout aligned DAGs, with clingo fallback forbidden
+on the native parity cases:
+
+```console
+bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
+  BuiltinRecipes.test_native_compiler_unmixing \
+  BuiltinRecipes.test_native_unified_mixed_compilers \
+  BuiltinRecipes.test_native_compiler_policy_guards \
+  BuiltinRecipes.test_native_mixed_compiler_guards
+```
 
 ## Observed difference
 
@@ -33,10 +82,10 @@ the site default GCC. This changes hashes, reuse opportunities and potentially
 build behavior. Matching release inventories do not establish equivalent
 performance or ABI compatibility.
 
-The current policy shares a common explicit family with dependencies when
-all clients can use it. Otherwise unpinned clients keep site defaults. This
-is not a general model of clingo's compiler preferences. Any resulting
-variant mismatch is a release blocker, even on a build dependency.
+With mixing enabled, the adapter shares a common explicit family with
+dependencies when all clients request it. Otherwise unpinned clients keep
+site defaults. This is not a general model of clingo's compiler preferences.
+Any resulting variant mismatch is a release blocker, even on a build dependency.
 
 ## Follow-up experiment
 

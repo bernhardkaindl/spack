@@ -142,8 +142,6 @@ class Solver(asp.Solver):
             return "unsupported concretizer:duplicates:strategy"
         if config.get("concretizer:splice:automatic"):
             return "unsupported concretizer:splice:automatic"
-        if not config.get("concretizer:compiler_mixing", True):
-            return "unsupported concretizer:compiler_mixing"
         if config.get("develop"):
             return "develop packages"
         if any(repo.namespace != "builtin" for repo in self.context.repo.repos):

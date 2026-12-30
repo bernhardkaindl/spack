@@ -72,6 +72,12 @@ before publishing any results. Direct compiler constraints such as
 rounds. If a conditional dependency between roots can force a conflicting
 variant on another root, Spack may use clingo to resolve the choice.
 
+For fresh unified builds, separate roots can request GCC and Clang when
+the duplicate limits allow both. With ``compiler_mixing: false`` or a list
+of exceptions, the backend checks compiler identity per language across
+the root unification set. Restricted mixing with installed artifacts,
+partial rounds, or additional externals still requires clingo.
+
 MaxSAT handles ``require`` (including ordered ``one_of`` and ``any_of``)
 and ``conflict`` rules on versions and Boolean variants, including local
 ``when`` conditions and applicable ``packages:all`` defaults. For ordinary
