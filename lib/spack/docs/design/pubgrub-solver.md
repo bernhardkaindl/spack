@@ -2806,3 +2806,126 @@ normally; verification was stopped after more than 160 s without a result.
 Skipping recipes without non-test edges still leaves a broad optimistic
 discount for other unexplored candidates. Keep verification opt-in pending
 transitive, value-specific bounds; no verified HPC 100 quality claim.
+
+### P3.18: transitive verification bounds
+
+The optional verifier now follows non-test recipe dependencies to a fixed
+point, matching discounts by child recipe, variant and value. It checks
+local guards on the witness candidate but unions downstream alternatives
+and duplicate slots. Unknown children retain every possible discount;
+mixed propagation scopes keep the original broad bound. This is a
+relaxation over generated domains, not a global optimality certificate.
+
+Exploratory minimal-duplicate runs (seconds, normal / verified): HPC 10
+3.52 / 4.88 with matching root hashes; HPC 100 18.10 / over 166 (timed
+out). Expanding up to 16 sibling candidates per witness also timed out
+on HPC 100 after over 136 seconds of verification and took 4.97 seconds
+on HPC 10. That experiment was removed. Neither run establishes an HPC
+100 speedup. Next measure how many sources survive unknown-child fallback
+and how much time goes to metadata restarts versus cold bound solves.
+
+### P3.19: explicit GCC requests and verification decision
+
+Defer [lazy preference verification](../solver/maxsat-verification.md), not
+hard constraint checks. A timed HPC 100 sample showed repeated reachability
+and cold bound computations, not repeated metadata restarts in the sampled
+verification interval. Ordinary MaxSAT remains the integration candidate;
+it does not certify global preference optimality.
+
+The builtin adapter accepts one direct GCC constraint per unified root,
+including `hdf5+mpi %gcc@13` and `zlib-ng %c=gcc@=13.3.0`. Fresh builds
+filter the existing shared language provider; no extra compiler dependency
+is invented. Concrete candidates and reconstructed roots must satisfy the
+original compiler request. Missing host versions, inactive requested
+languages, partial rounds with compiler constraints, transitive `^gcc`
+and other compiler families remain unsupported, not proofs of UNSAT.
+
+On this host both compiler entries report GCC 13.3.0. Direct GCC and exact
+C-provider tests matched clingo root hashes. HPC 100 with minimal duplicates
+took 19.51 s normally and 18.11 s with `%gcc@13` on HDF5; all 100 hashes
+matched between MaxSAT runs. These single measurements do not demonstrate
+a speedup or selection across distinct compiler versions. Next test multiple
+compiler versions, runtime compatibility and per-language provider choices
+before considering production dispatch.
+
+### P3.20: GCC ranking, runtime compatibility and language coverage
+
+The shared GCC domain now ranks configured `packages:gcc:version` ranges
+first, newest releases next and discovery order only within a release.
+Explicit compiler constraints and language capabilities still filter
+candidates. The fresh runtime requires its exact compiler version, so it
+does not carry a second version penalty. In reuse mode the compiler rank
+remains a late tie-breaker.
+
+A reused binary imposes a minimum version on a projection of the fresh
+runtime domain. A fresh runtime must select its own projected ID. An extra
+ID permits a binary-only solution without forcing a fresh runtime. This
+models the existing GCC lower bound, not general ABI compatibility.
+
+GCC 12.3.0 was synthetic metadata, not a second installation. With that
+candidate first, the old solver chose it by discovery order. Tests now
+select the newer host by default, GCC 12 for a configured preference or
+`%c,cxx=gcc@12`, and rebuild an incompatible binary when a fresh build
+requires the older runtime. A real `netcdf-fortran %fortran=gcc` solve
+matched clingo even with a C/C++-only entry listed first. HPC 100 with
+minimal duplicates returned identical hashes with and without a GCC 13
+Fortran pin on NetCDF-Fortran (18.62 / 21.59 s under concurrent load).
+
+There is still one GCC selection per unified solve. Distinct per-language
+families and LLVM are unsupported. The LLVM recipe's `inject_gcc_runtime`
+derives a minimum runtime from the compiler's own GCC build dependency,
+not the LLVM version. A next step needs a real Clang fixture with that
+provenance, separate provider choices per language, and comparison of
+the reconstructed build and link edges against clingo. No Clang executable
+was available on this host for the experiment.
+
+### P3.21: configured Clang and mixed GNU Fortran
+
+The live adapter now separates external Clang from the ordinary LLVM
+package domain. C and C++ share a compiler family; Fortran can use GCC.
+Language-qualified requests seed conditional recipe variants, and compiler
+target checks are cached by family and target. GCC runtime injection follows
+the active GCC languages, not the presence of any compiler. The supported
+Clang externals have no build dependency requiring a GCC runtime.
+
+Real `zlib-ng` pins for GCC 12.4.0, 13.3.0, 14.2.0 and LLVM 18.1.3,
+20.1.2 matched clingo. So did `hdf5~mpi+fortran %c,cxx=llvm@18 %fortran=gcc@14`,
+including the C++ variant and grouped Fortran runtime capabilities.
+With `hdf5+mpi %c=llvm@20` as the first HPC 100 root and minimal duplicates,
+all 100 root hashes matched: 396 nodes, including external Clang 20 and
+separately built LLVM 22.1.8. Single in-process solve times were 25.19 s
+MaxSAT and 34.73 s clingo under concurrent load. These are concretizations,
+not installation or ABI tests.
+
+The [compiler preference design](../solver/maxsat-compiler-preferences.md)
+records a smaller graph with differing compiler assignments and the required
+fallback boundaries. Production dispatch remains unchanged.
+
+### P3.22: opt-in solver factory integration
+
+`concretizer:solver:maxsat` selects a source-checkout adapter for fresh
+solves. The default remains clingo. The adapter uses the existing solver
+selector and returns reconstructed `Spec` objects directly, not parsed
+benchmark JSON. Breadth-first node numbering keeps input roots at duplicate
+ID zero. The shared `Result` resolves inputs in order; missing, abstract or
+mismatched roots cannot be published. The explored price vector is available
+to `spack solve`, with global optimality left unknown.
+
+This is a gated integration, not a replacement for the full ASP contract.
+Injected contexts, non-builtin repositories, tests, installed reuse, pinned
+inputs, unsupported policies and ASP-specific output go to clingo. Partial
+rounds retain the existing implementation. Negative restricted-domain results
+are retried rather than presented as UNSAT. Worker process failures warn and
+retry; unexpected programming errors are not silently converted to success.
+
+Through the solver factory, fresh HPC 100 with the first root constrained to
+`hdf5+mpi %c=llvm@20` took 22.59 s versus 34.67 s uncached clingo in one
+paired run (minimal duplicates). All 100 ordered root hashes matched, with
+396 nodes, 50 MaxSAT rounds and 15 metadata restarts. The run prohibited
+clingo fallback on the experimental side. CLI and environment tests also
+covered a persisted lockfile. No installation or ABI test is implied.
+
+Before enabling more broadly, package the worker and Python adapter outside
+the QA tree, version their protocol, remove process-global dependencies and
+validate the full configured reuse policy rather than substituting local-only
+reuse. See [solver selection](../build_settings.rst) for invocation.

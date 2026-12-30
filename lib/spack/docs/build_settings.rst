@@ -22,6 +22,40 @@ The default configuration is the following:
 .. literalinclude:: _spack_root/etc/spack/defaults/base/concretizer.yaml
    :language: yaml
 
+Experimental solver selection
+-----------------------------
+
+``concretizer:solver`` defaults to ``clingo``. In a Linux source checkout,
+``maxsat`` enables an experimental backend for fresh solves with the builtin
+repository. Build its optional Rust worker from the checkout root:
+
+.. code-block:: console
+
+   $ cargo build --locked --release --features maxsat --manifest-path share/spack/qa/pubgrub/Cargo.toml
+   $ spack -d -c concretizer:solver:maxsat spec --fresh zlib-ng
+   $ spack -d -c concretizer:solver:maxsat concretize --fresh
+
+The last command requires an active environment. To opt in for an environment,
+set the following under ``spack:`` in its manifest:
+
+.. code-block:: yaml
+
+   concretizer:
+     solver: maxsat
+     reuse: false
+     unify: true
+
+Selecting MaxSAT does not turn off reuse. With the default ``reuse: true``,
+Spack still uses clingo. Test dependencies, partial unification, already
+concrete inputs, package requirements, splicing and solver timeouts also
+use clingo. A missing worker, unsupported metadata or a negative result from
+the restricted search causes a retry with clingo. Use ``-d`` to see which
+backend answered an ordinary solve.
+
+The experimental backend returns concrete specs but may choose different
+versions, compilers or dependency graphs. It does not certify global
+optimality or populate clingo's concretization cache. Keep clingo available.
+
 
 Completion of external nodes
 ----------------------------

@@ -10,6 +10,9 @@
 # or by adding a `concretizer:` section to an environment.
 # -------------------------------------------------------------------------
 concretizer:
+  # The experimental maxsat backend tries supported fresh solves before clingo.
+  solver: clingo
+
   # Whether to consider installed packages or packages from buildcaches when
   # concretizing specs. If `true`, we'll try to use as many installs/binaries
   # as possible, rather than building. If `false`, we'll always give you a fresh

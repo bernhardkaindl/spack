@@ -5918,6 +5918,46 @@ def test_solver_result_contract(injected_context, solver_factory):
     assert timer is not None and stats is not None
 
 
+def test_maxsat_respects_injected_context(injected_context, break_globals):
+    """The source-tree adapter uses globals, so an injected context must use clingo."""
+    from spack.solver import maxsat
+
+    with injected_context.config.override("concretizer:solver", "maxsat"), break_globals():
+        solver = spack.solver.create_solver(context=injected_context)
+        assert isinstance(solver, maxsat.Solver)
+        result = solver.solve([Spec("libelf")])
+        assert result.specs[0].concrete
+
+
+@pytest.mark.parametrize("verdict", ["unsat", "unsupported", "bad_model", "worker_exit"])
+def test_maxsat_fallback_preserves_inputs(injected_context, monkeypatch, verdict):
+    """An incomplete domain or failed worker must not become a Spack UNSAT verdict."""
+    from spack.solver import maxsat
+
+    attempted = []
+
+    def run(specs):
+        attempted.append(specs)
+        if verdict == "worker_exit":
+            raise BrokenPipeError("worker exited")
+        if verdict == "bad_model":
+            return {"status": "sat", "specs": []}
+        return {"status": verdict, "diagnostic": "restricted candidate set"}
+
+    with injected_context.config.override("concretizer:solver", "maxsat"):
+        solver = spack.solver.create_solver(context=injected_context)
+        assert isinstance(solver, maxsat.Solver)
+        monkeypatch.setattr(solver, "_unsupported", lambda specs: None)
+        monkeypatch.setattr(solver, "_run", run)
+        inputs = [Spec("libdwarf"), Spec("libelf@0.8.10")]
+        result = solver.solve(inputs)
+        assert attempted == [inputs]
+        dwarf, elf = result.specs
+        assert dwarf["libelf"].dag_hash() == elf.dag_hash()
+        assert elf.satisfies("@0.8.10")
+        assert all(not spec.concrete for spec in inputs)
+
+
 def test_buildcache_query_reads_no_global(break_globals, injected_context):
     """Querying an injected buildcache index reads the injected configuration."""
     with break_globals():

@@ -18,6 +18,12 @@ properties: Dict[str, Any] = {
         "description": "Concretizer configuration that controls dependency selection, package "
         "reuse, and solver behavior",
         "properties": {
+            "solver": {
+                "type": "string",
+                "enum": ["clingo", "maxsat"],
+                "default": "clingo",
+                "description": "Solver backend. Experimental MaxSAT falls back to clingo.",
+            },
             "force": {
                 "type": "boolean",
                 "default": False,

@@ -48,7 +48,7 @@ class OptimizationCriteria(NamedTuple):
     value: int
     name: str
     band: str
-    kind: OptimizationKind
+    kind: int  # One of the integer constants in OptimizationKind.
 
 
 def build_criteria_names(costs, arg_tuples):
@@ -150,7 +150,7 @@ class Answer(NamedTuple):
 
 
 class Result:
-    """Result of an ASP solve."""
+    """Result of a concretization solve."""
 
     def __init__(self, specs, *, repo: spack.repo.RepoPath):
         self.repo = repo
