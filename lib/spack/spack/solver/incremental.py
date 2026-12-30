@@ -20,7 +20,7 @@ from typing import (
 
 from spack.solver import asp, compat
 from spack.solver.core import fn
-from spack.solver.result import Result
+from spack.solver.result import Answer, Result
 from spack.solver.reuse import SpecFiltersFactory
 from spack.spec import Spec
 from spack.util import tty
@@ -51,7 +51,10 @@ def _edit_facts(setup: asp.SpackSolverSetup) -> Set[str]:
         ):
             continue
         definitions = setup.clauses.pkg_class(pkg).variant_definitions(name)
-        if not definitions or any(d.variant_type != VariantType.BOOL for _, d in definitions):
+        if not definitions or any(
+            d.variant_type != VariantType.BOOL or id(d) not in setup.variant_ids_by_def_id
+            for _, d in definitions
+        ):
             continue
         for value in (True, False):
             literal = f"{pkg}{'+' if value else '~'}{name}"
@@ -87,6 +90,22 @@ class _Session(NamedTuple):
     calls: int
 
 
+class _Cache(asp.ConcretizationCache):
+    """Isolate experimental answers and publish only after successful reconstruction."""
+
+    def __init__(self, stock: asp.ConcretizationCache):
+        super().__init__(str(stock.root.parent / "clingo-incremental"), stock.entry_limit)
+        self.pending: Optional[Tuple[str, Answer, Dict]] = None
+
+    def store(self, problem: str, answer: Answer, statistics: Any) -> None:
+        if statistics["summary"]["exhausted"]:
+            self.pending = (problem, answer, statistics)
+
+    def publish(self) -> None:
+        if self.pending is not None:
+            super().store(*self.pending)
+
+
 class _Driver(asp.PyclingoDriver):
     def __init__(self, cache: asp.ConcretizationCache, previous: Optional[_Session]):
         super().__init__(conc_cache=cache)
@@ -102,20 +121,38 @@ class _Driver(asp.PyclingoDriver):
         control_file_paths: List[str],
         timer: Timer,
     ) -> None:
-        def fresh(reason: str) -> None:
+        reason = self._prepare(setup, problem_str, control_file_paths, timer)
+        if reason is not None:
             self.route, self.fallback_reason = "fresh", reason
+            self.previous = None
             self.control = None
-            super(_Driver, self)._load_and_ground(setup, problem_str, control_file_paths, timer)
+            super()._load_and_ground(setup, problem_str, control_file_paths, timer)
 
+    def _prepare(
+        self,
+        setup: asp.SpackSolverSetup,
+        problem_str: str,
+        control_file_paths: List[str],
+        timer: Timer,
+    ) -> Optional[str]:
+        """Return the reason to use ordinary clingo, or prepare all guards for this shot."""
+        if not setup.concretize_everything:
+            return "when_possible"
         if "SPACK_SOLVER_RANDOMIZATION" in os.environ:
-            return fresh("randomized input")
+            return "randomized input"
         config = setup.context.config
-        if config.get("concretizer:timeout", 0) and not config.get("concretizer:error_on_timeout"):
-            return fresh("partial optimization allowed")
+        if config.get("concretizer:timeout", 0) and not config.get(
+            "concretizer:error_on_timeout", True
+        ):
+            return "partial optimization allowed"
 
         with timer.measure("incremental"):
             facts = _edit_facts(setup)
+            if not facts or len(facts) > MAX_FACTS:
+                return "no bounded Boolean edit domain"
             rules = asp._make_cache_key("", control_file_paths)
+            if any(t in text for text in (problem_str, rules) for t in (_GUARD, "#include")):
+                return "reserved predicate or included rules"
             # A recipe may also emit a literal's effect_msg. Presence, not the
             # difference in multiplicity, determines whether to enable the fact.
             enabled: Set[str] = set()
@@ -127,18 +164,13 @@ class _Driver(asp.PyclingoDriver):
                     fixed.append(line)
             program = _Program("\n".join(fixed), rules, tuple(sorted(facts)))
 
-        if not facts or len(facts) > MAX_FACTS:
-            return fresh("no bounded Boolean edit domain")
-        if any(token in text for text in (problem_str, rules) for token in (_GUARD, "#include")):
-            return fresh("reserved predicate or included rules")
-
         if self.previous is None:
             self.route = "initial"
             super()._load_and_ground(setup, program.guarded(), [], timer)
             calls = 0
         else:
             if self.previous.program != program:
-                return fresh("fixed ASP, edit domain or rules changed")
+                return "fixed ASP, edit domain or rules changed"
             self.route = "reuse"
             self.control, calls = self.previous.control, self.previous.calls
 
@@ -149,9 +181,10 @@ class _Driver(asp.PyclingoDriver):
                 atom = self.control.symbolic_atoms[symbol]
                 # assign_external silently ignores atoms that are no longer external.
                 if atom is None or not atom.is_external:
-                    return fresh("missing external guard")
+                    return "missing external guard"
                 self.control.assign_external(symbol, fact in enabled)
         self.session = _Session(program, self.control, calls + 1)
+        return None
 
     def completed(self) -> Optional[_Session]:
         """Only fully optimized calls can advance or retain a control."""
@@ -199,7 +232,7 @@ class Solver:
             return solver.solve_with_stats(specs, **kwargs)
         if (
             compat.clingo_flavor() is not compat.ClingoFlavor.LEGACY
-            or compat.clingo().__version__ != "5.5.0"
+            or getattr(compat.clingo(), "__version__", None) != "5.5.0"
         ):
             self.route, self.fallback_reason = "fresh", "requires legacy clingo 5.5.0"
             tty.debug(f"clingo-incremental: {self.fallback_reason}")
@@ -208,17 +241,19 @@ class Solver:
                 self.route = "cache"
             return result
 
-        # Never publish experimental answers or their call counters in the stock cache.
-        solver._conc_cache.root /= "clingo-incremental"
-        driver = _Driver(solver._conc_cache, previous)
+        cache = _Cache(solver._conc_cache)
+        driver = _Driver(cache, previous)
+        del previous
         solver.driver = driver
         try:
             result = solver.solve_with_stats(specs, **kwargs)
             if driver.control is None:
                 driver.route = "cache"
-                self._session = previous
+                self._session = driver.previous
             else:
-                self._session = driver.completed()
+                session = driver.completed()
+                cache.publish()
+                self._session = session
             return result
         except asp.UnsatisfiableSpecError as error:
             if error.printed:

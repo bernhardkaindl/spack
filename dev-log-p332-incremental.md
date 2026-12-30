@@ -73,3 +73,24 @@ measurements yet.
   syntax service timed out. Still to check: invalidation after interruption,
   cache and lifetime boundaries, concrete reuse and real workloads. The
   host is busy, so heavy runs remain deferred.
+
+## 2026-12-31 - rollback and real hash decisions in mocks
+
+* A new interruption test caught an early cache write: **3 passed, 1
+  failed**. After a `KeyboardInterrupt` during post-processing, the next
+  call incorrectly reported `cache`. The opt-in now stages its own entry
+  and publishes only after exhausted search, reconstruction, validation and
+  the control counter check. The stock cache and default path are unchanged.
+* The focused `core.py` selection then passed **11/11 in 14.60 s**. A cached
+  call-1 answer was correctly identified as `cache` with no solve phase.
+  The first request after the interrupted answer or a simulated timeout
+  used a new control. The ninth native solve restarted at call 0. Releasing
+  an external, changing a control file or omitting an editable Boolean
+  produced ordinary fresh solves.
+* Offered an actual mock `fftw@1.0~mpi` DAG from an in-memory spec filter.
+  `quantum-espresso~invino`, `+invino`, `~invino` selected, rejected and
+  reselected that hash; the dependency's MPI values were false, true,
+  false. Emptying the inventory forced a fresh solve. Verified hash choices
+  at `SpecBuilder.hash`, all returned variants, costs and DAGs against stock.
+  No package installations. Ruff lint, format and diff checks passed.
+  Real recipe parity and timing are still pending.

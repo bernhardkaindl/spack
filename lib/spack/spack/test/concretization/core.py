@@ -6044,6 +6044,129 @@ def test_incremental_changed_inputs_and_rounds(incremental_context):
     assert solver.route == "initial"
 
 
+def test_incremental_reused_dependency(incremental_context, monkeypatch):
+    """Observe hash decisions, not just a rebuilt spec with the same hash."""
+    asp = spack.solver.asp
+    fftw = asp.Solver(context=incremental_context).solve([Spec("fftw@1.0~mpi")]).specs[0]
+    inventory = [fftw]
+
+    def source(is_usable, configuration):
+        return [spack.spec_filter.SpecFilter(lambda: inventory, is_usable)]
+
+    selected = []
+    use_hash = asp.SpecBuilder.hash
+
+    def record(builder, node, h):
+        selected.append(h)
+        use_hash(builder, node, h)
+
+    monkeypatch.setattr(asp.SpecBuilder, "hash", record)
+    solver = spack.solver.create_solver(context=incremental_context, specs_factory=source)
+    for call, sigil in enumerate(("~", "+", "~", "~")):
+        if call == 3:
+            inventory.clear()
+        specs = [Spec(f"quantum-espresso{sigil}invino")]
+        selected.clear()
+        expected = asp.Solver(context=incremental_context, specs_factory=source).solve(specs)
+        expected_hashes = sorted(selected)
+        selected.clear()
+        result = solver.solve(specs)
+        assert solver.route == ("initial", "reuse", "reuse", "fresh")[call]
+        assert sorted(selected) == expected_hashes
+        assert (fftw.dag_hash() in selected) == (call in (0, 2))
+        assert result.specs[0]["fftw"].variants["mpi"].value is (sigil == "+")
+        _check_incremental_result(expected, result)
+
+
+def test_incremental_cache_and_rollback(incremental_context, tmp_path, monkeypatch):
+    asp = spack.solver.asp
+    cache = {"enable": True, "url": str(tmp_path)}
+    with incremental_context.config.override("concretizer:concretization_cache", cache):
+        solver = spack.solver.create_solver(context=incremental_context)
+        on = [Spec("hdf5+mpi"), Spec("fftw+mpi")]
+        off = [Spec("hdf5~mpi"), Spec("fftw~mpi")]
+        solver.solve(on)
+        assert solver.route == "initial"
+
+        def interrupt(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asp, "post_process_concretization_result", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                solver.solve(off)
+        # Do not reuse the interrupted control or its not-yet-validated answer.
+        solver.solve(off)
+        assert solver.route == "initial"
+        mixed = [Spec("hdf5~mpi"), Spec("fftw+mpi")]
+        solver.solve(mixed)
+        assert solver.route == "reuse"
+        result, timer, stats = solver.solve_with_stats(mixed)
+        assert solver.route == "cache" and "solve" not in timer.phases
+        assert stats["summary"]["call"] == 1  # stored counter, not a second reuse
+        assert result.specs[0].variants["mpi"].value is False
+        stock = asp.Solver(context=incremental_context)
+        _, timer, _ = stock.solve_with_stats(mixed)
+        assert "solve" in timer.phases
+
+
+def test_incremental_lifetime_and_timeout(incremental_context, monkeypatch):
+    from spack.solver import incremental
+
+    solver = spack.solver.create_solver(context=incremental_context)
+    for i in range(incremental.MAX_SHOTS + 1):
+        request = "hdf5~mpi" if i % 2 else "hdf5+mpi"
+        result, _, stats = solver.solve_with_stats([Spec(request)])
+        assert result.specs[0].variants["mpi"].value is (i % 2 == 0)
+        assert stats["summary"]["call"] == i % incremental.MAX_SHOTS
+
+    class Expired:
+        monotonic = staticmethod(iter([0, 2]).__next__)
+
+    with incremental_context.config.override("concretizer:timeout", 1), monkeypatch.context() as p:
+        p.setattr(spack.solver.asp, "time", Expired)
+        with pytest.raises(spack.solver.asp.UnsatisfiableSpecError, match="stopping"):
+            solver.solve([Spec("hdf5~mpi")])
+    solver.solve([Spec("hdf5+mpi")])
+    assert solver.route == "initial"
+
+
+def test_incremental_rule_change(incremental_context, monkeypatch, tmp_path):
+    driver = spack.solver.asp.PyclingoDriver
+    paths = driver._control_file_paths
+    extra = tmp_path / "extra.lp"
+    extra.write_text("% initial\n")
+    monkeypatch.setattr(
+        driver, "_control_file_paths", lambda self, files: paths(self, files) + [str(extra)]
+    )
+    solver = spack.solver.create_solver(context=incremental_context)
+    solver.solve([Spec("hdf5+mpi")])
+    extra.write_text("% changed\n")
+    _, timer, stats = solver.solve_with_stats([Spec("hdf5~mpi")])
+    assert solver.route == "fresh" and "changed" in solver.fallback_reason
+    assert "ground" in timer.phases and stats["summary"]["call"] == 0
+
+
+def test_incremental_unsupported_and_lost_guard(incremental_context):
+    from spack.solver import incremental
+
+    solver = spack.solver.create_solver(context=incremental_context)
+    solver.solve([Spec("hdf5")])
+    assert solver.route == "fresh" and "Boolean" in solver.fallback_reason
+    solver.solve([Spec("hdf5+mpi")])
+    assert solver.route == "initial"
+
+    # Clingo silently ignores assignments to a released external, so a partially
+    # assigned program must be discarded instead of continuing the search.
+    control = solver._session.control
+    guards = list(control.symbolic_atoms.by_signature(incremental._GUARD, 1))
+    control.release_external(guards[-1].symbol)
+    result, _, stats = solver.solve_with_stats([Spec("hdf5~mpi")])
+    assert solver.route == "fresh" and "external" in solver.fallback_reason
+    assert stats["summary"]["call"] == 0
+    assert result.specs[0].variants["mpi"].value is False
+
+
 def test_maxsat_respects_injected_context(injected_context, break_globals):
     """The non-builtin retry must use the injected resources, not the globals."""
     from spack.solver import maxsat
