@@ -267,14 +267,6 @@ def preferred_versions(name, versions, preferences):
     return tuple(dict.fromkeys([*ordered, *versions]))
 
 
-def compiler_version_ranks(compilers, *, config):
-    """Honor configured version ranges, then prefer newer host releases."""
-    name = compilers[0].name
-    versions = sorted({s.version for s in compilers}, reverse=True)
-    preferences = config.get(f"packages:{name}:version", [])
-    return {v: i for i, v in enumerate(preferred_versions(name, versions, preferences))}
-
-
 def compiler_families(edges, languages=LANGUAGES):
     return {
         edge.spec.name
@@ -1020,8 +1012,19 @@ class RecipeDomains:
         }
         return tuple(change for change in changes if change[0] not in imposed)
 
-    def candidate_cost(self, pkg, spec):
-        versions = self.versions(pkg)
+    def compiler_versions(self, pkg, compilers):
+        # Distro compilers can have releases absent from the source recipe.
+        # Don't add those releases to the buildable domain of e.g. libllvm.
+        versions = spack.package_base.sort_by_pkg_preference(
+            itertools.chain(pkg.versions, (s.version for s in compilers)), pkg=pkg
+        )
+        return preferred_versions(
+            pkg.name, versions, self.config.get(f"packages:{pkg.name}:version", [])
+        )
+
+    def candidate_cost(self, pkg, spec, *, versions=None):
+        if versions is None:
+            versions = self.versions(pkg)
         if pkg.name in self.version_preferences and spec.version not in versions:
             raise Unsupported(f"{pkg.name}: preferred release order includes undeclared versions")
         rank = versions.index(spec.version) if spec.version in versions else len(versions)
@@ -3121,7 +3124,6 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
         or metadata.cache.virtual_preferences
         or metadata.cache.default_rules
     )
-    compiler_ties: Dict[Tuple[str, int], int] = {}
     family_costs: Dict[Tuple[str, int], int] = {}
     if metadata.inventory:
         packages["@building"] = [{"id": i, "requires": []} for i in (0, 1)]
@@ -3211,17 +3213,6 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             objectives[-2][child, entry["id"]] = number
                         if penalty:
                             objectives[-1][child, entry["id"]] = penalty
-                elif child in ("builtin.gcc", CLANG):
-                    domain = metadata.domains[child]
-                    ranks = compiler_version_ranks(domain, config=metadata.cache.context.config)
-                    separate = metadata.inventory or (
-                        metadata.recipes and metadata.recipes.family_choices
-                    )
-                    penalties = compiler_ties if separate else objectives[0]
-                    ordered = sorted(ids, key=lambda i: ranks[domain[i].version])
-                    for rank, i in enumerate(ordered):
-                        if rank:
-                            penalties[child, i] = rank
                 else:
                     pkg = metadata.packages[child]
                     if price_targets and child not in metadata.externals:
@@ -3231,7 +3222,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                 runtime = child == "builtin.gcc-runtime"
                                 costs_by_target = runtime_costs if runtime else target_costs
                                 costs_by_target[child, i] = weight
-                    if metadata.recipes and pkg.fullname in metadata.recipes.costs:
+                    compiler = child in ("builtin.gcc", CLANG)
+                    if metadata.recipes and (compiler or pkg.fullname in metadata.recipes.costs):
                         inputs = inputs_by_key.get(child, {})
                         if inputs:
                             root_key, dep_key = f"@root:{child}", f"@dep:{child}"
@@ -3239,8 +3231,16 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             levels = [(0, root_key), (2, dep_key)]
                         else:
                             levels = [(0 if child in root_slots else 2, child)]
-                        costs = metadata.recipes.costs[pkg.fullname]
-                        if has_externals:
+                        versions = None
+                        if compiler:
+                            metadata.recipes.variant_defaults(pkg)
+                            versions = metadata.recipes.compiler_versions(
+                                pkg, metadata.domains[child]
+                            )
+                            costs = ()
+                        else:
+                            costs = metadata.recipes.costs[pkg.fullname]
+                        if has_externals and not compiler:
                             externals = sorted(
                                 (s.dag_hash(), i)
                                 for i, s in enumerate(metadata.domains[child])
@@ -3259,7 +3259,9 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                 rank = costs[i][0]
                                 changes = metadata.recipes.changed_variants[pkg.fullname, i]
                             else:
-                                rank, changes = metadata.recipes.candidate_cost(pkg, candidate)
+                                rank, changes = metadata.recipes.candidate_cost(
+                                    pkg, candidate, versions=versions
+                                )
                             for level, name in levels:
                                 if rank:
                                     penalties[level][name, i] = rank
@@ -3354,12 +3356,13 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                     *installed[:2],
                     metadata.compiler_prices,
                     *installed[2:],
-                    compiler_ties,
                 ]
+            elif metadata.recipes:
+                # Even a fresh solve can use concrete host compilers. Keep the
+                # levels stable before the first compiler domain is discovered.
+                prices = [*prices, *installed]
             if metadata.recipes and metadata.recipes.family_choices:
                 prices = [*prices[:2], family_costs, *prices[2:]]
-                if not metadata.inventory:
-                    prices.append(compiler_ties)
             if (
                 metadata.cache.package_rules
                 or metadata.cache.virtual_providers

@@ -918,6 +918,7 @@ class BuiltinRecipes(unittest.TestCase):
         if not gcc or not clang:
             self.skipTest("requires GCC and Clang")
         cases = [
+            (True, ["m4 %gcc", "zlib-ng %llvm"]),
             (True, [f"m4 %gcc@={gcc[-1]}", f"zlib-ng %c,cxx=llvm@={min(clang)}"]),
             (["libsigsegv"], [f"m4 %llvm@={max(clang)}", f"libsigsegv %c=gcc@={gcc[0]}"]),
             (["m4"], [f"m4 %gcc@={gcc[len(gcc) // 2]}", f"zlib-ng %llvm@={min(clang)}"]),
@@ -2797,6 +2798,21 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertEqual(pinned["builtin.gcc-runtime"], 0)
         with spack.config.CONFIG.override("packages:gcc:version", ["12"]):
             self.assertEqual(solve(["zlib-ng"])["builtin.gcc"], 0)
+
+        # A non-default value on a concrete dependency costs more than a worse
+        # version. Missing multi-valued defaults, in contrast, cost less.
+        for constraint, expected in (("+lto", 0), ("languages=c,c++", 1)):
+            with self.subTest(constraint=constraint):
+                externals["builtin.gcc"][1] = spack.externals.external_spec(
+                    {
+                        "spec": f"gcc@{host.version} {constraint}",
+                        "prefix": host.external_path,
+                        "extra_attributes": host.extra_attributes,
+                    },
+                    repo=spack.repo.PATH,
+                )
+                self.assertEqual(solve(["zlib-ng"])["builtin.gcc"], expected)
+        externals["builtin.gcc"][1] = host
 
         installed = reference(["libsigsegv"])[0]
 

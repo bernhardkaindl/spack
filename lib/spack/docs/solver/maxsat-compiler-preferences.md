@@ -25,6 +25,22 @@ initial supported scope and route to clingo before claiming production support:
   preference hierarchy (including propagated `%%` requests), or different
   versions of a family on different nodes.
 
+## Choosing an external within a compiler family
+
+Even with `reuse: false`, the eligible compiler installations are concrete
+nodes. Score them as such, not as versions of the fresh root. For a compiler
+dependency, minimize non-default variant penalties before release weight,
+then missing defaults of multi-valued variants. Integrate the detected
+versions into the recipe's preference order for this calculation only.
+A distribution release missing from the recipe is not a new build option.
+
+For example, the test host's Clang 18 and 20 externals both disable three
+default features. Clang 20 additionally enables `flang`, which defaults to
+false. With `zlib-ng %llvm`, the penalty of 6 beats 8, so Clang 18 wins
+despite its higher version weight. An explicit `%llvm@20` still restricts
+eligibility before scoring. Check `test_native_unified_mixed_compilers` and
+`test_gcc_version_and_runtime_selection` in the live driver.
+
 ## Compiler mixing on fresh Linux builds
 
 `concretizer:compiler_mixing: false` and `[]` require one compiler identity

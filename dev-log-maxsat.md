@@ -261,3 +261,26 @@ and clingo retry forbidden. Single-process API wall seconds in test order:
 This tests coexistence, **not** a fair speed comparison. Later solvers
 benefited from warm Python metadata. The clingo experiment still needs
 a retained process and does not carry solver state across partial rounds.
+
+### P3.34 - External compiler variant regression
+
+`m4 %gcc` and `zlib-ng %llvm` with two C slots reproduced a blocker:
+MaxSAT used Clang 20.1.2 (`+flang`), stock used 18.1.3 (`~flang`).
+The two new regression cases failed before the fix, including a separate
+synthetic GCC `+lto` control. This was not an arbitrary version tie.
+The non-root variant penalties are 8 and 6; the version weights 33 and
+38 are lower priority. Score host compilers with the concrete-node
+objectives, including distro versions not declared in the recipe.
+
+Six live tests passed in 172.121 s, including compiler filtering, partial
+rounds, mixed clients, LLVM's library role and GCC runtime matching.
+The no-retry two-slot round now matches both stock root hashes (`5gxbsef`,
+`gywqqb2`); `architecture_only` also matched on `zlib-ng %llvm` (`avo2hj4`,
+five compiler variants). Single-slot partial coverage still needs a fix.
+
+Ruff lint, formatting of touched code, whitespace and targeted mypy 1.20.2
+with `--follow-imports=silent` passed. Broad import checking reports an
+unrelated error in `environment/list.py` with 1.20.2 or four in
+`requirements.py` and `environment.py` with 2.5.0. The live driver has
+pre-existing formatting differences outside the edits. Pylance timed out;
+the checks above used the Spack runtime and locally cached tools.
