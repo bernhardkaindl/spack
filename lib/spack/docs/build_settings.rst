@@ -94,6 +94,11 @@ propagation such as ``libpng~~shared`` is supported for simple definitions.
 Ambiguous combinations of explicit and propagated values or incompatible
 test dependencies in an existing artifact cause a retry with clingo.
 
+Fresh unified solves can constrain a named dependency by declared version
+or unconditional Boolean variant, for example ``m4 ^libsigsegv@2.14``.
+The selected dependency must be reachable from that input. Missing paths,
+provider choices and constraints on duplicate build tools use clingo.
+
 The native backend uses Spack's selected externals, including the configured
 completion mode. On Linux, as with clingo, reuse depends on libc compatibility
 rather than a directional ``os_compatible`` mapping. Multiple distinct

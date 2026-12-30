@@ -387,6 +387,90 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertEqual(fallback.call_count, 5)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_named_dependencies(self):
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        cases = (
+            ("none", ["m4 ^libsigsegv@2.14"]),
+            ("minimal", ["readline ^ncurses+symlinks", "gdbm ^readline@8.2 ^ncurses@6.4~termlib"]),
+        )
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False):
+            for duplicates, roots in cases:
+                with self.subTest(roots=roots), spack.config.CONFIG.override(
+                    "concretizer:duplicates:strategy", duplicates
+                ):
+                    expected = reference(roots, duplicates=duplicates)
+                    inputs = list(map(Spec, roots))
+                    solver = spack.solver.create_solver(context=spack.context.default())
+                    with patch.object(
+                        asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                    ):
+                        result = solver.solve(inputs)
+                    self.assertIsNone(solver.fallback_reason)
+                    self.assertEqual(
+                        [s.dag_hash() for s in result.specs], [s.dag_hash() for s in expected]
+                    )
+                    self.assertEqual(graph(result.specs), graph(expected))
+                    self.assertEqual(list(result.specs_by_input), list(map(Spec, roots)))
+                    for request, root in zip(inputs, result.specs):
+                        self.assertIs(result.specs_by_input[request], root)
+                        self.assertTrue(root.satisfies(request))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_named_dependency_retry(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for roots in (
+                # A matching node elsewhere is not a path from the requesting root.
+                ["m4~sigsegv ^libsigsegv@2.14", "libsigsegv@2.14"],
+                ["m4 ^libsigsegv@99"],
+                ["readline ^ncurses+symlinks", "gdbm ^ncurses~symlinks"],
+                ["readline ^ncurses termlib=invalid"],
+                ["m4 ^libsigsegv %gcc"],
+                ["m4 ^libsigsegv target=x86_64"],
+                ["m4 ^[deptypes=build] libsigsegv"],
+                ["m4++sigsegv ^libsigsegv"],
+                ["m4 ^gmake"],
+                ["pigz ^zlib-ng"],
+            ):
+                with self.subTest(roots=roots), patch.object(
+                    asp.Solver, "solve_with_stats"
+                ) as fallback:
+                    inputs = list(map(Spec, roots))
+                    self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                    fallback.assert_called_once()
+                    self.assertIs(fallback.call_args.args[0], inputs)
+                    self.assertEqual(fallback.call_args.args[0], list(map(Spec, roots)))
+                    self.assertTrue(solver.fallback_reason)
+
+            # Clingo can activate an optional edge absent from the native optimum.
+            request = Spec("gawk ^readline@8.2")
+            with spack.config.CONFIG.override("concretizer:concretization_cache:enable", False):
+                (root,) = solver.solve([request]).specs
+            self.assertIn("dependency path", solver.fallback_reason)
+            self.assertTrue(root.satisfies(request))
+
+            inputs = [Spec("m4 ^libsigsegv@2.14")]
+            with patch.object(
+                asp.Solver, "solve_in_rounds", return_value=iter(["clingo"])
+            ) as retry:
+                self.assertEqual(list(solver.solve_in_rounds(inputs)), ["clingo"])
+                self.assertIs(retry.call_args.args[0], inputs)
+            for path, value in (
+                ("concretizer:reuse", True),
+                ("packages:libsigsegv:externals", [{"spec": "libsigsegv@2.14", "prefix": "/opt"}]),
+            ):
+                with spack.config.CONFIG.override(path, value), patch.object(
+                    asp.Solver, "solve_with_stats"
+                ) as retry:
+                    solver = spack.solver.create_solver(context=spack.context.default())
+                    self.assertIs(solver.solve_with_stats(inputs), retry.return_value)
+                    self.assertIs(retry.call_args.args[0], inputs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_default_features(self):
         # Reduced from the 101-root JupyterLab conflict. The Axom default
         # imposes non-default variants on a second, independently requested root.

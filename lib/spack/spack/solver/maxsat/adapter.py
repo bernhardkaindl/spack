@@ -1319,10 +1319,18 @@ class Metadata:
         self.repo = spack.repo.PATH
         self.roots = [Spec(text) for text in roots]
         self.compiler_requests = {}
+        self.dependency_requests: Dict[str, List[Spec]] = {}
         self.original_roots = list(self.roots)
         for i, root in enumerate(self.roots):
             edges = root.edges_to_dependencies()
             if not edges or self.repo.repos[0].namespace != "builtin":
+                continue
+            if all(not edge.direct for edge in edges):
+                if partial or not root.name or self.repo.is_virtual_safe(root.name):
+                    raise Unsupported(f"expected a unified nonvirtual root: {root}")
+                for edge in edges:
+                    self.request_dependency(root, edge)
+                self.roots[i] = root.copy(deps=False)
                 continue
             for edge in edges:
                 if (
@@ -1342,6 +1350,8 @@ class Metadata:
         self.scopes = [
             {n: v.values for n, v in root.propagated_variants.items()} for root in self.roots
         ]
+        if self.dependency_requests and (self.compiler_requests or any(self.scopes)):
+            raise Unsupported("dependency constraints with compiler requests or propagation")
         self.propagated = {}
         self.scoped = False
         if any(s.propagated_variants for s in self.roots):
@@ -1384,6 +1394,7 @@ class Metadata:
         self.slots = {}
         self.cuts = {}
         self.edges = {}
+        self.imposed = {}
         self.root_conflicts = None
         self.root_proof = []
         self.partial = partial
@@ -1433,6 +1444,12 @@ class Metadata:
             self.recipes = RecipeDomains(
                 self.roots, {**self.virtuals, "mpi": providers[0]}, self.repo, self.cache
             )
+            for key, requests in self.dependency_requests.items():
+                pkg = self.repo.get_pkg_class(key)
+                for request in requests:
+                    self.recipes.request(pkg, request)
+                    for name, variant in request.variants.items():
+                        self.imposed[key, (name, variant.values[0])] = {("root", 0)}
             if partial:
                 self.recipes.family_choices = {
                     key: sorted(choices) for key, choices in requested.items() if len(choices) > 1
@@ -1468,7 +1485,6 @@ class Metadata:
         self.new_domains = {}
         self.proxies = []
         self.rules = {}
-        self.imposed = {}
         self.origins = {}
         self.rejected = {}
         self.compiler_conflicts = {}
@@ -1481,6 +1497,41 @@ class Metadata:
         self.levels: List[dict] = []
         self.expansion_s = 0.0
         self.ipc_bytes = 0
+
+    def request_dependency(self, root, edge):
+        """Collect unconditional ^ constraints on a single shared recipe slot."""
+        request = local(edge.spec)
+        if (
+            edge.depflag
+            or edge.virtuals
+            or str(edge.when)
+            or not request.name
+            or request.name == root.name
+            or request.namespace
+            or request.architecture
+            or request.concrete
+            or self.repo.is_virtual_safe(request.name)
+        ):
+            raise Unsupported(f"unsupported dependency constraint: {root}")
+        pkg = self.repo.get_pkg_class(request.name)
+        if (
+            pkg.namespace != "builtin"
+            or pkg.provided
+            or {"build-tools", "compiler", "runtime"}.intersection(getattr(pkg, "tags", ()))
+        ):
+            raise Unsupported(f"provider, toolchain or duplicate dependency: {request}")
+        if not any(v in request.versions for v in pkg.versions):
+            raise Unsupported(f"outside declared dependency versions: {request}")
+        for name, value in request.variants.items():
+            definitions = pkg.variant_definitions(name) if pkg.has_variant(name) else ()
+            if (
+                value.values not in ((True,), (False,))
+                or len(definitions) != 1
+                or str(definitions[0][0])
+                or definitions[0][1].variant_type != spack.variant.VariantType.BOOL
+            ):
+                raise Unsupported(f"unsupported dependency variant: {request}")
+        self.dependency_requests.setdefault(pkg.fullname, []).append(request)
 
     def compiler_for(self, key, language, index):
         # C and C++ are provided together. Fortran may use a separate family.
@@ -2049,9 +2100,12 @@ class Metadata:
                 if self.recipes and child in self.recipes.cached:
                     matching = self.recipes.matches_cache.setdefault(child, {})
                 if rule.spec not in matching:
-                    matching[rule.spec] = {
-                        i for i, s in enumerate(domain) if s.satisfies(rule.spec)
-                    }
+                    allowed = {i for i, s in enumerate(domain) if s.satisfies(rule.spec)}
+                    # Narrow only real edges. Neither a new root nor a synthetic direct
+                    # edge is evidence of reachability from the requesting input.
+                    for request in self.dependency_requests.get(child, ()):
+                        allowed = {i for i in allowed if domain[i].satisfies(request)}
+                    matching[rule.spec] = allowed
                 allowed = matching[rule.spec]
                 if key == "root" and child in self.compiler_requests:
                     families = compiler_families(
@@ -2120,6 +2174,8 @@ class Metadata:
                             self.origins[key, index, child].append(reason)
                 if not requires[child]:
                     # A custom unavailability leaf has no child key. Retain only its causes.
+                    for request in self.dependency_requests.get(child, ()):
+                        self.origins[key, index, child].append(f"input ^{request}")
                     self.rejected[key, index] = "; ".join(self.origins[key, index, child])
                     break
             if (
@@ -2209,6 +2265,7 @@ class Metadata:
             self.partial
             or self.requires_fresh_builds
             or self.root_pins
+            or self.dependency_requests
             or any(self.scopes)
             or len(self.roots) < 2
         ):
@@ -2466,6 +2523,10 @@ class Metadata:
                     raise Unsupported(f"{node.name}: propagation mismatch from {root.name}")
         for root, abstract in zip(roots, requests if self.partial else self.original_roots):
             if not root.satisfies(abstract):
+                if self.dependency_requests and abstract.edges_to_dependencies():
+                    # Spec.satisfies checks a direct edge or a link/run-only path from
+                    # this input. The relaxed optimum need not have such a path.
+                    raise Unsupported(f"no matching dependency path for {abstract}")
                 raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")
         for key, node in nodes.items():
             if key in self.reused:
@@ -3428,6 +3489,12 @@ def solve_round(
         if native and not cache.externals:
             cache.read_package_rules(spack.context.default())
         metadata = Metadata(requests, providers, toolchain, cache, partial=inventory is not None)
+        if metadata.dependency_requests and (
+            reuse is not False
+            or retained
+            or spack.context.default().config.get("concretizer:splice:explicit")
+        ):
+            raise Unsupported("dependency constraints require fresh, unspliced recipes")
         if metadata.recipes:
             metadata.recipes.sparse = sparse
         if inventory is not None:
@@ -3473,6 +3540,8 @@ def solve_round(
             config = spack.context.default().config
             with config.override("concretizer:reuse", local_reuse(reuse, specs_factory)):
                 metadata.index_reuse(specs_factory)
+        if metadata.dependency_requests and metadata.inventory:
+            raise Unsupported("dependency constraints with reusable or external recipes")
         ready = time.perf_counter()
         restarts = 0
         stream = engine == "pubgrub" and not metadata.limits
