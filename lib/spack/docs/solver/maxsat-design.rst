@@ -14,6 +14,13 @@ The implementation lives under ``lib/spack/spack/solver/maxsat``.
 The solver factory selects the Python bridge in ``__init__.py``. The
 PubGrub and MaxSAT QA drivers share the adapter, not a search algorithm.
 
+The factory binds the request's ``SpackContext`` to its recipe cache.
+All rounds use that context's configuration, repository, compiler cache
+and reuse selector, including when callers supply their own context.
+The standalone QA adapter defaults to the process context only when
+creating a cache without an explicit context. Repositories other than
+``builtin`` still require clingo.
+
 1. ``adapter.py`` creates domains from requested specs, repository metadata
    and the configured inventory. A key identifies a package slot or an
    auxiliary decision. Each candidate has an integer ID local to the key.

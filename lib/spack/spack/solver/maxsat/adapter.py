@@ -252,11 +252,11 @@ def preferred_versions(name, versions, preferences):
     return tuple(dict.fromkeys([*ordered, *versions]))
 
 
-def compiler_version_ranks(compilers):
+def compiler_version_ranks(compilers, *, config):
     """Honor configured version ranges, then prefer newer host releases."""
     name = compilers[0].name
     versions = sorted({s.version for s in compilers}, reverse=True)
-    preferences = spack.context.default().config.get(f"packages:{name}:version", [])
+    preferences = config.get(f"packages:{name}:version", [])
     return {v: i for i, v in enumerate(preferred_versions(name, versions, preferences))}
 
 
@@ -313,13 +313,13 @@ class GccRuntime:
             raise Unsupported(f"unmodeled GCC propagation: {constraint} when {when}")
 
 
-def host_toolchain(repo, *, externals=None):
-    context = spack.context.default()
+def host_toolchain(context: spack.context.SpackContext, *, externals=None):
+    repo = context.repo
     arch = spack.spec.ArchSpec.default_arch()
     if arch.platform != "linux":
         raise Unsupported("expected a Linux host with external GCC and glibc")
     cache = libraries.FileCompilerCache(context.misc_cache)
-    compilers = {"builtin.gcc": {}, "builtin.llvm": {}}
+    compilers: Dict[str, Dict[str, Spec]] = {"builtin.gcc": {}, "builtin.llvm": {}}
     libcs = {}
     if externals is None:
         candidates = spack.compilers.config.compilers_for_arch(
@@ -388,7 +388,8 @@ class DomainChanged(Exception):
 class RecipeCache:
     """Root-independent facts for one request with fixed config, repo and providers."""
 
-    def __init__(self, *, tests=False):
+    def __init__(self, *, context=None, tests=False):
+        self.context = spack.context.default() if context is None else context
         self.tests = tests
         self.versions = {}
         self.version_preferences = {}
@@ -409,9 +410,10 @@ class RecipeCache:
             return dt.ALL
         return dt.ALL & ~dt.TEST
 
-    def read_package_rules(self, context):
+    def read_package_rules(self):
         from spack.solver.requirements import RequirementParser
 
+        context = self.context
         entries = {}
         for name, entry in context.config.get("packages", {}).items():
             if entry.get("variants"):
@@ -522,10 +524,11 @@ class RecipeCache:
 class RecipeDomains:
     """Declared versions and demand-driven variant choices, shared across refinements."""
 
-    def __init__(self, roots, providers, repo, cache):
+    def __init__(self, roots, providers, cache):
         from spack.solver.input_analysis import NoStaticAnalysis
 
-        config = spack.context.default().config
+        config = cache.context.config
+        repo = cache.context.repo
         analysis = NoStaticAnalysis(configuration=config, repo=repo)
         targets = analysis.candidate_targets()
         if not targets:
@@ -558,6 +561,7 @@ class RecipeDomains:
                 self.targets.append(matches[0])
             self.requested_targets.setdefault(root.name, set()).add(matches[0])
         self.repo = repo
+        self.config = config
         self.deptypes = cache.deptypes
         self.roots = roots
         self.by_name: Dict[str, list] = {}
@@ -587,9 +591,7 @@ class RecipeDomains:
         self.rules_cache = {}
         self.cross_conflicts = {}
         self.checked_builds = False
-        self.policy = spack.deprecation.Policy.from_config(
-            spack.context.default().config, repo=repo
-        )
+        self.policy = spack.deprecation.Policy.from_config(config, repo=repo)
 
     def permanent_deprecations(self, pkg):
         for when, entries in pkg.deprecations.items():
@@ -727,7 +729,7 @@ class RecipeDomains:
         defaults = {}
         if pkg.name in self.variant_preferences or "all" in self.variant_preferences:
             preferred = spack.package_prefs.preferred_variants(
-                pkg.name, configuration=spack.context.default().config, repo=self.repo
+                pkg.name, configuration=self.config, repo=self.repo
             )
             if not preferred and pkg.name in self.variant_preferences:
                 raise Unsupported(f"{pkg.name}: no applicable package variant defaults")
@@ -1316,7 +1318,7 @@ class RecipeDomains:
 class Metadata:
     def __init__(self, roots, providers, toolchain, cache=None, *, partial=False):
         self.cache = cache or RecipeCache()
-        self.repo = spack.repo.PATH
+        self.repo = self.cache.context.repo
         self.roots = [Spec(text) for text in roots]
         self.compiler_requests = {}
         self.dependency_requests: Dict[str, List[Spec]] = {}
@@ -1386,7 +1388,7 @@ class Metadata:
             local(root)
         self.recipes = None
         self.virtuals = dict(BUILTIN_PROVIDERS)
-        config = spack.context.default().config
+        config = self.cache.context.config
         self.limits = {}
         self.routes = {}
         self.choices = {}
@@ -1442,7 +1444,7 @@ class Metadata:
             if not providers:
                 raise Unsupported("no MPI provider pool configured")
             self.recipes = RecipeDomains(
-                self.roots, {**self.virtuals, "mpi": providers[0]}, self.repo, self.cache
+                self.roots, {**self.virtuals, "mpi": providers[0]}, self.cache
             )
             for key, requests in self.dependency_requests.items():
                 pkg = self.repo.get_pkg_class(key)
@@ -1578,7 +1580,7 @@ class Metadata:
 
         if not self.recipes:
             raise Unsupported("local reuse requires builtin recipes")
-        context = spack.context.default()
+        context = self.cache.context
         if self.cache.selector is None:
             packages = external_config_with_implicit_externals(context)
             self.cache.nonbuildable = {
@@ -1692,7 +1694,7 @@ class Metadata:
                 key in ("builtin.gcc", CLANG, "builtin.glibc", "builtin.gcc-runtime")
                 and not self.externals
             ):
-                self.externals.update(host_toolchain(self.repo))
+                self.externals.update(host_toolchain(self.cache.context))
             if key in ("builtin.gcc", CLANG) and key not in self.externals:
                 raise Unsupported(f"no configured host compiler for {key}")
             if key == "builtin.gcc-runtime" and "builtin.gcc" not in self.externals:
@@ -3018,7 +3020,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             objectives[-1][child, entry["id"]] = penalty
                 elif child in ("builtin.gcc", CLANG):
                     domain = metadata.domains[child]
-                    ranks = compiler_version_ranks(domain)
+                    ranks = compiler_version_ranks(domain, config=metadata.cache.context.config)
                     separate = metadata.inventory or (
                         metadata.recipes and metadata.recipes.family_choices
                     )
@@ -3487,12 +3489,12 @@ def solve_round(
         }
         requests = [retained[i].name if i in retained else root for i, root in enumerate(roots)]
         if native and not cache.externals:
-            cache.read_package_rules(spack.context.default())
+            cache.read_package_rules()
         metadata = Metadata(requests, providers, toolchain, cache, partial=inventory is not None)
+        context = metadata.cache.context
+        config = context.config
         if metadata.dependency_requests and (
-            reuse is not False
-            or retained
-            or spack.context.default().config.get("concretizer:splice:explicit")
+            reuse is not False or retained or config.get("concretizer:splice:explicit")
         ):
             raise Unsupported("dependency constraints require fresh, unspliced recipes")
         if metadata.recipes:
@@ -3511,9 +3513,7 @@ def solve_round(
                 )
             )
         if duplicates == "minimal":
-            metadata.limits = spack.context.default().config.get(
-                "concretizer:duplicates:max_dupes", {}
-            )
+            metadata.limits = config.get("concretizer:duplicates:max_dupes", {})
         elif duplicates != "none":
             raise Unsupported(f"duplicate strategy: {duplicates}")
         inventory_start = time.perf_counter()
@@ -3526,7 +3526,7 @@ def solve_round(
                 return {"status": "proven_conflict", "diagnostic": conflict}
             metadata.add_inventory(selected)
             externals = [s for s in selected if s.external]
-            metadata.externals.update(host_toolchain(metadata.repo, externals=externals))
+            metadata.externals.update(host_toolchain(context, externals=externals))
         elif not native and (
             reuse
             or (
@@ -3537,7 +3537,6 @@ def solve_round(
         ):
             if engine == "pubgrub":
                 raise Unsupported("local reuse requires MaxSAT optimization")
-            config = spack.context.default().config
             with config.override("concretizer:reuse", local_reuse(reuse, specs_factory)):
                 metadata.index_reuse(specs_factory)
         if metadata.dependency_requests and metadata.inventory:

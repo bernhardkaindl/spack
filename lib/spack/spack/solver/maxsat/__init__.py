@@ -126,9 +126,9 @@ class Solver(asp.Solver):
         report(f"MaxSAT falling back to clingo: {reason}")
 
     def _unsupported(self, specs: Sequence[Spec]) -> Optional[str]:
-        # The prototype reads process globals. Never substitute them for an injected context.
-        if any(a is not b for a, b in zip(self.context, spack.context.default())):
-            return "non-default context"
+        repos = self.context.repo.repos
+        if not repos or any(repo.namespace != "builtin" for repo in repos):
+            return "non-builtin repository"
         if sys.version_info < (3, 9):
             return "MaxSAT requires Python 3.9 or newer for graphlib"
         if ArchSpec.default_arch().platform != "linux":
@@ -144,8 +144,6 @@ class Solver(asp.Solver):
             return "unsupported concretizer:splice:automatic"
         if config.get("develop"):
             return "develop packages"
-        if any(repo.namespace != "builtin" for repo in self.context.repo.repos):
-            return "non-builtin repository"
         for name, entry in config.get("packages", {}).items():
             if (
                 entry.get("variants")
@@ -190,7 +188,7 @@ class Solver(asp.Solver):
     def _cache(self, tests: "TestsType" = False) -> "adapter.RecipeCache":
         from . import adapter
 
-        cache = adapter.RecipeCache(tests=tests)
+        cache = adapter.RecipeCache(context=self.context, tests=tests)
         # Use exactly the selector constructed for this solver, including the
         # environment's filters, mirror indexes and dependency-only policy.
         cache.selector = self.selector

@@ -17,6 +17,8 @@ from types import SimpleNamespace
 from typing import Dict, List
 from unittest.mock import patch
 
+import spack.binary_distribution
+import spack.caches
 import spack.concretize
 import spack.config
 import spack.context
@@ -387,6 +389,40 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertEqual(fallback.call_count, 5)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_injected_context(self):
+        config = spack.config.create()
+        context = spack.context.default()._replace(config=config)
+        inputs = [Spec("m4")]
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "packages:m4:variants", "~sigsegv"
+        ):
+            expected = asp.Solver(context=context).solve(inputs).specs
+            with contextlib.ExitStack() as stack:
+                for module, attr in (
+                    (spack.config, "CONFIG"),
+                    (spack.repo, "PATH"),
+                    (spack.store, "STORE"),
+                    (spack.caches, "MISC_CACHE"),
+                    (spack.binary_distribution, "BINARY_INDEX"),
+                ):
+                    stack.enter_context(patch.object(module, attr, None))
+                stack.enter_context(
+                    patch.object(spack.context, "default", side_effect=AssertionError("global"))
+                )
+                for method in ("solve_with_stats", "solve_in_rounds"):
+                    stack.enter_context(
+                        patch.object(asp.Solver, method, side_effect=AssertionError("fallback"))
+                    )
+                solver = spack.solver.create_solver(context=context)
+                result = solver.solve(inputs)
+                (partial,) = solver.solve_in_rounds(inputs)
+            self.assertTrue(result.specs[0].satisfies("~sigsegv"))
+            self.assert_variant_parity(expected, result.specs)
+            self.assertEqual(result.specs, partial.specs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_named_dependencies(self):
         graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
         cases = (
@@ -605,7 +641,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_compiler_unmixing(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
         gcc = [s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("fortran")]
         if not clang or not gcc:
@@ -657,7 +693,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_unified_mixed_compilers(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         gcc = sorted({s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("cxx")})
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
         if not gcc or not clang:
@@ -685,7 +721,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_mixed_compiler_guards(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         if not externals.get(live.CLANG) or not externals.get("builtin.gcc"):
             self.skipTest("requires GCC and Clang")
         requests = [Spec("m4 %llvm"), Spec("zlib-ng %gcc")]
@@ -721,7 +757,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_compilers(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         gcc = sorted({s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("cxx")})
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
         if len(gcc) < 2:
@@ -744,7 +780,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_competing_compiler_families(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         gcc = [s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("cxx")]
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
         if not gcc or not clang:
@@ -903,7 +939,7 @@ class BuiltinRecipes(unittest.TestCase):
             "packages:hdf5:variants", ["+cxx", "cxxstd=17", "+subfiling"]
         ):
             cache = live.RecipeCache()
-            cache.read_package_rules(spack.context.default())
+            cache.read_package_rules()
             metadata = live.Metadata(["hdf5~cxx"], None, None, cache)
             key = metadata.domain(metadata.roots[0])
             for i, node in enumerate(metadata.domains[key]):
@@ -1272,7 +1308,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_external_compiler_filter(self):
-        compilers = live.host_toolchain(spack.repo.PATH)["builtin.gcc"]
+        compilers = live.host_toolchain(spack.context.default())["builtin.gcc"]
         versions = sorted({s.version for s in compilers if s.satisfies("cxx")})
         if len(versions) < 2:
             self.skipTest("requires two configured GCC versions")
@@ -2226,7 +2262,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_configured_compiler_families(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         if not externals.get(live.CLANG) or not externals.get("builtin.gcc"):
             self.skipTest("requires configured Clang and GCC")
         for family in ("builtin.gcc", live.CLANG):
@@ -2244,7 +2280,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_distinct_llvm_compiler_and_library(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         if not any(s.satisfies("@18") for s in externals.get(live.CLANG, ())):
             self.skipTest("requires configured Clang 18")
         roots = ["zlib-ng %llvm@18", "py-llvmlite"]
@@ -2268,7 +2304,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_clang_with_gnu_fortran(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
         gcc = [s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("fortran")]
         if not clang or not gcc:
@@ -2288,7 +2324,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_gcc_version_and_runtime_selection(self):
-        externals = live.host_toolchain(spack.repo.PATH)
+        externals = live.host_toolchain(spack.context.default())
         host = max(externals["builtin.gcc"], key=lambda s: s.version)
         if host.satisfies("@:12"):
             self.skipTest("requires a host compiler newer than the synthetic GCC 12")
@@ -2333,7 +2369,7 @@ class BuiltinRecipes(unittest.TestCase):
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_fortran_compiler_capability(self):
         cache = live.RecipeCache()
-        cache.externals.update(live.host_toolchain(spack.repo.PATH))
+        cache.externals.update(live.host_toolchain(cache.context))
         compilers = cache.externals["builtin.gcc"]
         if not any(s.satisfies("fortran") for s in compilers):
             self.skipTest("requires a configured GCC with Fortran")

@@ -5963,14 +5963,14 @@ def test_solver_result_contract(injected_context, solver_factory):
 
 
 def test_maxsat_respects_injected_context(injected_context, break_globals):
-    """The source-tree adapter uses globals, so an injected context must use clingo."""
+    """The non-builtin retry must use the injected resources, not the globals."""
     from spack.solver import maxsat
 
     with injected_context.config.override("concretizer:solver", "maxsat"), break_globals():
         solver = spack.solver.create_solver(context=injected_context)
         assert isinstance(solver, maxsat.Solver)
         result = solver.solve([Spec("libelf")])
-        assert solver.fallback_reason == "non-default context"
+        assert solver.fallback_reason == "non-builtin repository"
         assert result.specs[0].concrete
 
 
