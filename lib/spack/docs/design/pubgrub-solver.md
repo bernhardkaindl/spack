@@ -2754,3 +2754,36 @@ ordered graphs and reuse decisions (concurrent load varied):
 The small `independent-reuse` pair also matched with `--unify false
 --jobs 2`. Use `check_live.py --maxsat` under both `spack python` and
 `spack -m python` for explicit, imposed and changing-source tests.
+
+### P3.16: Ordered values and bounded lazy verification
+
+The native worker now receives a positive weight for each conditional
+charge. Put default values first, then other values in declaration order
+(one-based, validator fallback 100). Count omitted multi-valued defaults
+at a separate lower priority for each role and build/reuse category.
+Python recomputes the weighted vector. Rebuild with `cargo build --locked
+--release --features maxsat` in the QA directory before running these tests.
+
+Boolean propagation works for a single builtin root or identical propagation
+on every root. Apply it only where the variant exists, including build
+dependencies, exempt imposed values and check the reconstructed closure.
+`libpng~~shared` also needs the alternative `bzip2+pic` to satisfy Perl's
+conflict with `bzip2~pic~shared`. Both this case and `m4++sigsegv` match
+clingo hashes. Different propagation scopes and non-boolean propagation
+return unsupported rather than imposing a request on unrelated roots.
+
+The regular lazy stopping rule can miss a cheaper choice: an unexplored
+parent with a lower-priority cost can remove a higher-priority charge.
+`live.py --engine maxsat-verify` tests an optimistic relaxation at
+convergence: selecting any unexplored candidate can waive every conditional
+charge. Expand improving witnesses and repeat. The bound applies to
+current domains, not ungenerated versions, variants or targets. Limit the
+probe to one million unseen-candidate / price-group pairs. The probe is
+optional, not included in regular benchmarks. A three-parent-choice fixture
+checks all eight possible source subsets against exhaustive enumeration.
+
+Single paired process seconds (clingo / MaxSAT), minimal duplicates, all
+matching DAGs: ordinary HPC 100 38.45 / 19.51, frozen reuse 41.42 / 22.66,
+factored mixed targets with frozen reuse 42.38 / 32.57, `when_possible`
+37.25 / 25.53 and its serial HDF5 split 53.55 / 27.70. Concurrent load
+varied. These are not proofs of global preference equivalence.

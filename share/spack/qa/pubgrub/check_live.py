@@ -23,6 +23,7 @@ import spack.paths
 import spack.repo
 import spack.solver.asp as asp
 import spack.spec_filter
+import spack.variant
 from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
 from spack.spec import Spec
 
@@ -46,6 +47,51 @@ def reference(roots, provider=None, *, duplicates="none"):
 
 
 class MockRecipes(unittest.TestCase):
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_hidden_variant_sources_against_enumeration(self):
+        encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
+        for mask in range(8):
+            packages = {
+                "root": [{"id": 0, "requires": [("lib", [0]), ("parent", [0, 1, 2])]}],
+                "lib": [{"id": 0, "requires": []}],
+                "parent": [{"id": i} for i in range(3)],
+            }
+            prices = [{}, {("parent", 1): 1, ("parent", 2): 2}]
+            sources = []
+            variants = [(0, "lib", [0], sources, 3)]
+            for _ in range(4):
+                trial = encoding["maxsat"](
+                    packages, prices, variant_prices=variants, lazy_cycle_checks=True
+                )
+                chosen = trial["selected"]["parent"]
+                pending = (
+                    [("parent", chosen)] if "requires" not in packages["parent"][chosen] else []
+                )
+                if not pending:
+                    pending = live["hidden_imposers"](
+                        encoding, packages, prices, {}, variants, trial["cost"], set()
+                    )
+                if not pending:
+                    break
+                for name, i in pending:
+                    packages[name][i]["requires"] = [("lib", [0])]
+                    if mask & (1 << i):
+                        sources.append((name, i))
+            else:
+                self.fail("variant refinement did not converge")
+            expected = min((0 if mask & (1 << i) else 3, i) for i in range(3))
+            self.assertEqual(trial["cost"], expected)
+
+    def test_ordered_and_missing_default_prices(self):
+        definition = spack.variant.Variant(
+            "features", default="a,b", description="test", values=("a", "b", "c", "d"), multi=True
+        )
+        spec = Spec("example features=b,d")
+        prices = live["RecipeDomains"].variant_costs(spec, {"features": definition})
+        self.assertEqual(
+            list(prices), [(("features", "a"), 1, True), (("features", "d"), 4, False)]
+        )
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_imposed_variant_prices(self):
         encoding = runpy.run_path(str(pathlib.Path(__file__).with_name("encoding.py")))
@@ -268,6 +314,15 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_boolean_propagation(self):
+        for root in ("m4++sigsegv", "libpng~~shared"):
+            expected = reference([root])[0]
+            trial = resolve([root])
+            self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+            self.assertEqual(trial["roots"], [expected.dag_hash()])
+        self.assertEqual(resolve(["m4++sigsegv", "gzip"])["status"], "unsupported")
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_explicit_and_imposed_root_variants(self):
         for roots in (["m4+sigsegv"], ["m4~sigsegv"], ["netcdf-c+mpi", "hdf5"]):

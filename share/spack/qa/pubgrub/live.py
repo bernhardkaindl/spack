@@ -843,6 +843,9 @@ class RecipeDomains:
                 if len(edges) != 1 or edges[0].spec.name not in required or edges[0].virtuals:
                     continue
                 if node.satisfies(constraint, deps=False):
+                    dependency = edges[0].spec
+                    if self.propagated.keys() & dependency.variants.keys():
+                        self.alternatives(self.repo.get_pkg_class(dependency.name), dependency)
                     exclusions[constraint] = False
         self.restrict(rules, exclusions)
 
@@ -950,6 +953,7 @@ class Metadata:
             self.recipes = RecipeDomains(
                 self.roots, {**self.virtuals, "mpi": providers[0]}, self.repo, self.cache
             )
+            self.recipes.propagated = self.propagated
         self.providers = list(
             dict.fromkeys(providers if providers is not None else ["multi-provider-mpi"])
         )
@@ -1669,6 +1673,11 @@ class Metadata:
         for root in roots:
             spack.spec._inject_patches_variant(root, repo=self.repo)
         spack.spec.assign_hashes(roots, repo=self.repo)
+        if self.propagated:
+            for node in spack.traverse.traverse_nodes(roots):
+                for name, values in self.propagated.items():
+                    if name in node.variants and node.variants[name].values != values:
+                        raise Unsupported(f"{node.name}: propagation mismatch for {name}")
         for root, abstract in zip(roots, requests):
             if not root.satisfies(abstract):
                 raise RuntimeError(f"incorrect root: {root} does not satisfy {abstract}")
@@ -1889,6 +1898,37 @@ def cut_unification(metadata, packages, selected):
     return True
 
 
+def hidden_imposers(encoding, packages, prices, roles, variants, cost, incomplete):
+    """Bound the benefit of any as-yet unseen directives in the current domains."""
+    unseen = [
+        (key, i)
+        for key, domain in packages.items()
+        for i, candidate in enumerate(domain)
+        if "requires" not in candidate or (key, i) in incomplete
+    ]
+    if not unseen or not any(cost[level] for level, *_ in variants):
+        return []
+    if len(unseen) * len(variants) > 1_000_000:
+        raise Unsupported("variant verification exceeds the small-graph budget")
+    # Overestimate the discount: a single unexplored selection could waive
+    # every conditional charge, even through a not-yet-discovered dependency.
+    optimistic = [
+        (level, name, ids, sources + unseen, weight)
+        for level, name, ids, sources, weight in variants
+    ]
+    bound = encoding["maxsat"](
+        packages, prices, price_roles=roles, variant_prices=optimistic, lazy_cycle_checks=True
+    )
+    if bound["status"] != "optimal" or bound["cost"] > cost:
+        raise RuntimeError("invalid optimistic variant bound")
+    if bound["cost"] == cost:
+        return []
+    pending = [(k, i) for k, i in unseen if bound["selected"].get(k) == i]
+    if not pending:
+        raise RuntimeError("variant bound improved without an unexplored selection")
+    return pending
+
+
 def exchange_snapshots(metadata, *, engine, encoding, worker):
     """Optimize a lower bound, then reveal the selected candidates' missing edges."""
     packages: Dict[str, List[dict]] = {"root": [{"id": 0}]}
@@ -1898,7 +1938,6 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
     root_names = {root.name for root in metadata.roots}
     price_roles = {}
     variant_groups = {}
-    missing_defaults: Dict[int, dict] = {}
     source_count = 0
     inputs_by_key: Dict[str, Dict[str, Spec]] = {}
     builds: Dict[Tuple[str, int], int] = {}
@@ -1906,6 +1945,9 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
     if metadata.inventory:
         packages["@building"] = [{"id": i, "requires": []} for i in (0, 1)]
     installed: List[Dict[Tuple[str, int], int]] = [{}, {}, {}, {}]
+    missing_defaults = {
+        id(group[level]): {} for group in (objectives, installed) for level in (1, 3)
+    } if metadata.recipes else {}
     if metadata.limits:
         objectives.extend(({}, {}, {}))
     guard_ties: Dict[Tuple[str, int], int] = {}
@@ -2017,7 +2059,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                                         continue
                                     priority = penalties[level + 1]
                                     if missing:
-                                        priority = missing_defaults.setdefault(id(priority), {})
+                                        priority = missing_defaults[id(priority)]
                                     group = (id(priority), name, child, variant, weight)
                                     variant_groups.setdefault(group, []).append(i)
                             if not fresh:
@@ -2116,19 +2158,18 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
                 prices = [*prices, external_ties]
             if metadata.recipes:
                 # Keep levels stable across frames, including empty missing-default levels.
-                for group in (objectives, installed):
-                    for index in (1, 3):
-                        missing_defaults.setdefault(id(group[index]), {})
-                prices = [
-                    item for price in prices
-                    for item in (
-                        [price, missing_defaults[id(price)]] if id(price) in missing_defaults
-                        else [price]
-                    )
-                ]
+                expanded = []
+                for price in prices:
+                    expanded.append(price)
+                    if id(price) in missing_defaults:
+                        expanded.append(missing_defaults[id(price)])
+                prices = expanded
             priorities = {id(price): i for i, price in enumerate(prices)}
             variant_prices = [
-                (priorities[level], name, ids, sorted(metadata.imposed.get((child, variant), ())), weight)
+                (
+                    priorities[level], name, ids,
+                    sorted(metadata.imposed.get((child, variant), ())), weight,
+                )
                 for (level, name, child, variant, weight), ids in variant_groups.items()
             ]
             result = encoding["maxsat"](
@@ -2214,6 +2255,13 @@ def exchange_snapshots(metadata, *, engine, encoding, worker):
             if "requires" not in packages[key][index] or (key, index) in metadata.incomplete
         ]
         if not pending and not cut_unification(metadata, packages, selected):
+            if engine == "maxsat-verify" and metadata.recipes:
+                pending = hidden_imposers(
+                    encoding, packages, [*prices, guard_ties], price_roles,
+                    variant_prices, result["cost"], metadata.incomplete,
+                )
+                if pending:
+                    continue
             break
     return {
         "status": "sat",
@@ -2248,7 +2296,7 @@ def resolve(
 ):
     start = time.perf_counter()
     if unify == "when_possible":
-        if engine not in ("maxsat", "maxsat-cold", "maxsat-factored"):
+        if engine not in ("maxsat", "maxsat-cold", "maxsat-factored", "maxsat-verify"):
             return {"status": "unsupported", "diagnostic": "when_possible requires MaxSAT"}
         remaining = list(range(len(roots)))
         cache = RecipeCache()
@@ -2441,12 +2489,12 @@ def solve_round(
                             finally:
                                 metadata.ipc_bytes += trial.ipc_bytes
                                 metadata.expansion_s += trial.expansion_s
-                elif engine in ("pubgrub", "maxsat", "maxsat-cold"):
+                elif engine in ("pubgrub", "maxsat", "maxsat-cold", "maxsat-verify"):
                     if encoding is None:
                         encoding = runpy.run_path(
                             str(pathlib.Path(__file__).with_name("encoding.py"))
                         )
-                        if engine == "maxsat":
+                        if engine in ("maxsat", "maxsat-verify"):
                             worker = session.enter_context(encoding["maxsat_worker"]())
                     result = exchange_snapshots(
                         metadata, engine=engine, encoding=encoding, worker=worker
@@ -2561,7 +2609,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", nargs="+")
     parser.add_argument(
-        "--engine", choices=("pubgrub", "maxsat", "maxsat-cold"), default="pubgrub"
+        "--engine",
+        choices=("pubgrub", "maxsat", "maxsat-cold", "maxsat-verify"),
+        default="pubgrub",
     )
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="none")
     parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
