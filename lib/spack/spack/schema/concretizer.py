@@ -20,9 +20,10 @@ properties: Dict[str, Any] = {
         "properties": {
             "solver": {
                 "type": "string",
-                "enum": ["clingo", "maxsat"],
+                "enum": ["clingo", "clingo-incremental", "maxsat"],
                 "default": "clingo",
-                "description": "Solver backend. Experimental MaxSAT falls back to clingo.",
+                "description": "Solver backend. Experimental incremental clingo and MaxSAT "
+                "fall back to clingo for unsupported requests.",
             },
             "force": {
                 "type": "boolean",

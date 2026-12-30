@@ -226,3 +226,38 @@ clingo / MaxSAT, not a speedup estimate:
 | --- | ---: | ---: | ---: |
 | `rounds-variants` | 29.609 / 1.749 | 28.714 / 1.093 | 29.162 / 1.744 |
 | `rounds-split` | 32.167 / 2.978 | 31.304 / 2.315 | 31.670 / 2.930 |
+
+## P3.34 - Three solver choices in the same checkout
+
+Integrated `solver/p332-incremental` through `b350fd16a5f0`. Clingo
+is still the default. The [separate chat's log](dev-log-p332-incremental.md)
+records the 5.5.0 LEGACY HPC100 A/B/A/B/A experiment: 208.600 s vs
+86.138 s summed request wall time, one correlated sequence, not five
+independent trials. The two MPI conflicts matched the exact messages;
+the three successes matched 395 nodes, 3,102 edges and 1,876 variant
+entries. Only the opt-in edit session retains a control between calls.
+
+On the merged tree, 51 focused pytest cases passed (26.74 s), including
+cache, timeout, rollback, contexts, partial rounds and error reports.
+All four incremental QA tests and seven MaxSAT live tests passed. The
+mock `spack solve --timers` HDF5 sequence had one ground and routes
+`initial/reuse/reuse`. Ruff and formatting passed on seven Python files
+and mypy on the five Spack files.
+
+Exercised all three selected factories in one process against builtin
+`m4+sigsegv`, `m4~sigsegv`, `m4+sigsegv`, one instance per backend, no
+answer cache, bootstrapping or ordinary artifact reuse. All nine requests
+matched on ordered hashes, typed edges and variants (9/8/9 nodes, 29/23/29
+edges, 26/25/26 entries). The two clingo cost vectors matched per request;
+the native counters were 0/0/0 and 0/1/2. The MaxSAT runs had worker IPC
+and clingo retry forbidden. Single-process API wall seconds in test order:
+
+| Solver | A | B | Restore A |
+| --- | ---: | ---: | ---: |
+| `clingo` | 10.306 | 10.084 | 10.183 |
+| `clingo-incremental` | 10.183 | 2.209 | 2.186 |
+| `maxsat` | 0.060 | 0.047 | 0.084 |
+
+This tests coexistence, **not** a fair speed comparison. Later solvers
+benefited from warm Python metadata. The clingo experiment still needs
+a retained process and does not carry solver state across partial rounds.

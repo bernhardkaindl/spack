@@ -25,8 +25,54 @@ The default configuration is the following:
 Experimental solver selection
 -----------------------------
 
-``concretizer:solver`` defaults to ``clingo``. In a Linux source checkout,
-``maxsat`` enables an experimental backend for the builtin repository
+``concretizer:solver`` defaults to ``clingo``.
+
+Incremental clingo
+^^^^^^^^^^^^^^^^^^
+
+``clingo-incremental`` is an opt-in experiment for **legacy clingo 5.5.0**.
+It benefits callers that keep one solver instance for a sequence of unified
+requests. It does not keep a process-wide solver or share state between CLI
+invocations. For example, in ``spack python`` with compilers configured:
+
+.. code-block:: python
+
+   import spack.context
+   import spack.solver
+   from spack.spec import Spec
+
+   context = spack.context.default()
+   with context.config.override("concretizer:solver", "clingo-incremental"):
+       solver = spack.solver.create_solver(context=context)
+       for request in ("hdf5+mpi", "hdf5~mpi", "hdf5+mpi"):
+           result = solver.solve([Spec(request)])
+           print(solver.route, result.specs[0].variants["mpi"].value)
+
+The ``solve`` command can also handle multiple **independent** inputs in
+one process. With ``unify: false``, these three requests are separate solves,
+not contradictory constraints on a single DAG:
+
+.. code-block:: console
+
+   $ spack -c concretizer:solver:clingo-incremental -c concretizer:unify:false \
+       -c concretizer:concretization_cache:enable:false solve --timers --show solutions \
+       'm4+sigsegv' 'm4~sigsegv' 'm4+sigsegv'
+
+Only simple Boolean root edits are eligible. The solver still runs Spack's
+input generation, optimization, diagnostics and reconstruction. It checks the
+remaining ASP and control rules before each reuse and retains at most one
+grounded program for eight native calls. Other changes, unsupported bindings
+and ``when_possible`` rounds use ordinary clingo. ``solver.route`` (also
+printed with ``--timers`` or ``--stats``) separates
+``initial`` grounding, ``reuse``, ``fresh`` fallback, ``cache`` hits and
+``setup``. A cache hit does not run clingo, even if cached statistics include
+a nonzero call number. Disable ``concretizer:concretization_cache:enable``
+when measuring actual re-solves.
+
+MaxSAT
+^^^^^^
+
+In a Linux source checkout, ``maxsat`` enables an experimental backend for the builtin repository
 with Python 3.9 or newer. Build its optional Rust worker from the checkout
 root with Cargo and a C++ compiler:
 

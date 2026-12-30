@@ -10,6 +10,7 @@ import json
 import pathlib
 import runpy
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +18,41 @@ qa = runpy.run_path(str(pathlib.Path(__file__).with_name("clingo_incremental.py"
 
 
 class TestEdits(unittest.TestCase):
+    def test_independent_factory_runs(self):
+        if qa["runtime"]()["version"] != "5.5.0" or qa["runtime"]()["api"] != "LEGACY":
+            self.skipTest("the production edit session requires legacy clingo 5.5.0")
+
+        def run(backend, *options):
+            argv = [
+                "clingo_incremental.py",
+                "--expect",
+                "5.5.0",
+                "--factory",
+                backend,
+                *options,
+                "fftw+mpi",
+                "quantum-espresso+invino",
+                "--edit",
+                "fftw~mpi",
+            ]
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), contextlib.redirect_stdout(output):
+                qa["main"]()
+            return json.loads(output.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "fresh.json"
+            stock = run("clingo")
+            path.write_text(json.dumps(stock))
+            selected = run("clingo-incremental", "--reference", str(path))
+        self.assertFalse(stock["shots"])
+        self.assertFalse(selected["fresh"])
+        shots = [row[0] for row in selected["shots"]]
+        self.assertEqual([r["route"] for r in shots], ["initial", "reuse", "reuse"])
+        self.assertEqual([r["call"] for r in shots], [0, 1, 2])
+        self.assertEqual([r["outcome"]["status"] for r in shots], ["sat", "unsat", "sat"])
+        self.assertEqual(shots[0]["outcome"], shots[2]["outcome"])
+
     def test_independent_edits_and_restoration(self):
         argv = [
             "clingo_incremental.py",

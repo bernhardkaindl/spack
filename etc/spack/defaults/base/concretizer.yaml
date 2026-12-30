@@ -11,6 +11,7 @@
 # -------------------------------------------------------------------------
 concretizer:
   # The experimental maxsat backend tries supported fresh solves before clingo.
+  # clingo-incremental can reuse grounding across calls on one solver instance.
   solver: clingo
 
   # Whether to consider installed packages or packages from buildcaches when
