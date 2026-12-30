@@ -1661,6 +1661,25 @@ spack:
         with pytest.raises(vt.UnknownVariantError):
             s = spack.concretize.concretize_one(s)
 
+    def test_multiple_conflicts_share_condition_data(self, monkeypatch):
+        """Decode the error model once, but explain both roots for each conflict."""
+        extract = spack.solver.asp.extract_args
+        predicates = []
+
+        def record_extraction(model, predicate_name):
+            predicates.append(predicate_name)
+            return extract(model, predicate_name)
+
+        monkeypatch.setattr(spack.solver.asp, "extract_args", record_extraction)
+        solver = spack.solver.asp.Solver(context=spack.context.default())
+        specs = [Spec("mpileaks+debug+opt"), Spec("mpileaks~debug~opt")]
+        with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as exc:
+            solver.solve(specs)
+
+        for spec in specs:
+            assert str(exc.value).count(f"required because {spec} requested explicitly") == 2
+        assert predicates.count("condition_reason") == predicates.count("condition_cause") == 1
+
     @pytest.mark.regression("22533")
     @pytest.mark.parametrize(
         "spec_str,variant_name,expected_values",
