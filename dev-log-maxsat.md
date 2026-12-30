@@ -113,3 +113,15 @@ not equality of diagnostic formatting. No clingo retries:
 
 Each row is one pair. These are mandatory-edge proof times, not Rust
 optimizer times. Other unsatisfiable searches still need clingo.
+
+### Disposable-store install check
+
+Integrated `solver/p332-install-qa` through `f83f2cc69b21`. The
+[branch log](dev-log-p332-install-qa.md) records the initial isolation
+failures and fixes. One paired test passed on the integration branch
+(37.633 s) with a temporary HOME, cache, stage, reports and stores.
+Clingo and native MaxSAT agreed on the reloaded lockfile, fake installer
+schedule, stored graphs, CLI `find` hashes, reinstall pruning and reuse
+of m4 and libsigsegv. Both clingo solve paths were forbidden during
+the MaxSAT run. Ruff and formatting passed. This verifies the new
+installer in fake mode, not building or running installed software.
