@@ -22,7 +22,27 @@ initial supported scope and route to clingo before claiming production support:
   via the LLVM recipe. Do not infer it from the Clang version. The detected
   external Clang 18 and 20 specs used here had no GCC build edge.
 - Policies requiring a compiler per dependency, a non-default compiler
-  preference hierarchy, or different versions of a family on different nodes.
+  preference hierarchy (including propagated `%%` requests), or different
+  versions of a family on different nodes.
+
+## Compiler mixing on fresh Linux builds
+
+`concretizer:compiler_mixing: false` and `[]` require one compiler identity
+per language across all roots and their transitive link/run dependencies.
+A list of package names exempts only those clients, **not their dependencies**.
+Only `true` removes the restriction. A build-only tool is outside the root
+set unless it is also reachable by link/run edges or requested as a root.
+
+The adapter checks compiler hashes on the reconstructed C, C++ and Fortran
+virtual edges. A package using both C and C++ needs the same compiler for
+both. Clang for C/C++ with GCC for Fortran is legal even when mixing is
+disabled. The GCC runtime's build dependency on GCC is not a language edge.
+
+For restricted mixing the adapter supports fresh, fully unified solves
+with standalone host compiler and libc externals. It checks the selector's
+actual inventory, not just `reuse: false`. Retained roots, other externals,
+historical builds and partial rounds go to clingo. No failure of this
+bounded search establishes unsatisfiability.
 
 ## Observed difference
 

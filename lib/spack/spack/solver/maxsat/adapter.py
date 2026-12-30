@@ -30,6 +30,8 @@ import spack.spec
 import spack.traverse
 import spack.variant
 import spack.version
+from spack.enums import PropagationPolicy
+from spack.solver.runtimes import COMPILER_WRAPPER_LANGUAGES
 from spack.spec import Spec
 
 from . import encoding
@@ -1063,6 +1065,7 @@ class Metadata:
             for edge in edges:
                 if (
                     not edge.direct
+                    or edge.propagation != PropagationPolicy.NONE
                     or edge.spec.name not in ("gcc", "llvm")
                     or edge.depflag not in (dt.NONE, dt.BUILD)
                     or not set(edge.virtuals).issubset((*LANGUAGES, "fortran"))
@@ -1104,7 +1107,19 @@ class Metadata:
         self.partial = partial
         self.root_pins: Dict[int, str] = {}
         self.build_proof = None
+        self.compiler_exceptions = None
+        self.requires_fresh_builds = False
         if self.repo.repos[0].namespace == "builtin":
+            mixing = config.get("concretizer:compiler_mixing", True)
+            if mixing is not True:
+                if partial:
+                    raise Unsupported("compiler unmixing in partial rounds")
+                if mixing is False:
+                    mixing = []
+                if not isinstance(mixing, list) or not all(isinstance(p, str) for p in mixing):
+                    raise Unsupported("expected package names in compiler_mixing")
+                self.compiler_exceptions = set(mixing)
+                self.requires_fresh_builds = True
             defaults = config.get("packages:all:providers", {})
             self.virtuals.update(
                 {name: Spec(values[0]).name for name, values in defaults.items() if values}
@@ -1125,7 +1140,9 @@ class Metadata:
                 raise Unsupported("multiple C/C++ compiler families in one solve")
             # Prefer a family common to all clients, including clients that
             # could defer one of two competing requests to the next round.
-            if requested and all(r.edges_to_dependencies() for r in self.original_roots):
+            if self.compiler_exceptions is not None and len(families) == 1:
+                self.virtuals.update(dict.fromkeys(LANGUAGES, next(iter(families))))
+            elif requested and all(r.edges_to_dependencies() for r in self.original_roots):
                 common = set.intersection(*requested.values())
                 if len(common) == 1:
                     self.virtuals.update(dict.fromkeys(LANGUAGES, next(iter(common))))
@@ -1241,6 +1258,16 @@ class Metadata:
         for spec in specs:
             if not spec.concrete:
                 raise ValueError("reuse requires concrete specs")
+            # Even reuse:false admits externals and environment-provided artifacts.
+            if self.requires_fresh_builds and (
+                not spec.external
+                or spec.fullname not in ("builtin.gcc", "builtin.llvm", "builtin.glibc")
+                or (spec.name != "glibc" and not spec.satisfies("c"))
+                or spec.edges_to_dependencies()
+                or any(spec.compiler_flags.values())
+                or spec.extra_attributes.get("flags")
+            ):
+                raise Unsupported("compiler policy requires fresh builds and bare host externals")
             if spec.dag_hash() in seen:
                 continue
             seen.add(spec.dag_hash())
@@ -1511,7 +1538,12 @@ class Metadata:
         if compiled:
             if any(r.flags != dt.BUILD for r in languages):
                 raise Unsupported(f"{key}: expected build-only compiler dependencies")
-            families = {self.compiler_for(key, r.spec.name, index) for r in languages}
+            compilers = {
+                r.spec.name: self.compiler_for(key, r.spec.name, index) for r in languages
+            }
+            if "c" in compilers and "cxx" in compilers and compilers["c"] != compilers["cxx"]:
+                raise Unsupported(f"{key}: C and C++ must use the same compiler")
+            families = set(compilers.values())
             origin = f"{parent} built with {', '.join(sorted(families))}"
             rules.extend(
                 [
@@ -1880,7 +1912,7 @@ class Metadata:
 
     def proven_root_conflict(self, reusable):
         """Follow only mandatory link/run edges, never a preferred candidate."""
-        if self.partial or self.root_pins or len(self.roots) < 2:
+        if self.partial or self.requires_fresh_builds or self.root_pins or len(self.roots) < 2:
             return None
         targets: Dict[str, list] = {}
         for root in self.roots:
@@ -1970,6 +2002,22 @@ class Metadata:
             )
         return forced, conditional
 
+    def validate_compilers(self, roots):
+        """Only language virtuals on clients in the root link/run set count for unmixing."""
+        if self.compiler_exceptions is None:
+            return
+        compilers = {}
+        for node in spack.traverse.traverse_nodes(roots, deptype=("link", "run")):
+            if node.name in self.compiler_exceptions:
+                continue
+            for edge in node.edges_to_dependencies(depflag=dt.BUILD):
+                for language in edge.virtuals:
+                    if language not in COMPILER_WRAPPER_LANGUAGES:
+                        continue
+                    digest = edge.spec.dag_hash()
+                    if compilers.setdefault(language, digest) != digest:
+                        raise Unsupported(f"compiler mixing is disabled for {language}")
+
     def reconstruct(self, selected):
         nodes: Dict[str, Spec] = {}
         visiting, reasons = set(), []
@@ -2052,6 +2100,7 @@ class Metadata:
         for root in roots:
             spack.spec._inject_patches_variant(root, repo=self.repo)
         spack.spec.assign_hashes(roots, repo=self.repo)
+        self.validate_compilers(roots)
         scopes = [
             scope
             for i, scope in enumerate(self.scopes)
@@ -3012,6 +3061,8 @@ def solve_round(
         if inventory is not None:
             metadata.inventory = inventory
         if retained:
+            if metadata.requires_fresh_builds:
+                raise Unsupported("compiler policy with retained concrete roots")
             metadata.root_pins = {i: spec.dag_hash() for i, spec in retained.items()}
             # Keep the locked link/run closure, but do not expose historical build
             # tools as new reuse candidates outside the configured selector.
@@ -3130,8 +3181,10 @@ def solve_round(
                     metadata.levels = previous.levels
                     metadata.root_conflicts = previous.root_conflicts
         result["total_rounds"] = metadata.rounds
-        if result["status"] == "unsat" and CLANG in metadata.domains:
-            raise Unsupported("restricted LLVM provider choices cannot prove unsatisfiability")
+        if result["status"] == "unsat" and (
+            metadata.requires_fresh_builds or CLANG in metadata.domains
+        ):
+            raise Unsupported("restricted compiler choices cannot prove unsatisfiability")
         if engine != "pubgrub":
             result["worker_s"] = metadata.worker_s
             result["levels"] = metadata.levels

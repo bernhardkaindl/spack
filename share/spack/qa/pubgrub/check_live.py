@@ -445,6 +445,81 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertEqual(len(actual), len(roots))
                 self.assert_variant_parity(list(expected.values()), [actual[k] for k in expected])
 
+    def assert_compiler_parity(self, requests):
+        def compiler_edges(roots):
+            return [
+                (node.name, e.spec.name, e.spec.dag_hash(), e.depflag, e.virtuals)
+                for node in spack.traverse.traverse_nodes(roots)
+                for e in node.edges_to_dependencies()
+                if e.spec.name in ("gcc", "llvm", "compiler-wrapper", "gcc-runtime", "glibc")
+            ]
+
+        inputs = list(map(Spec, requests))
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), spack.config.CONFIG.override(
+            "concretizer:concretization_cache:enable", False
+        ):
+            context = spack.context.default()
+            expected = asp.Solver(context=context).solve(inputs).specs
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                actual = spack.solver.create_solver(context=context).solve(inputs).specs
+        self.assert_variant_parity(expected, actual)
+        self.assertCountEqual(compiler_edges(expected), compiler_edges(actual))
+        return actual
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_compiler_unmixing(self):
+        externals = live.host_toolchain(spack.repo.PATH)
+        clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
+        gcc = [s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("fortran")]
+        if not clang or not gcc:
+            self.skipTest("requires Clang and GNU Fortran")
+        with spack.config.CONFIG.override("concretizer:duplicates:strategy", "none"):
+            for policy in (False, [], ["diffutils"]):
+                with self.subTest(policy=policy), spack.config.CONFIG.override(
+                    "concretizer:compiler_mixing", policy
+                ):
+                    m4, zlib = self.assert_compiler_parity([f"m4 %llvm@={min(clang)}", "zlib-ng"])
+                    self.assertEqual(m4["libsigsegv"]["c"].dag_hash(), zlib["c"].dag_hash())
+            with spack.config.CONFIG.override("concretizer:compiler_mixing", False):
+                (root,) = self.assert_compiler_parity(
+                    [f"openblas %c=llvm@={min(clang)} %fortran=gcc@={max(gcc)}"]
+                )
+                self.assertEqual(root["c"].name, "llvm")
+                self.assertEqual(root["fortran"].name, "gcc")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_compiler_policy_guards(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), spack.config.CONFIG.override(
+            "concretizer:compiler_mixing", ["libsigsegv"]
+        ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            inputs = [Spec("m4")]
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                artifact = solver.solve(inputs).specs[0]
+            external = spack.externals.external_spec(
+                {"spec": "libsigsegv@2.16", "prefix": spack.paths.prefix}, repo=spack.repo.PATH
+            )
+            with patch.object(
+                encoding, "maxsat", side_effect=AssertionError("search")
+            ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                solver.solve_with_stats([Spec("m4 %%gcc")])
+                solver.solve_with_stats([artifact])
+                for spec in (artifact, external):
+                    with patch.object(solver.selector, "reusable_specs", return_value=[spec]):
+                        solver.solve_with_stats(inputs)
+                self.assertEqual(fallback.call_count, 4)
+            with patch.object(asp.Solver, "solve_in_rounds", return_value=iter(())) as fallback:
+                self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
+                fallback.assert_called_once()
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_compilers(self):
         externals = live.host_toolchain(spack.repo.PATH)

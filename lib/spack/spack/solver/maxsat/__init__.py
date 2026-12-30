@@ -105,7 +105,6 @@ class Solver(asp.Solver):
             or config.get("concretizer:duplicates:strategy") not in ("none", "minimal")
             or config.get("concretizer:splice:automatic")
             or config.get("concretizer:splice:explicit")
-            or not config.get("concretizer:compiler_mixing", True)
             or config.get("concretizer:os_compatible")
             or config.get("concretizer:externals:completion") != "default_variants"
             or config.get("develop")
