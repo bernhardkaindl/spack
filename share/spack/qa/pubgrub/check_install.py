@@ -11,6 +11,7 @@ import os
 import runpy
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,8 +34,10 @@ graph = runpy.run_path(str(Path(__file__).with_name("baseline.py")))["graph"]
 
 class InstallParity(unittest.TestCase):
     def test_locked_fake_install_and_reuse(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+        with ExitStack() as stack:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(dir=Path.cwd()))
             base = Path(directory)
+            config = spack.config.CONFIG
             settings = {
                 "bootstrap": {"sources:": []},
                 "config": {
@@ -53,28 +56,48 @@ class InstallParity(unittest.TestCase):
                 },
             }
             scope = spack.config.InternalConfigScope("install-qa", settings)
-            with spack.config.CONFIG.override(scope), spack.modules.disable_modules(), patch.dict(
-                os.environ, TMPDIR=directory
-            ), patch.object(tempfile, "tempdir", directory):
-                self.assertIsNone(active_environment())
-                for repo in spack.repo.RepoDescriptors.from_config(spack.config.CONFIG).values():
-                    if isinstance(repo, spack.repo.RemoteRepoDescriptor):
-                        self.assertTrue(repo.fetched(), "requires cached repositories")
-                with spack.store.use_store(base / "preflight"):
-                    self.assertEqual(compat.clingo().__version__, "5.5.0")
-                    self.assertTrue(
-                        spack.compilers.config.all_compilers(
-                            spack.config.CONFIG, repo=spack.repo.PATH, init_config=False
-                        ),
-                        "requires configured compilers",
-                    )
-                expected = self.exercise(base, "clingo")
-                with patch.object(
-                    asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
-                ), patch.object(
-                    asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
-                ):
-                    self.assertEqual(self.exercise(base, "maxsat"), expected)
+            stack.enter_context(config.override(scope))
+            stack.enter_context(spack.modules.disable_modules())
+            stack.enter_context(patch.dict(os.environ, TMPDIR=directory))
+            stack.enter_context(patch.object(tempfile, "tempdir", directory))
+            self.assertIsNone(active_environment())
+            self.assertFalse(config.get("bootstrap:sources"))
+            for repo in spack.repo.RepoDescriptors.from_config(config).values():
+                if isinstance(repo, spack.repo.RemoteRepoDescriptor):
+                    self.assertTrue(repo.fetched(), "requires cached repositories")
+            with spack.store.use_store(base / "preflight"):
+                self.assertEqual(compat.clingo().__version__, "5.5.0")
+                self.assertTrue(
+                    spack.compilers.config.all_compilers(
+                        config, repo=spack.repo.PATH, init_config=False
+                    ),
+                    "requires configured compilers",
+                )
+
+            # Keep cached recipes available to installer children after redirecting data.
+            builtin = spack.repo.PATH.get_repo("builtin")
+            private = spack.config.InternalConfigScope(
+                "install-files",
+                {
+                    "repos:": {"builtin": builtin.root},
+                    "bootstrap": {"enable": False},
+                    "config": {
+                        "locations": {
+                            "state:": [str(base / "state")],
+                            "data:": [str(base / "data")],
+                        }
+                    },
+                },
+            )
+            stack.enter_context(config.override(private))
+            self.assertEqual(config.get("repos"), {"builtin": builtin.root})
+            # `install` creates a reports directory even without a reporter.
+            self.assertIn(base, Path(spack.config.reports_path()).resolve().parents)
+            expected = self.exercise(base, "clingo")
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ), patch.object(asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")):
+                self.assertEqual(self.exercise(base, "maxsat"), expected)
 
     def exercise(self, base, backend):
         tree = base / backend
@@ -99,6 +122,8 @@ class InstallParity(unittest.TestCase):
 
             # Reopen the DB rather than testing in-memory objects from the installer.
             with spack.store.use_store(tree) as store:
+                found = SpackCommand("find")("--format", "{hash}")
+                self.assertCountEqual(found.split(), expected)
                 self.assertEqual({s.dag_hash() for s in store.db.query_local()}, set(expected))
                 (installed,) = store.db.query_local(explicit=True)
                 self.assertEqual(installed.dag_hash(), root.dag_hash())
@@ -133,6 +158,10 @@ class InstallParity(unittest.TestCase):
                 self.assertFalse(plan.nodes)
             else:
                 self.assertEqual(set(plan.nodes), set(expected))
+                self.assertEqual(
+                    plan.parent_to_child,
+                    {h: {edge[0] for edge in node["edges"]} for h, node in expected.items()},
+                )
                 self.assertEqual(graph(installer.roots), expected)
                 for node in plan.nodes.values():
                     self.assertTrue(node.concrete)
