@@ -172,3 +172,33 @@ Eight live checks passed in 87.694 s and 11 offline core checks passed
 in 5.20 s. Targeted Ruff, formatting, whitespace and mypy checks passed.
 Propagating, partial, repeated-root, non-host artifact and spliced cases
 remain on clingo; see [compiler scope](lib/spack/docs/solver/maxsat-compiler-preferences.md).
+
+### Explicit splices across partial rounds
+
+Previously every partial request with an explicit splice retried clingo
+before search. With two m4 versions, clingo built the first against
+libsigsegv 2.16, deployed 2.15 and reused 2.15 for the second build.
+The ordinary native control used 2.16 twice. Now the next native round
+consumes the previous validated deployment. The factory recorder also
+tracks that offered inventory instead of pre-splice candidates.
+
+The first test assumed the second root would not be marked spliced. It
+failed for intransitive replacement. Both solvers in fact mark it spliced
+again and produce the same deployment and build hashes. The corrected
+test compares both complete graphs and confirms the second **build**
+already used the replacement. A foreign-platform replacement caused
+the expected atomic retry without staged results or statistics.
+
+Four rollback, propagation and split checks passed, plus three live
+splice/reuse checks (both splice modes). All 14 targeted offline core
+tests passed. Fixed a long assertion; targeted Ruff, formatting, mypy
+and whitespace checks passed. The editor signature check timed out;
+the existing inventory callers were checked in source and by execution.
+
+One fresh pair each, `--factory --duplicates minimal --unify when_possible`.
+Both rounds matched ordered inputs, graphs, variants and reuse, no retry:
+
+| Case | Process elapsed | API elapsed | Process tree CPU | Round 2 reuse |
+| --- | ---: | ---: | ---: | ---: |
+| `rounds-variants` | 35.745 / 1.864 | 34.703 / 1.127 | 31.206 / 1.847 | 3 of 5 |
+| `rounds-split` | 35.452 / 4.085 | 34.531 / 3.195 | 33.601 / 3.422 | 8 of 60 |

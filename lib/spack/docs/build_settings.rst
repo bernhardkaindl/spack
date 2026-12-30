@@ -119,8 +119,10 @@ The native backend uses Spack's selected externals, including the configured
 completion mode. On Linux, as with clingo, reuse depends on libc compatibility
 rather than a directional ``os_compatible`` mapping. Multiple distinct
 host libc candidates still require clingo. Explicit splices use the same
-post-solve hash lookup and replacement logic as clingo for unified or
-independent solves. Partial rounds with explicit splices use clingo.
+post-solve hash lookup and replacement logic as clingo. In partial solves
+the next round can reuse the deployed graph, not the original dependencies
+that were replaced. If the deployment cannot be represented in the next
+round, Spack retries the entire request with clingo.
 
 A positive ``timeout`` with
 ``error_on_timeout: true`` limits each native search, including its

@@ -3232,6 +3232,9 @@ the single-libc model still defers to clingo.
 Explicit replacement runs through Spack's own post-solve splice pass.
 Accept a changed root only when its original build graph is preserved.
 Test both replacement modes, serialization of build provenance and
-diagnostics for a missing replacement hash. Automatic splicing still
-changes feasibility and costs; partial rounds still need to propagate
-the post-splice rather than pre-splice inventory. Both use clingo.
+diagnostics for a missing replacement hash. Automatic splicing changes
+feasibility and costs and still uses clingo. P3.32 extends explicit
+replacement to partial rounds: reuse the post-splice graph only after
+validation, retaining the original build graph for provenance. Check
+both graphs, since an intransitive replacement may splice a second
+root even if its build already selected the replacement library.

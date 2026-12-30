@@ -2177,6 +2177,85 @@ class BuiltinRecipes(unittest.TestCase):
                     spack.concretize.concretize_one(roots[0])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_partial_splices(self):
+        qa = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))
+        config = spack.config.CONFIG
+        inputs = [Spec("m4@1.4.20+sigsegv"), Spec("m4@1.4.21+sigsegv")]
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            directory
+        ) as store, config.override("concretizer:reuse", False), config.override(
+            "concretizer:unify", "when_possible"
+        ), config.override("concretizer:concretization_cache:enable", False):
+            context = spack.context.default()
+            replacement = spack.externals.external_spec(
+                {"spec": "libsigsegv@2.15", "prefix": "/opt/replacement"}, repo=context.repo
+            )
+            store.db.add(replacement)
+            for transitive in (True, False):
+                splice = {
+                    "target": "libsigsegv",
+                    "replacement": f"/{replacement.dag_hash()}",
+                    "transitive": transitive,
+                }
+                with self.subTest(transitive=transitive), config.override(
+                    "concretizer:splice:explicit", [splice]
+                ), config.override("concretizer:solver", "maxsat"):
+                    expected = list(asp.Solver(context=context).solve_in_rounds(inputs))
+                    solver = spack.solver.create_solver(context=context)
+                    driver = qa["TrialDriver"]()
+                    driver.attach(solver)
+                    with patch.object(
+                        asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+                    ):
+                        actual = list(solver.solve_in_rounds(inputs))
+                    first, second = (r.specs[0] for r in actual)
+                    self.assertTrue(first.spliced)
+                    # Intransitive replacement can mark the second root spliced again.
+                    # Check the library chosen *before* that replacement.
+                    self.assertEqual(
+                        second.build_spec["libsigsegv"].dag_hash(), replacement.dag_hash()
+                    )
+                    self.assertEqual(second["libsigsegv"].dag_hash(), replacement.dag_hash())
+                    offered = driver.native_steps[1]["eligible_hashes"]
+                    self.assertIn(first.dag_hash(), offered)
+                    self.assertNotIn(first.build_spec.dag_hash(), offered)
+                    self.assertNotIn(first.build_spec["libsigsegv"].dag_hash(), offered)
+                    self.assertEqual(len(expected), len(actual))
+                    for ref, result in zip(expected, actual):
+                        self.assertEqual(list(ref.specs_by_input), list(result.specs_by_input))
+                        self.assertEqual(qa["graph"](ref.specs), qa["graph"](result.specs))
+                        self.assertEqual(ref.specs[0].spliced, result.specs[0].spliced)
+                        self.assertEqual(
+                            qa["graph"]([ref.specs[0].build_spec]),
+                            qa["graph"]([result.specs[0].build_spec]),
+                        )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_partial_splice_retry(self):
+        config = spack.config.CONFIG
+        inputs = [Spec("m4@1.4.20+sigsegv"), Spec("m4@1.4.21+sigsegv")]
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            directory
+        ) as store, config.override("concretizer:reuse", False), config.override(
+            "concretizer:solver", "maxsat"
+        ):
+            context = spack.context.default()
+            replacement = spack.externals.external_spec(
+                {"spec": "libsigsegv@2.15 platform=darwin", "prefix": "/opt/replacement"},
+                repo=context.repo,
+            )
+            store.db.add(replacement)
+            splice = {"target": "libsigsegv", "replacement": f"/{replacement.dag_hash()}"}
+            with config.override("concretizer:splice:explicit", [splice]), patch.object(
+                asp.Solver, "solve_in_rounds", return_value=iter(["clingo"])
+            ) as fallback, contextlib.redirect_stdout(io.StringIO()) as output:
+                solver = spack.solver.create_solver(context=context)
+                self.assertEqual(list(solver.solve_in_rounds(inputs, stats=True)), ["clingo"])
+                self.assertIn("previous round outside the target domain", solver.fallback_reason)
+                self.assertIs(fallback.call_args.args[0], inputs)
+                self.assertNotIn("MaxSAT statistics:", output.getvalue())
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_configured_externals(self):
         config = spack.config.CONFIG
         entries = [{"spec": f"m4@{v}", "prefix": f"/opt/m4-{v}"} for v in ("1.4.18", "1.4.19")]

@@ -105,8 +105,11 @@ class TrialDriver(asp.PyclingoDriver):
             self.eligible = eligible_hashes(selected)
             return selected
 
-        def run_and_record(specs, *args, **kwargs):
-            model = run_round(specs, *args, **kwargs)
+        def run_and_record(specs, cache, *args, **kwargs):
+            if cache.previous_round:
+                nodes = spack.traverse.traverse_nodes(cache.previous_round)
+                self.eligible.update(eligible_hashes(nodes))
+            model = run_round(specs, cache, *args, **kwargs)
             if model["status"] == "sat":
                 self.native_steps.append(
                     dict(
@@ -119,9 +122,6 @@ class TrialDriver(asp.PyclingoDriver):
                         ipc_bytes=model["ipc_bytes"],
                     )
                 )
-                if len(model["solved"]) < len(specs):
-                    nodes = spack.traverse.traverse_nodes(model["specs"])
-                    self.eligible.update(eligible_hashes(nodes))
             return model
 
         solver.selector.reusable_specs = select_and_record

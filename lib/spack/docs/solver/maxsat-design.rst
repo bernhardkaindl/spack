@@ -153,6 +153,14 @@ including which requests remain unsolved. It buffers the rounds until all
 inputs are covered, so a late failure can retry the entire request with
 clingo without publishing two different answers for an input.
 
+Explicit splices run during result construction. Offer the **validated**
+roots to the next round, including any replacement dependencies, never
+the worker's pre-splice graph. Keep the original build graph attached
+for provenance, not as an extra source of reuse candidates. This exception
+for spliced parents applies only to previous results of this call. If a
+deployment lies outside the next round's architecture domain, abandon
+the staged plan. Automatic splicing still requires clingo.
+
 For direct compiler constraints, check selected inputs against active
 language edges. Forbid the combination of a solved input, a fresh build
 and an incompatible compiler version. The same cut must allow skipping

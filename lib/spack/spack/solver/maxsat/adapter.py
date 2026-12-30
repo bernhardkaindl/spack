@@ -401,7 +401,7 @@ class DomainChanged(Exception):
 
 
 class RecipeCache:
-    """Root-independent facts for one request with fixed config, repo and providers."""
+    """Shared state for one request with fixed config, repo and providers."""
 
     def __init__(self, *, context=None, tests=False):
         self.context = spack.context.default() if context is None else context
@@ -411,6 +411,7 @@ class RecipeCache:
         self.variant_preferences = set()
         self.externals = {}
         self.selector = None
+        self.previous_round: List[Spec] = []
         self.nonbuildable = set()
         self.package_rules = {}
         self.default_rules = None
@@ -1756,7 +1757,7 @@ class Metadata:
         selector = self.cache.selector
         self.add_inventory(selector.reusable_specs(self.roots, policy=self.recipes.policy))
 
-    def add_inventory(self, specs):
+    def add_inventory(self, specs, *, from_round=False):
         seen = {s.dag_hash() for group in self.inventory.values() for s in group}
         arch = spack.spec.ArchSpec.default_arch()
         # On Linux clingo uses libc_compatibility.lp instead of os_compatibility.lp.
@@ -1786,9 +1787,11 @@ class Metadata:
             if (
                 spec.architecture.platform != arch.platform
                 or (check_os and spec.architecture.os != arch.os)
-                or spec.spliced
+                or (spec.spliced and not from_round)
                 or spec.architecture.target not in self.recipes.target_rank
             ):
+                if from_round:
+                    raise Unsupported(f"previous round outside the target domain: {spec}")
                 continue
             self.inventory.setdefault(spec.fullname, []).append(spec)
 
@@ -3714,6 +3717,10 @@ def solve_round(
             metadata.recipes.sparse = sparse
         if inventory is not None:
             metadata.inventory = inventory
+            if native and cache.previous_round:
+                metadata.add_inventory(
+                    spack.traverse.traverse_nodes(cache.previous_round), from_round=True
+                )
         if retained:
             if metadata.requires_fresh_builds:
                 raise Unsupported("compiler policy with retained concrete roots")
@@ -3864,8 +3871,6 @@ def solve_round(
                 result["solved"] = [
                     i for i in range(len(roots)) if result["selected"][f"@input:{i}"] == 0
                 ]
-                if native and len(result["solved"]) < len(roots):
-                    metadata.add_inventory(spack.traverse.traverse_nodes(specs))
             if native:
                 return {
                     "status": "sat",

@@ -271,9 +271,6 @@ class Solver(asp.Solver):
             return
         tests = _test_selector(tests)
         reason = "ASP program requested" if out is not None else self._unsupported(specs)
-        if not reason and self.context.config.get("concretizer:splice:explicit"):
-            # The inventory passed to the next round must contain the spliced DAG.
-            reason = "concretizer:splice:explicit in partial rounds"
         if not reason:
             remaining = list(specs)
             inventory: Dict[str, List[Spec]] = {}
@@ -297,6 +294,8 @@ class Solver(asp.Solver):
                 if result is None:
                     reason = "partial result did not match the selected inputs"
                     break
+                # Only the validated deployment, not its pre-splice build, is reusable.
+                cache.previous_round = result.specs
                 rounds.append((result, timer, _metrics(model)))
                 remaining = [s for s, _ in result.unsolved_specs]
             else:
