@@ -4,10 +4,12 @@
 
 """Check the release-built PubGrub experiment against exhaustive finite-domain search."""
 
+import io
 import itertools
 import json
 import subprocess
 import unittest
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Set
 from unittest.mock import patch
 
@@ -15,6 +17,126 @@ from spack.solver.maxsat import encoding
 from spack.solver.maxsat.encoding import BINARY, bounded, guard, minimize, solve
 
 Packages = Dict[str, List[dict]]
+
+
+class TestMaxSATReplies(unittest.TestCase):
+    packages = {
+        "root": [{"id": 0, "requires": [("app", [2, 4]), ("app", [2])]}],
+        "app": [{"id": 4}, {"id": 2, "requires": [("dep", [0])]}],
+        "dep": [{"id": 0}],
+        "unused": [{"id": 0}],
+    }
+    prices = [{("app", 2): 1}, {}]
+
+    def replay(self, reply, **kwargs):
+        if not isinstance(reply, bytes):
+            reply = json.dumps(reply).encode() + b"\n"
+        worker = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(reply))
+        return encoding.maxsat(self.packages, self.prices, worker=worker, **kwargs)
+
+    def test_protocol_one_cold_and_stream(self):
+        with encoding.maxsat_worker() as worker:
+            for limit, status in ((1, "optimal"), (0, "unsat")):
+                cold = encoding.maxsat(self.packages, self.prices, first_limit=limit)
+                warm = encoding.maxsat(
+                    self.packages, self.prices, first_limit=limit, worker=worker
+                )
+                self.assertEqual((cold["protocol"], cold["status"]), (1, status))
+                for key in ("protocol", "status", "selected", "cost", "reason", "lower"):
+                    self.assertEqual(cold.get(key), warm.get(key))
+            self.assertEqual(warm["reason"], "cap")
+            graph = {"root": [{"id": 0, "requires": [("missing", [])]}], "missing": []}
+            for mode in (None, worker):
+                reply = encoding.maxsat(graph, [{}], worker=mode)
+                self.assertEqual((reply["status"], reply["reason"]), ("unsat", "hard"))
+
+    def test_invalid_frame(self):
+        for frame in (
+            b"",
+            b"null\n",
+            b"{\n",
+            b"\xff\n",
+            b"[" * 10000 + b"]" * 10000 + b"\n",
+            b'{"protocol":' + b"1" * 10000 + b"}\n",
+        ):
+            with self.subTest(frame=frame[:20]), self.assertRaises(subprocess.SubprocessError):
+                self.replay(frame)
+
+    def test_bad_verdict_or_statistics(self):
+        valid = encoding.maxsat(self.packages, self.prices)
+        self.assertEqual(self.replay(valid)["cost"], (1, 0))
+        for field in ("status", "selected", "cost", "levels", "encode_s", "peak_rss_kib"):
+            with self.subTest(missing=field), self.assertRaises(subprocess.SubprocessError):
+                self.replay({k: v for k, v in valid.items() if k != field})
+        level = valid["levels"][0]
+        for changes in (
+            {"protocol": True},
+            {"protocol": 1.0},
+            {"status": "unknown"},
+            {"reason": "hard"},
+            {"error": "failed"},
+            {"cost": [True, 0]},
+            {"cost": [0, 0]},
+            {"cost": [1]},
+            {"cost": None},
+            {"levels": []},
+            {"levels": [level, False]},
+            {"levels": [level, dict(level, seconds="bad")]},
+            {"levels": [level, dict(level, retained=-1)]},
+            {"levels": [level, dict(level, calls=False)]},
+            {"sat_calls": 0},
+            {"cores": 0},
+            {"optimize_s": float("inf")},
+            {"encode_s": float("nan")},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(subprocess.SubprocessError):
+                self.replay({**valid, **changes})
+        with self.assertRaises(subprocess.SubprocessError):
+            self.replay(valid, first_limit=0)
+        duplicate = json.dumps(valid).replace('"app": 2', '"app": 4, "app": 2')
+        with self.assertRaises(subprocess.SubprocessError):
+            self.replay(duplicate.encode() + b"\n")
+
+    def test_invalid_assignment(self):
+        valid = encoding.maxsat(self.packages, self.prices)
+        chosen = valid["selected"]
+        for selected in (
+            [],
+            {"root": 0},
+            {"app": 2, "dep": 0},
+            {"root": 0, "app": 2},
+            {"root": 0, "app": 4},
+            dict(chosen, root=False),
+            dict(chosen, dep=-1),
+            dict(chosen, dep=1),
+            dict(chosen, dep=[]),
+            dict(chosen, app=2.0),
+            dict(chosen, unknown=0),
+            dict(chosen, unused=0),
+        ):
+            with self.subTest(selected=selected), self.assertRaises(subprocess.SubprocessError):
+                price = int(isinstance(selected, dict) and selected.get("app") == 2)
+                self.replay(dict(valid, selected=selected, cost=[price, 0]))
+        roles = {"dep": ("root-price", "dep-price", ["root"])}
+        with self.assertRaises(subprocess.SubprocessError):
+            self.replay(valid, price_roles=roles)
+
+    def test_inconsistent_unsat(self):
+        reply = encoding.maxsat(self.packages, self.prices, first_limit=0)
+        for changes in (
+            {"reason": None},
+            {"reason": "hard"},
+            {"lower": True},
+            {"lower": 0},
+            {"selected": {}},
+            {"cost": [1, 0]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(subprocess.SubprocessError):
+                self.replay({**reply, **changes}, first_limit=0)
+        with self.assertRaises(subprocess.SubprocessError):
+            self.replay(reply)
+        with self.assertRaises(subprocess.SubprocessError):
+            self.replay({"protocol": 1, "status": "unsat", "reason": "hard"})
 
 
 def solutions(packages):
