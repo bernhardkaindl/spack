@@ -545,12 +545,7 @@ class BuiltinRecipes(unittest.TestCase):
                         self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
                     fallback.assert_called_once()
                     self.assertEqual(fallback.call_args.args[0], inputs)
-                    if policy and policy[0] == "packages:mpi:prefer":
-                        self.assertEqual(
-                            solver.fallback_reason, "unsupported virtual policy for mpi"
-                        )
-                    else:
-                        self.assertIn("virtual root", solver.fallback_reason)
+                    self.assertIn("virtual root", solver.fallback_reason)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_virtual_root_retry(self):
@@ -1055,23 +1050,118 @@ class BuiltinRecipes(unittest.TestCase):
                 self.check_native_preferences("m4", settings)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_provider_preferences(self):
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        config = spack.config.CONFIG
+        for request, virtual, provider in (
+            ("libpng", "zlib-api", "zlib"),
+            ("libpng", "zlib-api", "zlib-ng"),
+            ("hdf5+mpi", "mpi", "mpich"),
+            ("hdf5", "mpi", "openmpi"),
+        ):
+            with self.subTest(request=request, provider=provider), config.override(
+                "concretizer:reuse", False
+            ), config.override("concretizer:unify", True), config.override(
+                "concretizer:concretization_cache:enable", False
+            ), config.override(f"packages:{virtual}:prefer", [provider]):
+                context = spack.context.default()
+                with config.override("concretizer:solver", "clingo"):
+                    expected = spack.solver.create_solver(context=context).solve([Spec(request)])
+                inputs = [Spec(request)]
+                with config.override("concretizer:solver", "maxsat"), patch.object(
+                    asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                ):
+                    solver = spack.solver.create_solver(context=context)
+                    actual = solver.solve(inputs)
+                self.assertIsNone(solver.fallback_reason)
+                root = actual.specs_by_input[inputs[0]]
+                self.assertEqual(root[virtual].name, provider)
+                self.assertEqual(root.dag_hash(), expected.specs[0].dag_hash())
+                self.assertEqual(graph(actual.specs), graph(expected.specs))
+                self.assert_variant_parity(expected.specs, actual.specs)
+                self.assertEqual(inputs, [Spec(request)])
+
+                # A selector may still offer an environment artifact with reuse disabled.
+                if provider == "zlib":
+                    offered = solver.selector.reusable_specs
+                    with patch.object(
+                        solver.selector,
+                        "reusable_specs",
+                        side_effect=lambda *a, **kw: [*offered(*a, **kw), root],
+                    ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                        self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                        self.assertIs(fallback.call_args.args[0], inputs)
+                        self.assertIn("reuse", solver.fallback_reason)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_provider_preference_retry(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("packages:zlib-api:prefer", ["zlib"]):
+            for roots, path, value in (
+                (["libpng", "zlib-ng"], "concretizer:unify", True),
+                (["libpng"], "concretizer:unify", False),
+                (["libpng"], "concretizer:reuse", True),
+                (["m4"], "concretizer:unify", True),
+                (["libpng ^zlib-ng"], "concretizer:unify", True),
+                (["libpng"], "packages:zlib:prefer", ["@9"]),
+                (["libpng"], "packages:zlib-api:require", ["zlib-ng"]),
+                (["libpng"], "packages:all:providers:zlib-api", ["zlib", "zlib"]),
+                (["libpng"], "packages:zlib:externals", [{"spec": "zlib@1.3", "prefix": "/z"}]),
+                (["libpng"], "packages:zlib:buildable", False),
+            ):
+                with self.subTest(roots=roots, path=path), config.override(
+                    path, value
+                ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                    solver = spack.solver.create_solver(context=spack.context.default())
+                    inputs = list(map(Spec, roots))
+                    self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
+                    fallback.assert_called_once()
+                    self.assertIs(fallback.call_args.args[0], inputs)
+                    self.assertEqual(inputs, list(map(Spec, roots)))
+                    self.assertTrue(solver.fallback_reason)
+                    if path == "packages:zlib:buildable":
+                        self.assertIn("nonzero virtual preference", solver.fallback_reason)
+            inputs = [Spec("libpng")]
+            with patch.object(asp.Solver, "solve_in_rounds", return_value=iter([])) as fallback:
+                solver = spack.solver.create_solver(context=spack.context.default())
+                self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
+                self.assertIs(fallback.call_args.args[0], inputs)
+            # A preference is not a pin: the unrestricted retry can use zlib-ng.
+            with config.override("packages:zlib:buildable", False), config.override(
+                "concretizer:concretization_cache:enable", False
+            ):
+                solver = spack.solver.create_solver(context=spack.context.default())
+                (root,) = solver.solve(inputs).specs
+                self.assertIn("nonzero virtual preference", solver.fallback_reason)
+                self.assertEqual(root["zlib-api"].name, "zlib-ng")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_preference_fallback(self):
         for path, value in (
             ("m4:version", ["999"]),
             ("m4:prefer", ["%gcc"]),
             ("hdf5:prefer", ["+subfiling"]),
-            ("mpi:prefer", ["mpich"]),
+            ("mpi:prefer", ["mpich", "openmpi"]),
+            ("mpi:prefer", ["mpich@4:"]),
+            ("mpi:prefer", [{"spec": "mpich", "when": "@3:"}]),
+            ("c:prefer", ["gcc"]),
             ("mpi:variants", "~sigsegv"),
             ("m4:variants", "sigsegv=invalid"),
         ):
             with self.subTest(path=path), spack.config.CONFIG.override(
                 "concretizer:solver", "maxsat"
+            ), spack.config.CONFIG.override(
+                "concretizer:reuse", False
             ), spack.config.CONFIG.override(f"packages:{path}", value), patch.object(
                 asp.Solver, "solve_with_stats"
             ) as fallback:
                 solver = spack.solver.create_solver(context=spack.context.default())
-                solver.solve_with_stats([Spec("m4")])
+                inputs = [Spec("hdf5+mpi" if path.startswith("mpi:") else "m4")]
+                solver.solve_with_stats(inputs)
                 fallback.assert_called_once()
+                self.assertIs(fallback.call_args.args[0], inputs)
 
     def test_native_variant_metadata(self):
         with spack.config.CONFIG.override(

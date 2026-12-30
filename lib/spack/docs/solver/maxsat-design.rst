@@ -87,7 +87,12 @@ with X is ``one_of: [X, "@:"]``. The adapter generates Boolean alternatives,
 rejects violating candidates including artifacts and rechecks the closure.
 An unconditional named provider can replace a default virtual provider.
 MPI provider alternatives use the existing provider choices and their
-configured order. Unsupported policies go to clingo.
+configured order. For a supported soft preference on MPI or zlib-api,
+the virtual choice links to candidates from both providers. Charge the
+nonpreferred choice once at requirement priority. Require a zero-cost
+witness with a common virtual version and no competing requirements;
+otherwise retry with clingo. See ``maxsat-package-preferences.md`` for
+the restrictions on consumers, configuration and reuse.
 
 Lexicographic optimization
 --------------------------

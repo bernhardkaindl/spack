@@ -85,8 +85,13 @@ supports ordered release ranges and package variant defaults. Complex
 conditions, ambiguous defaults and Git preferences use clingo. For ordinary
 virtual dependencies it can require a single named provider, such as
 ``zlib-api: {require: zlib}``. MPI also supports an ordered list of
-provider alternatives. Compiler virtual policies, conditional provider
-requirements and automatic splicing still use clingo.
+provider alternatives. For a single fresh unified consumer, a plain
+``prefer`` on a direct ``zlib-api`` or ``mpi`` dependency can select
+the preferred provider. For example, ``zlib-api: {prefer: [zlib]}``
+can select zlib for libpng. If zlib cannot be used, Spack retries
+with clingo rather than treating the preference as a requirement.
+Compiler virtual policies, conditional provider requirements and
+automatic splicing still use clingo.
 
 Test dependencies can be enabled for all packages or for selected packages.
 The selection applies to the package declaring the dependency. Root variant

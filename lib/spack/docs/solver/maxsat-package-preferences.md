@@ -34,6 +34,32 @@ choose another release to avoid the `prefer` penalty.
   Active groups outrank the release and variant defaults. A matching member
   imposes its variant values; its `when` clause merely activates the group.
 
+For a fresh, unified request with one ordinary root, MaxSAT also handles a
+single plain provider preference on a direct `zlib-api` or `mpi` link or
+run dependency:
+
+```yaml
+packages:
+  zlib-api:
+    prefer: [zlib]
+```
+
+For example, `libpng` can select `zlib` instead of `zlib-ng`. Similarly,
+`mpi: {prefer: [mpich]}` can select MPICH for `hdf5+mpi`. Both providers
+in the supported pair (`zlib-ng` and `zlib`, or `openmpi` and `mpich`)
+remain candidates. The shared virtual pays one requirement penalty for
+any other choice, **not** a hard constraint or a per-consumer penalty.
+Only a zero-penalty selection with a common virtual version, unambiguous
+provider and default root choices is accepted. Other MPI providers are
+outside this bounded search and cannot improve a zero requirement cost.
+
+If the preference cannot be met, Spack retries the original request with
+clingo, which may choose another provider. The same applies to virtual
+roots with preferences, additional or conditional rules, compiler virtuals,
+non-host reuse candidates (including externals even with `reuse: false`),
+partial rounds and explicit dependency constraints. This path requires
+`unify: true`, `reuse: false`, and the usual pair of configured providers.
+
 The native path handles node-local Boolean and version preference rules.
 Strong preferences on variants whose definitions require other variants
 or dependencies, unmodeled virtual preferences, sticky or ambiguous variant

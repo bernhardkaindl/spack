@@ -125,3 +125,28 @@ schedule, stored graphs, CLI `find` hashes, reinstall pruning and reuse
 of m4 and libsigsegv. Both clingo solve paths were forbidden during
 the MaxSAT run. Ruff and formatting passed. This verifies the new
 installer in fake mode, not building or running installed software.
+
+### Rechecking the stricter cause gate at `3ff9c6118d7b`
+
+One fresh pair per row with the new explicit-input checks. No fallback.
+The two conflict verdicts identified both requests and every required
+edge. The compatible control still matched all 101 ordered inputs, 395
+nodes, 3,102 edges and 1,876 variant values.
+
+| Case | Process elapsed | API elapsed | Process tree CPU |
+| --- | ---: | ---: | ---: |
+| Serial HDF5 100 | 47.547 / 2.397 | 46.466 / 1.630 | 46.551 / 2.347 |
+| Jupyter conflict 101 | 46.775 / 2.254 | 45.878 / 1.618 | 45.788 / 2.240 |
+| Jupyter control 101 | 43.101 / 23.128 | 42.169 / 22.466 | 42.458 / 22.907 |
+
+### Virtual dependency preferences
+
+Integrated `solver/p332-provider-policy` through `4f12f97a3734`. See
+the [branch log](dev-log-p332-provider-policy.md) for the initial retries
+and soft-cost model. Nine combined live tests passed (99.598 s), including
+exact clingo graph parity with fallback forbidden for zlib, zlib-ng,
+MPICH and Open MPI, the real blocked-zlib retry, virtual-root guards,
+partial rounds and mandatory conflicts. All 16 mock adapter tests passed.
+Ruff and adapter mypy passed. Only a single fresh consumer with an
+unambiguous, zero-penalty provider qualifies; a failed preference is
+not evidence of UNSAT.
