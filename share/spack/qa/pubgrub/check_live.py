@@ -368,7 +368,7 @@ class BuiltinRecipes(unittest.TestCase):
             inputs = [Spec("m4")]
             solver.solve_with_stats(inputs, tests=True)
             self.assertTrue(fallback.call_args.kwargs["tests"])
-            with spack.config.CONFIG.override("packages:m4:variants", "~sigsegv"):
+            with spack.config.CONFIG.override("packages:mpi:variants", "~sigsegv"):
                 solver.solve_with_stats(inputs)
             with spack.config.CONFIG.override(
                 "concretizer:timeout", 1
