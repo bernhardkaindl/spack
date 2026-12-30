@@ -2357,24 +2357,40 @@ class Metadata:
             or len(self.roots) < 2
         ):
             return None
-        targets: Dict[str, list] = {}
-        for root in self.roots:
-            if root.variants or root.versions != spack.version.any_version:
-                targets.setdefault(root.name, []).append(root)
-        if not targets:
-            return None
         # Historical parents may not have the current recipe's edges.
         historical = {s.name for s in spack.traverse.traverse_nodes(reusable)}
         special = {"gcc", "llvm", "gcc-runtime", "glibc"}
         pending = deque((root, ()) for root in self.roots)
+        incoming: Dict[str, list] = {}
         seen = set()
         # This budget limits proof discovery only. Exhaustion resumes normal search.
         while pending and len(seen) < 512:
             parent, path = pending.popleft()
-            if parent in seen or parent.name in historical or parent.name in special:
+            if parent in seen or parent.name in special:
                 continue
             seen.add(parent)
             if not self.repo.exists(parent.fullname) or self.repo.is_virtual_safe(parent.fullname):
+                continue
+
+            # Roots and their mandatory link/run closures share a single slot per
+            # real package. Keep both paths: neither endpoint need itself be a root.
+            if parent.variants or parent.versions != spack.version.any_version:
+                requirements = incoming.setdefault(parent.name, [])
+                for other, previous in requirements:
+                    reason = self.root_mismatch(other, parent)
+                    if not reason:
+                        continue
+                    lines = [f"Cannot unify '{other}' and '{parent}': {reason}."]
+                    for endpoint, chain in ((other, previous), (parent, path)):
+                        root = chain[0][0] if chain else endpoint
+                        lines.append(f"  '{root}' was requested explicitly.")
+                        for source, guard, target in chain:
+                            condition = f" when {guard}" if str(guard) else ""
+                            lines.append(f"  '{source}' requires '{target}'{condition}.")
+                    return "\n".join(lines)
+                requirements.append((parent, path))
+
+            if parent.name in historical or len(path) == 3:
                 continue
             pkg = self.repo.get_pkg_class(parent.fullname)
             for when, deps in pkg.dependencies.items():
@@ -2382,22 +2398,8 @@ class Metadata:
                     continue
                 for dep in deps.values():
                     required = dep.spec
-                    if not dep.depflag & (dt.LINK | dt.RUN) or required.name in special:
-                        continue
-                    chain = (*path, (parent, when, required))
-                    for child in targets.get(required.name, ()):
-                        reason = self.root_mismatch(child, required)
-                        if reason:
-                            lines = [
-                                f"Cannot unify '{child}' and '{chain[0][0]}': {reason}.",
-                                f"  '{child}' was requested explicitly.",
-                            ]
-                            for source, guard, target in chain:
-                                condition = f" when {guard}" if str(guard) else ""
-                                lines.append(f"  '{source}' requires '{target}'{condition}.")
-                            return "\n".join(lines)
-                    if len(chain) < 3 and required not in seen:
-                        pending.append((required, chain))
+                    if dep.depflag & (dt.LINK | dt.RUN) and required not in seen:
+                        pending.append((required, (*path, (parent, when, required))))
         return None
 
     def root_mismatch(self, child, required):

@@ -194,12 +194,14 @@ Validation boundary
 
 Before a unified search, follow mandatory link/run edges breadth-first
 from explicit roots. Each incoming constraint must imply the next recipe
-guard, not merely intersect it or match the preferred release. A required
-dependency and an explicit root in this unification set cannot have disjoint
-version ranges or require opposite values of a Boolean variant whose single
-definition is active throughout the required range.
+guard, not merely intersect it or match the preferred release. Compare
+constraints on the same real package in this unification set. Disjoint
+version ranges or opposite values of a Boolean variant with a single
+active definition prove a conflict. Report both explicit requests and
+each mandatory edge leading to that package. Either path can be empty
+when the user requested the conflicting package directly.
 
-Stop after three edges or 512 distinct parent constraints. These bounds
+Stop after three edges per path or 512 distinct constraints. These bounds
 limit proof discovery, not the solver's search. Do not follow build-only
 edges, virtual choices or historical parents from the reuse inventory.
 Skip the proof for retained inputs and partial rounds: conflicting roots

@@ -120,7 +120,9 @@ A missing worker, unsupported metadata or a negative result from the
 restricted search causes a retry
 with clingo. For unified solves, MaxSAT can diagnose disjoint versions or
 opposite Boolean requirements along mandatory link/run dependencies. For example,
-``hdf5~mpi netcdf-c+mpi`` conflicts when NetCDF-C must be built from source.
+``libsplash~mpi netcdf-c+mpi`` requires both serial and parallel HDF5
+when both consumers must be built from source. The diagnostic shows how
+each request constrains HDF5, even without an explicit HDF5 root.
 Use ``-d`` to see which backend answered an ordinary solve.
 ``spack solve --timers --stats`` reports the selected solver's own
 measurements. For MaxSAT, ``maxsat`` includes metadata expansion, worker

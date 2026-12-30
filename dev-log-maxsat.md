@@ -53,3 +53,63 @@ Reproduce with `python3 share/spack/qa/pubgrub/paired.py --factory
 --duplicates minimal --case hpc-100 --pairs 2`. For the reuse check, add
 `--reuse true --inventory FILE` and use one pair. Keep the snapshot and
 raw JSON local.
+
+### Conflict baseline and missing proof
+
+* Resumed the frozen-inventory `serial-hdf5-100` case at `8d6986b0ca12`.
+  Clingo / MaxSAT: 58.587 / 1.754 s elapsed, 56.990 / 1.745 s tree CPU
+  in one pair. Both saw the same 81 eligible hashes and diagnosed the
+  NetCDF-C MPI requirement. MaxSAT proved this before search; this is not
+  an optimizer timing.
+* Reproduced a gap with `libsplash~mpi netcdf-c+mpi`: neither root names
+  HDF5 directly as an input. The restricted solve failed and retried
+  clingo (36.31 s API, one observation). Clingo reported both conflicting
+  `depends_on` edges. The proof routine also returned no evidence for
+  `m4+sigsegv m4~sigsegv`. Both cases need direct regression coverage.
+
+### Resumed P3.31 factory trials at `8d6986b0ca12`
+
+Two alternating fresh pairs per row, same conditions as HPC100 above.
+No retries. The Jupyter control matched all 101 ordered roots, 395 nodes,
+3,102 edges and 1,876 variant values. This is unified, **not** the
+ambiguous partial solve.
+
+| Case | Process elapsed | API elapsed | Process tree CPU |
+| --- | ---: | ---: | ---: |
+| Serial HDF5 100 | 49.986 / 1.668 | 48.967 / 0.969 | 48.928 / 1.652 |
+| Jupyter conflict 101 | 43.189 / 1.888 | 42.328 / 1.309 | 42.848 / 1.888 |
+| Jupyter control 101 | 43.615 / 25.050 | 42.674 / 24.325 | 42.046 / 24.329 |
+
+The conflict messages passed the P3.31 cause checks but identified one
+input only through its first dependency edge. They fail P3.32's stricter
+requirement that both requests be explicitly identified. Keep these
+measurements separate from the new checks. The two-round `m4` Boolean
+split and one independent `m4` solve also matched their reference DAGs.
+
+## P3.32 - Conflicting requests for a shared dependency
+
+The new regression reached the Rust worker before the change. The proof
+now indexes constraints from every mandatory link/run path, including
+zero-edge paths for direct requests. Six focused checks passed for
+reversed input order, disjoint versions, opposite Booleans, transitive
+conflicts, optional guards, historical parents and partial rounds.
+Non-Boolean conflicts still retry clingo. Ruff and mypy passed.
+
+The original two-root reproduction returned both required edges with
+no worker or clingo retry (1.235 s API, one run). The proof-only HPC100
+probe found no contradiction for the parallel control and found the
+two expected causes for both serial-HDF5 and serial-libSplash twins.
+
+The eight focused proof, factory evidence and process-failure tests
+passed together. Fixed a Ruff line-length error in the evidence checker.
+The new `--factory --duplicates minimal --case shared-hdf5 --case
+shared-hdf5-100 --pairs 1` run checked both causal paths in both solvers,
+not equality of diagnostic formatting. No clingo retries:
+
+| Roots | Process elapsed | API elapsed | Process tree CPU |
+| ---: | ---: | ---: | ---: |
+| 2 | 21.096 / 2.218 | 20.009 / 1.274 | 19.375 / 1.905 |
+| 100 | 51.677 / 2.440 | 50.533 / 1.691 | 48.550 / 2.286 |
+
+Each row is one pair. These are mandatory-edge proof times, not Rust
+optimizer times. Other unsatisfiable searches still need clingo.

@@ -3166,7 +3166,10 @@ Each process selects the production backend in configuration. The driver
 records the **actual** backend, offered inventory and reuse decisions,
 including per-root traces from the independent worker pool. It checks
 partial-round coverage and ordered graphs and checks the reference and
-native causal chains for the two expensive unified conflicts. An identical
+native causal chains for expensive unified conflicts. Besides the direct
+HDF5 and transitive JupyterLab conflicts, `shared-hdf5-100` replaces the
+HDF5 request with `libsplash~mpi`. Both that root and `netcdf-c+mpi`
+must now be traced to incompatible HDF5 requirements. An identical
 answer from a retry is **not** native success. The gate collects the
 remaining cases, omits medians for any failed case and exits nonzero on
 fallback, incomplete evidence, a timeout or a mismatch. A solver process
@@ -3183,7 +3186,7 @@ with wall-time savings on a busy host.
 ```console
 qa=share/spack/qa/pubgrub
 python3 "$qa/paired.py" --factory --duplicates minimal \
-  --case hpc-100 --case serial-hdf5-100 --case jupyter-conflict
+  --case hpc-100 --case serial-hdf5-100 --case shared-hdf5-100 --case jupyter-conflict
 python3 "$qa/paired.py" --factory --duplicates minimal --unify when_possible \
   --case rounds-variants --case jupyter-conflict
 python3 "$qa/paired.py" --factory --duplicates minimal --unify false --jobs 2 --case tools10

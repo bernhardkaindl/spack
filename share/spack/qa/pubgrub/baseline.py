@@ -494,6 +494,11 @@ def main():
         "--conflict", action="store_true", help="request serial HDF5 with MPI NetCDF"
     )
     twins.add_argument(
+        "--shared-conflict",
+        action="store_true",
+        help="replace HDF5 with serial libSplash, conflicting with MPI NetCDF",
+    )
+    twins.add_argument(
         "--jupyter",
         choices=("control", "conflict"),
         help="pin JupyterLab 4.6 and add a compatible or incompatible JSON Schema root",
@@ -525,8 +530,8 @@ def main():
         if not reuse:
             parser.error("--buildcache requires reuse")
         reuse = {"roots": reuse is True, "from": [{"type": "buildcache"}]}
-    if args.roots and args.conflict:
-        parser.error("--conflict applies only to the baseline prefixes")
+    if args.roots and (args.conflict or args.shared_conflict):
+        parser.error("conflict twins apply only to the baseline prefixes")
     roots = args.roots or ROOTS[: args.size]
     if args.mixed_targets:
         host = spack.spec.ArchSpec.default_arch().target
@@ -536,6 +541,8 @@ def main():
         roots[1] += f" target={host}"
     if args.conflict:
         roots[0] = "hdf5~mpi"
+    if args.shared_conflict:
+        roots[0] = "libsplash~mpi"
     if args.jupyter:
         if args.roots or args.size != 100:
             parser.error("--jupyter requires the 100-root prefix")

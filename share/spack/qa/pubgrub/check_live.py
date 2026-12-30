@@ -1230,6 +1230,43 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertNotIn("m4", message)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_shared_dependency_conflicts(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
+            asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+        ), patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for roots in (
+                ["libsplash~mpi", "netcdf-c+mpi"],
+                ["netcdf-c+mpi", "libsplash~mpi"],
+                ["m4~sigsegv", "m4+sigsegv"],
+                ["m4@1.4.17", "m4@1.4.19"],
+            ):
+                with self.subTest(roots=roots):
+                    with self.assertRaises(asp.UnsatisfiableSpecError) as raised:
+                        solver.solve([Spec("gzip"), *map(Spec, roots)])
+                    message = str(raised.exception)
+                    for root in roots:
+                        self.assertIn(f"'{root}' was requested explicitly", message)
+                    self.assertNotIn("gzip", message)
+                    if "libsplash~mpi" in roots:
+                        self.assertIn(
+                            "'libsplash~mpi' requires 'hdf5@1.8.6:~mpi' when ~mpi", message
+                        )
+                        self.assertIn("'netcdf-c+mpi' requires 'hdf5+mpi' when +mpi", message)
+
+        # An unpinned guard can be turned off. A reused parent can lack the edge.
+        roots = ["libsplash~mpi", "netcdf-c+mpi"]
+        historical = spack.externals.external_spec(
+            {"spec": "netcdf-c@4.9.2+mpi", "prefix": "/opt/netcdf-c"}, repo=spack.repo.PATH
+        )
+        self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([historical]))
+        self.assertIsNone(live.Metadata(roots, None, None, partial=True).proven_root_conflict([]))
+        roots[0] = "libsplash"
+        self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_transitive_conflicts(self):
         lab = Spec("py-jupyterlab@4.6")
         schema = Spec("py-jsonschema~format-nongpl")
@@ -1320,7 +1357,8 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_conflict_uses_clingo_diagnostic(self):
-        inputs = [Spec("m4+sigsegv"), Spec("m4~sigsegv")]
+        # A non-Boolean conflict is outside the mandatory-edge proof.
+        inputs = [Spec("ncurses abi=5"), Spec("ncurses abi=6")]
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"
         ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
@@ -1790,10 +1828,22 @@ class BuiltinRecipes(unittest.TestCase):
             "netcdf-c depends on hdf5+mpi",
         )
         candidate = dict(reference, engine="maxsat-factory", backend="maxsat")
-        candidate["diagnostic"] = "'hdf5~mpi' was requested explicitly."
+        candidate["diagnostic"] = (
+            "'hdf5~mpi' was requested explicitly. 'netcdf-c+mpi' was requested explicitly."
+        )
         self.assertNotEqual(agreement("serial-hdf5", reference, candidate), "same conflict")
         candidate["diagnostic"] += " 'netcdf-c+mpi' requires 'hdf5+mpi' when +mpi."
         self.assertEqual(agreement("serial-hdf5", reference, candidate), "same conflict")
+
+        reference["roots"] = candidate["roots"] = ["libsplash~mpi", "netcdf-c+mpi"]
+        reference["diagnostic"] = (
+            "libsplash~mpi requested explicitly; netcdf-c+mpi requested explicitly; "
+            "netcdf-c depends on hdf5+mpi; libsplash depends on hdf5@1.8.6:~mpi"
+        )
+        candidate["diagnostic"] = candidate["diagnostic"].replace("hdf5~mpi", "libsplash~mpi")
+        self.assertNotEqual(agreement("shared-hdf5", reference, candidate), "same conflict")
+        candidate["diagnostic"] += " 'libsplash~mpi' requires 'hdf5@1.8.6:~mpi' when ~mpi."
+        self.assertEqual(agreement("shared-hdf5", reference, candidate), "same conflict")
 
     def test_factory_reports_process_failure(self):
         paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))

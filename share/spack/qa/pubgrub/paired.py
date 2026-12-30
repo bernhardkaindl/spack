@@ -35,6 +35,7 @@ for count in range(1, len(IO_ADDITIONS) + 1):
     for base in ("parallel-io", "serial-hdf5"):
         CASES[f"{base}-{count + 2}"] = CASES[base] + IO_ADDITIONS[:count]
 DEFAULT_CASES = tuple(CASES)
+CASES["shared-hdf5"] = ["libsplash~mpi", "netcdf-c+mpi"]
 CASES["wheel-bootstrap"] = ["py-wheel@0.48.0"]
 CASES["m4-rebuild"] = ["m4+sigsegv", "libsigsegv@2.15"]
 CASES["independent-reuse"] = ["m4+sigsegv", "libsigsegv", "m4~sigsegv"]
@@ -46,6 +47,7 @@ CASES["rounds-variants"] = ["m4+sigsegv", "m4~sigsegv"]
 CASES["rounds-target"] = ["m4+sigsegv target=x86_64", "m4~sigsegv"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
+HPC["shared-hdf5-100"] = 100
 HPC["target-10"] = 10
 HPC["target-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
@@ -132,6 +134,8 @@ def trial(
         command.extend(("--size", str(HPC[case])))
         if case.startswith("serial-hdf5"):
             command.append("--conflict")
+        elif case.startswith("shared-hdf5"):
+            command.append("--shared-conflict")
         elif case.startswith("target-"):
             command.append("--mixed-targets")
         elif case.startswith("jupyter-"):
@@ -252,6 +256,9 @@ def same_factory_conflict(case, clingo, native):
     if case.startswith("serial-hdf5"):
         parent, root = "netcdf-c+mpi", "hdf5~mpi"
         chain = [(parent, "hdf5+mpi")]
+    elif case.startswith("shared-hdf5"):
+        parent, root = "netcdf-c+mpi", "libsplash~mpi"
+        chain = [(parent, "hdf5+mpi"), (root, "hdf5@1.8.6:~mpi")]
     elif case == "jupyter-conflict":
         parent, root = "py-jupyterlab@4.6", "py-jsonschema~format-nongpl"
         chain = [
@@ -262,14 +269,17 @@ def same_factory_conflict(case, clingo, native):
     else:
         return False
     reference, proof = clingo.get("diagnostic", ""), native.get("diagnostic", "")
-    return (
-        all(f"{spec} requested explicitly" in reference for spec in (parent, root))
-        and f"'{root}' was requested explicitly" in proof
-        and all(
-            f"{source.split('@')[0].split('+')[0]} depends on {required}" in reference
-            and f"'{source}' requires '{required}'" in proof
-            for source, required in chain
-        )
+    for source, required in chain:
+        name = source.split("@")[0].split("+")[0].split("~")[0]
+        if (
+            f"{name} depends on {required}" not in reference
+            or f"'{source}' requires '{required}'" not in proof
+        ):
+            return False
+    return all(
+        f"{spec} requested explicitly" in reference
+        and f"'{spec}' was requested explicitly" in proof
+        for spec in (parent, root)
     )
 
 
@@ -627,6 +637,10 @@ def main():
         parser.error("local reuse comparisons require a MaxSAT mode and --inventory")
     if args.duplicates != "minimal" and any(c.startswith("jupyter-") for c in args.case or ()):
         parser.error("Jupyter cases require --duplicates minimal to avoid the build conflict")
+    if any(c.startswith("shared-hdf5") for c in args.case or ()) and (
+        not args.factory or args.unify != "true"
+    ):
+        parser.error("shared HDF5 cases require --factory --unify true")
     if os.environ.get("SPACK_ENV"):
         parser.error("deactivate the Spack environment before benchmarking")
     engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())
