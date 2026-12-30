@@ -233,6 +233,34 @@ def same_jupyter_conflict(clingo, pubgrub):
     return True
 
 
+def same_factory_conflict(case, clingo, native):
+    """Require the actual contradiction, not just two UNSAT exceptions."""
+    if clingo["status"] != "unsat" or native["status"] != "unsat":
+        return False
+    if case.startswith("serial-hdf5"):
+        parent, root = "netcdf-c+mpi", "hdf5~mpi"
+        chain = [(parent, "hdf5+mpi")]
+    elif case == "jupyter-conflict":
+        parent, root = "py-jupyterlab@4.6", "py-jsonschema~format-nongpl"
+        chain = [
+            (parent, "py-jupyter-server@2.19:2"),
+            ("py-jupyter-server@2.19:2", "py-jupyter-events@0.11:"),
+            ("py-jupyter-events@0.11:", "py-jsonschema@4.18:+format-nongpl"),
+        ]
+    else:
+        return False
+    reference, proof = clingo["diagnostic"], native["diagnostic"]
+    return (
+        all(f"{spec} requested explicitly" in reference for spec in (parent, root))
+        and f"'{root}' was requested explicitly" in proof
+        and all(
+            f"{source.split('@')[0].split('+')[0]} depends on {required}" in reference
+            and f"'{source}' requires '{required}'" in proof
+            for source, required in chain
+        )
+    )
+
+
 def variant_regressions(left, right):
     """Compare corresponding consumers even if a changed flag adds or drops edges."""
     seen = set()
@@ -374,9 +402,16 @@ def agreement(case, clingo, pubgrub):
     for status in ("timeout", "unsupported"):
         if status in (clingo["status"], pubgrub["status"]):
             return status
-    for field in ("roots", "settings", "spack", "recipes", "python", "arch"):
+    for field in ("roots", "settings", "spack", "recipes", "python", "arch", "clingo"):
         if clingo[field] != pubgrub[field]:
             return "different inputs"
+    factory = pubgrub.get("engine") == "maxsat-factory"
+    if factory:
+        for step in pubgrub.get("results", [pubgrub]):
+            if "fallback_reason" in step:
+                return f"clingo fallback: {step['fallback_reason']}"
+            if step.get("backend") != "maxsat":
+                return "unverified backend"
     if clingo.get("eligible_hashes", []) != pubgrub.get("eligible_hashes", []):
         return "different inventories"
     if clingo["settings"]["unify"] == "when_possible":
@@ -419,6 +454,10 @@ def agreement(case, clingo, pubgrub):
                 if check != "same DAG":
                     return f"root {i} ({left['root']}): {check}"
             return "same DAG"
+    if factory and "unsat" in (clingo["status"], pubgrub["status"]):
+        if same_factory_conflict(case, clingo, pubgrub):
+            return "same conflict"
+        return "unexpected conflict result"
     if case == "jupyter-conflict":
         if same_jupyter_conflict(clingo, pubgrub):
             return "same conflict"
@@ -507,6 +546,10 @@ def main():
         "--maxsat", action="store_true", help="compare persistent and cold lazy MaxSAT as well"
     )
     modes.add_argument("--maxsat-only", action="store_true", help="pair clingo with lazy MaxSAT")
+    modes.add_argument(
+        "--factory", action="store_true",
+        help="exercise configured backends, recording and failing on any clingo retry",
+    )
     modes.add_argument("--factored", action="store_true", help="pair clingo with two-pass MaxSAT")
     modes.add_argument("--sparse", action="store_true", help="probe downward target propagation")
     modes.add_argument("--target-first", action="store_true", help="prefer rank to matching")
@@ -520,9 +563,9 @@ def main():
     if args.buildcache and (not args.inventory or args.reuse == "false"):
         parser.error("--buildcache requires --inventory and reuse")
     if args.unify != "true" and not (
-        args.maxsat_only or (args.factored and args.unify == "when_possible")
+        args.factory or args.maxsat_only or (args.factored and args.unify == "when_possible")
     ):
-        parser.error("use --maxsat-only for independent solves or --factored for rounds")
+        parser.error("use --factory, --maxsat-only or (for rounds) --factored")
     if args.unify != "when_possible" and any(c.startswith("rounds-") for c in args.case or ()):
         parser.error("round cases require --unify when_possible")
     if args.jobs is not None and (args.unify != "false" or args.jobs < 1):
@@ -532,7 +575,7 @@ def main():
     if args.check_cold and not args.maxsat_only:
         parser.error("--check-cold requires --maxsat-only")
     if args.reuse != "false" and not (
-        (args.maxsat_only or assess) and args.inventory
+        (args.factory or args.maxsat_only or assess) and args.inventory
     ):
         parser.error("local reuse comparisons require a MaxSAT mode and --inventory")
     if args.duplicates != "minimal" and any(c.startswith("jupyter-") for c in args.case or ()):
@@ -550,6 +593,9 @@ def main():
         engines = ("clingo", "maxsat")
         if args.check_cold:
             engines += ("maxsat-cold",)
+    if args.factory:
+        engines = ("clingo", "maxsat-factory")
+    failed = []
     for case in args.case or DEFAULT_CASES:
         times: Dict[str, List[Tuple[float, float]]] = {engine: [] for engine in engines}
         for i in range(args.pairs):
@@ -596,9 +642,15 @@ def main():
                 row["checks"] = checks
             print(json.dumps(row, sort_keys=True), flush=True)
             if check not in ("same DAG", "same conflict"):
+                if args.factory:
+                    failed.append(f"{case} pair {i + 1}: {check}")
+                    print(failed[-1], file=sys.stderr)
+                    continue
                 sys.exit(f"{case} pair {i + 1}: {checks}; not comparable")
             for engine, result in results.items():
                 times[engine].append((result["process_wall_s"], result["wall_s"]))
+        if len(times["clingo"]) != args.pairs:
+            continue
         print(case, check, file=sys.stderr)
         for engine, samples in times.items():
             process, api = zip(*samples)
@@ -608,6 +660,8 @@ def main():
                 f"{statistics.median(api):.3f} s API median ({min(api):.3f}–{max(api):.3f})",
                 file=sys.stderr,
             )
+    if failed:
+        sys.exit(f"{len(failed)} factory pair(s) did not establish native parity")
 
 
 if __name__ == "__main__":

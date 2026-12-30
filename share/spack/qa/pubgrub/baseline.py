@@ -70,16 +70,71 @@ class FrozenInventory:
         return [spack.spec_filter.SpecFilter(lambda: list(self.specs), is_usable)]
 
 
+def route(solver):
+    """Distinguish an actual native result from a clingo retry, even on UNSAT."""
+    if not isinstance(solver, spack.solver.maxsat.Solver):
+        return {"backend": "clingo"}
+    if solver.fallback_reason is not None:
+        return {"backend": "clingo", "fallback_reason": solver.fallback_reason}
+    return {"backend": "maxsat"}
+
+
+def eligible_hashes(specs):
+    return {s.dag_hash() for s in specs if not s.external and s.name != "gcc-runtime"}
+
+
 class TrialDriver(asp.PyclingoDriver):
     """Keep the phase timer even when Spack raises instead of returning a Result."""
 
     inventory_start: float
 
+    def attach(self, solver):
+        solver.driver = self
+        self.eligible = set()
+        if not isinstance(solver, spack.solver.maxsat.Solver):
+            return
+
+        # Capture the inventory offered to the solver, not just the subset
+        # retained by its domain filters. Do not call the selector twice.
+        self.native_steps = []
+        select = solver.selector.reusable_specs
+        run_round = solver._run_round
+
+        def select_and_record(*args, **kwargs):
+            selected = select(*args, **kwargs)
+            self.eligible = eligible_hashes(selected)
+            return selected
+
+        def run_and_record(specs, *args, **kwargs):
+            model = run_round(specs, *args, **kwargs)
+            if model["status"] == "sat":
+                self.native_steps.append(
+                    dict(
+                        eligible_hashes=sorted(self.eligible),
+                        reused_hashes=sorted(self.eligible.intersection(model["reused_hashes"])),
+                        rounds=model["rounds"],
+                        restarts=model["restarts"],
+                        worker_s=model["worker_s"],
+                        expansion_s=model["expansion_s"],
+                        ipc_bytes=model["ipc_bytes"],
+                    )
+                )
+                if len(model["solved"]) < len(specs):
+                    nodes = spack.traverse.traverse_nodes(model["specs"])
+                    self.eligible.update(eligible_hashes(nodes))
+            return model
+
+        solver.selector.reusable_specs = select_and_record
+        solver._run_round = run_and_record
+
+    def decisions(self, solver, step=0):
+        if route(solver)["backend"] == "maxsat":
+            return self.native_steps[step]
+        return dict(eligible_hashes=sorted(self.eligible), reused_hashes=sorted(self.reused))
+
     def solve(self, setup, specs, reuse=None, *args, **kwargs):
         self.inventory_s = time.perf_counter() - self.inventory_start
-        self.eligible = {
-            s.dag_hash() for s in reuse or () if not s.external and s.name != "gcc-runtime"
-        }
+        self.eligible = eligible_hashes(reuse or ())
         return super().solve(setup, specs, reuse, *args, **kwargs)
 
     def _run_clingo(self, specs, setup, problem_str, control_file_paths, timer):
@@ -125,14 +180,14 @@ def measure(roots, factory=None):
     specs = [spack.spec.Spec(root) for root in roots]
     spack.concretize.ensure_compilers_in_configuration()
     driver.inventory_start = time.perf_counter()
-    solver = asp.Solver(context=context, specs_factory=factory)
-    solver.driver = driver
+    solver = spack.solver.create_solver(context=context, specs_factory=factory)
+    driver.attach(solver)
     record: dict
     try:
         result = solver.solve(specs)
         concrete = result.specs
     except asp.UnsatisfiableSpecError as error:
-        if driver.control is None:
+        if driver.control is None and route(solver)["backend"] == "clingo":
             raise
         # Spack reports solver timeouts using the same exception as a conflict.
         message = str(error)
@@ -143,10 +198,19 @@ def measure(roots, factory=None):
     record["wall_s"] = time.perf_counter() - start
     record["cpu_s"] = time.process_time() - cpu
     record["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    record.update(route(solver))
+    if record["status"] == "sat":
+        record.update(driver.decisions(solver))
+        record["cost"] = min(result.answers)[0]
+        record["root_hashes"] = [s.dag_hash() for s in concrete]
+        record["nodes"] = graph(concrete)
+    else:
+        record["eligible_hashes"] = sorted(driver.eligible)
+    if record["backend"] == "maxsat":
+        return record
     driver.timer.stop()
     record["phase_s"] = {p: driver.timer.duration(p) for p in driver.timer.phases}
     record["phase_s"]["inventory"] = driver.inventory_s
-    record["eligible_hashes"] = sorted(driver.eligible)
     record["possible_packages"] = driver.possible_packages
     record["asp_bytes"] = driver.asp_bytes
     if record["status"] == "unsat":
@@ -160,11 +224,6 @@ def measure(roots, factory=None):
             key: int(stats["solving"]["solvers"][key]) for key in ("choices", "conflicts")
         }
         record["models"] = int(stats["summary"]["models"]["enumerated"])
-    if record["status"] == "sat":
-        record["reused_hashes"] = sorted(driver.reused)
-        record["cost"] = min(result.answers)[0]
-        record["root_hashes"] = [s.dag_hash() for s in concrete]
-        record["nodes"] = graph(concrete)
     return record
 
 
@@ -172,10 +231,10 @@ def measure_rounds(roots, factory):
     start = time.perf_counter()
     spack.concretize.ensure_compilers_in_configuration()
     specs = [spack.spec.Spec(root) for root in roots]
-    solver = asp.Solver(context=spack.context.default(), specs_factory=factory)
+    solver = spack.solver.create_solver(context=spack.context.default(), specs_factory=factory)
     driver = TrialDriver()
     driver.inventory_start = start
-    solver.driver = driver
+    driver.attach(solver)
     remaining = list(range(len(specs)))
     passes = []
     record = {"status": "sat", "passes": passes}
@@ -192,8 +251,7 @@ def measure_rounds(roots, factory):
                     indices=indices,
                     nodes=graph(concrete),
                     root_hashes=[s.dag_hash() for s in concrete],
-                    eligible_hashes=sorted(driver.eligible),
-                    reused_hashes=sorted(driver.reused),
+                    **driver.decisions(solver, len(passes)),
                 )
             )
             remaining = [i for i in remaining if specs[i] not in solved]
@@ -206,6 +264,7 @@ def measure_rounds(roots, factory):
             remaining=remaining,
             eligible_hashes=sorted(driver.eligible),
         )
+    record.update(route(solver))
     record["wall_s"] = time.perf_counter() - start
     return record
 
@@ -253,32 +312,40 @@ class SeparateDriver(TrialDriver):
         self.directory = directory
         self.inventory_start = time.perf_counter()
 
-    def solve(self, setup, specs, *args, **kwargs):
-        try:
-            result = super().solve(setup, specs, *args, **kwargs)
-        except asp.UnsatisfiableSpecError as error:
-            self.report(specs, diagnostic=str(error))
-            raise
-        self.report(specs, reused_hashes=sorted(self.reused))
-        return result
+    def attach(self, solver):
+        super().attach(solver)
+        solve = solver.solve
+
+        def solve_and_report(specs, **kwargs):
+            try:
+                result = solve(specs, **kwargs)
+            except asp.UnsatisfiableSpecError as error:
+                self.report(
+                    specs, diagnostic=str(error), eligible_hashes=sorted(self.eligible),
+                    **route(solver),
+                )
+                raise
+            self.report(specs, **route(solver), **self.decisions(solver))
+            return result
+
+        solver.solve = solve_and_report
 
     def report(self, specs, **fields):
         with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as stream:
-            json.dump(
-                dict(root=str(specs[0]), eligible_hashes=sorted(self.eligible), **fields), stream
-            )
+            json.dump(dict(root=str(specs[0]), **fields), stream)
         # Another worker can fail and cause the pool to terminate during a write.
         path = pathlib.Path(stream.name)
         path.rename(path.with_suffix(".json"))
 
 
-def separate_clingo(roots, factory):
+def separate_factory(roots, factory):
     specs = [spack.spec.Spec(root) for root in roots]
+    create = spack.solver.create_solver
     with tempfile.TemporaryDirectory() as directory:
 
         def solver(*, context, specs_factory=None):
-            instance = asp.Solver(context=context, specs_factory=factory)
-            instance.driver = SeparateDriver(directory)
+            instance = create(context=context, specs_factory=factory)
+            SeparateDriver(directory).attach(instance)
             return instance
 
         # Use the production dispatcher, including its pool lifetime and input ordering.
@@ -308,7 +375,7 @@ def separate_clingo(roots, factory):
             traces.setdefault(trace["root"], []).append(trace)
         results = []
         if len(specs) != len(concrete):
-            raise RuntimeError("incomplete independent clingo result")
+            raise RuntimeError("incomplete independent solver result")
         for abstract, spec in zip(specs, concrete):
             if not spec.satisfies(abstract):
                 raise RuntimeError(f"incorrect root: {spec} does not satisfy {abstract}")
@@ -359,8 +426,8 @@ def measure_separately(roots, engine, reuse, factory, jobs):
     start = time.perf_counter()
     if factory:
         _ = factory.specs  # One snapshot inherited by all forked workers.
-    if engine == "clingo":
-        record = separate_clingo(roots, factory)
+    if engine in ("clingo", "maxsat-factory"):
+        record = separate_factory(roots, factory)
     else:
         record = separate_live(roots, engine, reuse, factory, jobs)
     record["wall_s"] = time.perf_counter() - start
@@ -415,7 +482,7 @@ def main():
         "--engine",
         choices=(
             "clingo", "pubgrub", "maxsat", "maxsat-cold", "maxsat-factored",
-            "maxsat-sparse", "maxsat-target-first",
+            "maxsat-sparse", "maxsat-target-first", "maxsat-factory",
         ),
         default="clingo",
     )
@@ -491,6 +558,8 @@ def main():
         "error_on_timeout": True,
     }
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(sys.stderr):
+        backend = "maxsat" if args.engine == "maxsat-factory" else "clingo"
+        stack.enter_context(spack.config.CONFIG.override("concretizer:solver", backend))
         if args.buildcache:
             mirror = FrozenInventory(args.buildcache)
             stack.enter_context(
@@ -498,7 +567,7 @@ def main():
             )
         for path, value in settings.items():
             if path == "reuse" and value:
-                if args.engine != "clingo":
+                if args.engine not in ("clingo", "maxsat-factory"):
                     continue  # The live adapter scopes its own selector override.
                 value = live.local_reuse(reuse, factory)
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
@@ -508,9 +577,9 @@ def main():
             jobs = spack.concretize._processes_for(spack.concretize.solve_kind(False), len(roots))
             settings["jobs"] = jobs
             record = measure_separately(roots, args.engine, reuse, factory, jobs)
-        elif args.engine == "clingo" and unify == "when_possible":
+        elif args.engine in ("clingo", "maxsat-factory") and unify == "when_possible":
             record = measure_rounds(roots, factory)
-        elif args.engine == "clingo":
+        elif args.engine in ("clingo", "maxsat-factory"):
             record = measure(roots, factory)
         else:
             record = measure_live(roots, args.engine, reuse, factory, unify)

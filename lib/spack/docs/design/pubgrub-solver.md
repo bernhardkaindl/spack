@@ -3150,3 +3150,39 @@ bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_reused_variant_parity \
   BuiltinRecipes.test_transitive_variant_regression
 ```
+
+### P3.28: Test the configured solver, not only the adapter
+
+`spack solve --timers --stats` used to force clingo even for an otherwise
+native request. It now reports native timings and worker statistics, or
+identifies the retry before reporting clingo's measurements. The MaxSAT
+solver's `fallback_reason` is reset on each request and set before retrying,
+including on an exception from clingo. A later partial failure discards
+both the staged DAGs and their statistics.
+
+The [paired runner](../../../../share/spack/qa/pubgrub/paired.py) now has
+a `--factory` gate distinct from `--maxsat-only` (the research adapter).
+Each process selects the production backend in configuration. The driver
+records the **actual** backend, offered inventory and reuse decisions,
+including per-root traces from the independent worker pool. It checks
+partial-round coverage and ordered graphs and checks the reference and
+native causal chains for the two expensive unified conflicts. An identical
+answer from a retry is **not** native success. The gate collects the
+remaining cases, omits medians for any failed case and exits nonzero on
+fallback, incomplete evidence, a timeout or a mismatch.
+
+```console
+qa=share/spack/qa/pubgrub
+python3 "$qa/paired.py" --factory --duplicates minimal \
+  --case hpc-100 --case serial-hdf5-100 --case jupyter-conflict
+python3 "$qa/paired.py" --factory --duplicates minimal --unify when_possible \
+  --case rounds-variants --case jupyter-conflict
+python3 "$qa/paired.py" --factory --duplicates minimal --unify false --jobs 2 --case tools10
+```
+
+Redirect stdout for the JSON lines; summaries and failures go to stderr.
+Run from a fixed checkout and package repository with the same configured
+compilers and without an active Spack environment. For local reuse, pass
+`--reuse true --inventory FILE` with a snapshot made by
+`bin/spack python "$qa/baseline.py" --freeze-local`. Do not publish the
+inventory or paths from a real installation.

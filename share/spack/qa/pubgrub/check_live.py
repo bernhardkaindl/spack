@@ -984,6 +984,41 @@ class BuiltinRecipes(unittest.TestCase):
                 paired["same_dag"](graph("a", a), graph("b", b)), "variant regression: lib"
             )
 
+    def test_factory_agreement_requires_native_evidence(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+        agreement = paired["agreement"]
+        reference = dict(
+            status="sat",
+            roots=["m4"],
+            settings={"unify": True},
+            spack="test",
+            recipes="test",
+            python="test",
+            arch="test",
+            clingo="test",
+            root_hashes=["a"],
+            nodes={"a": dict(package="m4", edges=[], variants="+sigsegv")},
+        )
+        candidate = dict(reference, engine="maxsat-factory", backend="maxsat")
+        self.assertEqual(agreement("m4", reference, candidate), "same DAG")
+        candidate.update(backend="clingo", fallback_reason="worker failure")
+        self.assertIn("clingo fallback", agreement("m4", reference, candidate))
+        separate = dict(reference, settings={"unify": False}, results=[dict(reference, root="m4")])
+        retry = dict(separate, engine="maxsat-factory", results=[dict(candidate, root="m4")])
+        self.assertIn("worker failure", agreement("m4", separate, retry))
+
+        reference.update(
+            status="unsat",
+            roots=["hdf5~mpi", "netcdf-c+mpi"],
+            diagnostic="hdf5~mpi requested explicitly; netcdf-c+mpi requested explicitly; "
+            "netcdf-c depends on hdf5+mpi",
+        )
+        candidate = dict(reference, engine="maxsat-factory", backend="maxsat")
+        candidate["diagnostic"] = "'hdf5~mpi' was requested explicitly."
+        self.assertNotEqual(agreement("serial-hdf5", reference, candidate), "same conflict")
+        candidate["diagnostic"] += " 'netcdf-c+mpi' requires 'hdf5+mpi' when +mpi."
+        self.assertEqual(agreement("serial-hdf5", reference, candidate), "same conflict")
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_factored_targets(self):
         host = spack.spec.ArchSpec.default_arch().target
