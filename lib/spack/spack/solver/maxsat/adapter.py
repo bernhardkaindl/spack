@@ -25,6 +25,7 @@ import spack.deptypes as dt
 import spack.externals
 import spack.package_base
 import spack.package_prefs
+import spack.platforms
 import spack.repo
 import spack.spec
 import spack.traverse
@@ -276,7 +277,7 @@ class GccRuntime:
             raise Unsupported(f"unmodeled GCC propagation: {constraint} when {when}")
 
 
-def host_toolchain(repo):
+def host_toolchain(repo, *, externals=None):
     context = spack.context.default()
     arch = spack.spec.ArchSpec.default_arch()
     if arch.platform != "linux":
@@ -284,12 +285,24 @@ def host_toolchain(repo):
     cache = libraries.FileCompilerCache(context.misc_cache)
     compilers = {"builtin.gcc": {}, "builtin.llvm": {}}
     libcs = {}
-    for compiler in spack.compilers.config.compilers_for_arch(
-        arch, config=context.config, repo=repo
-    ):
+    if externals is None:
+        candidates = spack.compilers.config.compilers_for_arch(
+            arch, config=context.config, repo=repo
+        )
+    else:
+        # The selector has already applied source filters and the configured
+        # completion mode. Re-parsing would fill in intentionally absent variants.
+        query = Spec(f"platform={arch.platform} target=:{arch.target}")
+        candidates = [
+            s
+            for s in externals
+            if s.fullname in compilers
+            and s.extra_attributes.get("compilers")
+            and s.satisfies(query)
+        ]
+    for compiler in candidates:
         if (
             compiler.fullname not in compilers
-            or compiler.architecture.os != arch.os
             or not compiler.external
             or not compiler.satisfies("c")
             or compiler.edges_to_dependencies()
@@ -302,10 +315,22 @@ def host_toolchain(repo):
         libc = detector.default_libc()
         if not libc or libc.name != "glibc" or not libc.external_path:
             continue
-        external = spack.externals.external_spec(
-            {"spec": str(libc), "prefix": libc.external_path}, repo=repo
-        )
-        libcs[external.dag_hash()] = external
+        if externals is None:
+            external = spack.externals.external_spec(
+                {"spec": str(libc), "prefix": libc.external_path}, repo=repo
+            )
+            libcs[external.dag_hash()] = external
+        else:
+            matches = [
+                s
+                for s in externals
+                if s.name == libc.name
+                and s.external_path == libc.external_path
+                and s.satisfies(libc)
+            ]
+            if not matches:
+                raise Unsupported("host libc excluded by reuse policy")
+            libcs.update((s.dag_hash(), s) for s in matches)
         compilers[compiler.fullname][compiler.dag_hash()] = compiler
     if (
         not any(compilers.values())
@@ -1238,6 +1263,9 @@ class Metadata:
     def add_inventory(self, specs):
         seen = {s.dag_hash() for group in self.inventory.values() for s in group}
         arch = spack.spec.ArchSpec.default_arch()
+        # On Linux clingo uses libc_compatibility.lp instead of os_compatibility.lp.
+        # impose_reuse checks the required libc's name, prefix and version.
+        check_os = not spack.platforms.using_libc_compatibility()
         for spec in specs:
             if not spec.concrete:
                 raise ValueError("reuse requires concrete specs")
@@ -1251,7 +1279,7 @@ class Metadata:
                 continue
             if (
                 spec.architecture.platform != arch.platform
-                or spec.architecture.os != arch.os
+                or (check_os and spec.architecture.os != arch.os)
                 or spec.spliced
                 or spec.architecture.target not in self.recipes.target_rank
             ):
@@ -3035,14 +3063,8 @@ def solve_round(
             if conflict:
                 return {"status": "proven_conflict", "diagnostic": conflict}
             metadata.add_inventory(selected)
-            # Compiler detection must not reintroduce filtered external specs.
-            eligible = {s.dag_hash() for s in selected if s.external}
-            for key, group in host_toolchain(metadata.repo).items():
-                allowed = [s for s in group if s.dag_hash() in eligible]
-                if allowed:
-                    metadata.externals[key] = allowed
-            if "builtin.glibc" not in metadata.externals:
-                raise Unsupported("host libc excluded by reuse policy")
+            externals = [s for s in selected if s.external]
+            metadata.externals.update(host_toolchain(metadata.repo, externals=externals))
         elif not native and (
             reuse
             or (

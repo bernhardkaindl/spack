@@ -78,7 +78,14 @@ and ``conflict`` rules on versions and Boolean variants, including local
 virtual dependencies it can require a single named provider, such as
 ``zlib-api: {require: zlib}``. MPI also supports an ordered list of
 provider alternatives. Compiler virtual policies, conditional provider
-requirements, test dependencies and splicing still use clingo.
+requirements, test dependencies and automatic splicing still use clingo.
+
+The native backend uses Spack's selected externals, including the configured
+completion mode. On Linux, as with clingo, reuse depends on libc compatibility
+rather than a directional ``os_compatible`` mapping. Multiple distinct
+host libc candidates still require clingo. Explicit splices use the same
+post-solve hash lookup and replacement logic as clingo for unified or
+independent solves. Partial rounds with explicit splices use clingo.
 
 A positive ``timeout`` with
 ``error_on_timeout: true`` limits each native search, including its

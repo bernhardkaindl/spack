@@ -66,6 +66,9 @@ def _result(
     # Leave optimality unknown: the explored domains need not cover all preferences.
     result.nmodels = 1
     costs = list(model["cost"])
+    explicit = context.config.get("concretizer:splice:explicit")
+    if explicit:
+        answer = asp.execute_explicit_splices(answer, context=context)
     result.answers.append((costs, 0, answer))
     result.criteria = [
         OptimizationCriteria(len(costs) - i, cost, f"level {i}", "MaxSAT", OptimizationKind.OTHER)
@@ -73,7 +76,12 @@ def _result(
     ]
     chosen = set(solved)
     skipped = [s for i, s in enumerate(specs) if i not in chosen]
-    if [s for s, _ in result.unsolved_specs] != skipped or result.specs != roots:
+    if [s for s, _ in result.unsolved_specs] != skipped or len(result.specs) != len(roots):
+        return None
+    if any(
+        actual != root and not (explicit and actual.spliced and actual.build_spec == root)
+        for actual, root in zip(result.specs, roots)
+    ):
         return None
     return result
 
@@ -127,13 +135,10 @@ class Solver(asp.Solver):
             return "concretizer:error_on_timeout: false requires a validated incumbent"
         if config.get("concretizer:duplicates:strategy") not in ("none", "minimal"):
             return "unsupported concretizer:duplicates:strategy"
-        for setting in ("splice:automatic", "splice:explicit", "os_compatible"):
-            if config.get(f"concretizer:{setting}"):
-                return f"unsupported concretizer:{setting}"
+        if config.get("concretizer:splice:automatic"):
+            return "unsupported concretizer:splice:automatic"
         if not config.get("concretizer:compiler_mixing", True):
             return "unsupported concretizer:compiler_mixing"
-        if config.get("concretizer:externals:completion") != "default_variants":
-            return "unsupported concretizer:externals:completion"
         if config.get("develop"):
             return "develop packages"
         if any(repo.namespace != "builtin" for repo in self.context.repo.repos):
@@ -236,6 +241,9 @@ class Solver(asp.Solver):
             if tests or out is not None
             else self._unsupported(specs)
         )
+        if not reason and self.context.config.get("concretizer:splice:explicit"):
+            # The inventory passed to the next round must contain the spliced DAG.
+            reason = "concretizer:splice:explicit in partial rounds"
         if not reason:
             remaining = list(specs)
             inventory: Dict[str, List[Spec]] = {}

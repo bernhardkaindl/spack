@@ -3186,3 +3186,40 @@ compilers and without an active Spack environment. For local reuse, pass
 `--reuse true --inventory FILE` with a snapshot made by
 `bin/spack python "$qa/baseline.py" --freeze-local`. Do not publish the
 inventory or paths from a real installation.
+
+**First factory checks** (Spack `8950b6cbd089`, builtin `9bf2c8fb3753`,
+clingo 5.5.0, Linux/Zen 2, no installed reuse or answer cache, minimal
+duplicates, unified). One process pair per case on a shared host, with
+other CPU-intensive trials running; these are functional checks with
+illustrative elapsed times, not stable speedup estimates.
+
+| Request | Clingo process | MaxSAT factory process | Evidence |
+| --- | ---: | ---: | --- |
+| 100 HPC roots | 60.04 s | 29.88 s | 100 ordered root hashes and 395 nodes, same typed edges and variants |
+| 100 with serial HDF5 | 151.83 s | 2.47 s | `netcdf-c+mpi` requires `hdf5+mpi` against `hdf5~mpi` |
+| 101 with incompatible JSON Schema | 65.63 s | 2.59 s | Mandatory JupyterLab → Server → Events → JSON Schema chain |
+
+Neither conflict ran a native optimizer: the adapter proved a contradiction
+from mandatory recipe dependencies. None of these three calls used fallback.
+The last row is **unified UNSAT**, not the P3.27 partial JupyterLab solve.
+
+### P3.29: External identity, Linux reuse and explicit replacement
+
+The Linux reference selects `libc_compatibility.lp`, **not**
+`os_compatibility.lp`. A foreign OS label on a configured external was
+accepted even with the OS mapping reversed. Match this on Linux; check
+libc name, prefix and version on reused edges, not a directional OS map.
+Non-Linux OS closure remains a separate requirement.
+
+Re-parsing the selected toolchain with recipe defaults lost the hashes
+from `externals:completion: architecture_only`. Use the actual selected
+compiler and matching implicit libc, retaining the selector's filters.
+If the store supplies both historical and configured libc identities,
+the single-libc model still defers to clingo.
+
+Explicit replacement runs through Spack's own post-solve splice pass.
+Accept a changed root only when its original build graph is preserved.
+Test both replacement modes, serialization of build provenance and
+diagnostics for a missing replacement hash. Automatic splicing still
+changes feasibility and costs; partial rounds still need to propagate
+the post-splice rather than pre-splice inventory. Both use clingo.

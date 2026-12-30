@@ -71,6 +71,7 @@ from spack.compilers.libraries import CompilerPropertyDetector, FileCompilerCach
 from spack.spec import EMPTY_SPEC
 from spack.util import tty
 from spack.util.lang import elide_list
+from spack.util.spack_yaml import source_location
 
 from .clauses import SpecClauseGenerator
 from .compat import default_clingo_control, make_error_control, symbol_name, symbol_string
@@ -3458,7 +3459,7 @@ def execute_explicit_splices(
         replacement = spack.spec.Spec(splice_set["replacement"])
 
         if not replacement.abstract_hash:
-            location = getattr(splice_set["replacement"], "_start_mark", " at unknown line number")
+            location = source_location(splice_set["replacement"]) or " at unknown line number"
             msg = f"Explicit splice replacement '{replacement}' does not include a hash.\n"
             msg += f"{location}\n\n"
             msg += "    Splice replacements must be specified by hash"
