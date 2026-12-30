@@ -31,3 +31,21 @@ measurements yet.
   all dependency and reused-node variants, graph, hashes, costs, status and
   diagnostics. Start with mocks, then small real requests and a larger
   serial replay as host capacity permits. Keep all test state isolated.
+
+## 2026-12-30 - binding and input probe
+
+* Verified that this worktree's `bin/spack python` imports the existing
+  `clingo.Control` 5.5.0 LEGACY with `tweety`, `domain,0` and `usc,oll`.
+  Bootstrap is disabled, the store and caches point inside the isolated
+  worktree, and the missing pytest runner was restored only there.
+* On one tiny program with an external and two objective priorities, four
+  assignments (on/off/on/off) gave call indices 0/1/2/3 and costs
+  `[1,0]`/`[0,0]`/`[1,0]`/`[0,0]`. All four searches were exhausted with
+  an optimal model. This tests the API, not Spack parity.
+* Compared actual setup-only ASP for mock `fftw+mpi quantum-espresso+invino`
+  and both off. Besides constraints and request messages, the latter adds
+  two possible-value facts. A recipe already supplies one of the `effect_msg`
+  occurrences. Plan: derive both alternatives from the literal and variant
+  IDs on the first invocation, use actual fact membership on every request,
+  and check the fixed input before reassigning externals. No fresh reference
+  solves should be needed to determine the domain.
