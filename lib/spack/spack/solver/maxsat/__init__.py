@@ -85,6 +85,11 @@ def _worker_failure(exc: Exception) -> None:
     tty.warn(f"MaxSAT worker failed: {exc}; retrying with clingo")
 
 
+def _test_selector(tests: "TestsType") -> "TestsType":
+    """Keep one-shot selectors available for every round and any clingo retry."""
+    return tests if isinstance(tests, (bool, str)) else tuple(tests)
+
+
 class Solver(asp.Solver):
     """Use Spack's selector and result contract for unified and partial solves."""
 
@@ -143,10 +148,10 @@ class Solver(asp.Solver):
             return "release worker unavailable"
         return None
 
-    def _cache(self) -> "adapter.RecipeCache":
+    def _cache(self, tests: "TestsType" = False) -> "adapter.RecipeCache":
         from . import adapter
 
-        cache = adapter.RecipeCache()
+        cache = adapter.RecipeCache(tests=tests)
         # Use exactly the selector constructed for this solver, including the
         # environment's filters, mirror indexes and dependency-only policy.
         cache.selector = self.selector
@@ -157,8 +162,8 @@ class Solver(asp.Solver):
         }
         return cache
 
-    def _run(self, specs: Sequence[Spec]) -> Dict:
-        return self._run_round(specs, self._cache(), None)
+    def _run(self, specs: Sequence[Spec], tests: "TestsType" = False) -> Dict:
+        return self._run_round(specs, self._cache(tests), None)
 
     def _run_round(
         self,
@@ -201,15 +206,16 @@ class Solver(asp.Solver):
     ) -> Generator[Result, None, None]:
         if not specs:
             return
+        tests = _test_selector(tests)
         reason = (
-            "tests or ASP diagnostics requested"
-            if tests or out is not None or timers or stats
+            "ASP diagnostics requested"
+            if out is not None or timers or stats
             else self._unsupported(specs)
         )
         if not reason:
             remaining = list(specs)
             inventory: Dict[str, List[Spec]] = {}
-            cache = self._cache()
+            cache = self._cache(tests)
             rounds = []
             while remaining:
                 try:
@@ -244,15 +250,16 @@ class Solver(asp.Solver):
         tests: "TestsType" = False,
         setup_only: bool = False,
     ) -> Tuple[Result, Optional[Timer], Optional[Dict]]:
+        tests = _test_selector(tests)
         reason = (
-            "tests or ASP diagnostics requested"
-            if tests or out is not None or timers or stats or setup_only
+            "ASP diagnostics requested"
+            if out is not None or timers or stats or setup_only
             else self._unsupported(specs)
         )
         if not reason:
             timer = Timer()
             try:
-                model = self._run(specs)
+                model = self._run(specs, tests=tests)
             except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
                 _worker_failure(exc)
                 reason = "worker failure"

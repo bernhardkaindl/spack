@@ -39,6 +39,7 @@ LANGUAGES = ("c", "cxx")
 CLANG = "builtin.llvm:compiler"
 BUILTIN_PROVIDERS = {"c": "gcc", "cxx": "gcc", "libc": "glibc", "iconv": "libiconv"}
 LIMIT = 4096
+NON_BUILD = dt.LINK | dt.RUN | dt.TEST
 
 
 def local_reuse(reuse, factory):
@@ -327,7 +328,8 @@ class DomainChanged(Exception):
 class RecipeCache:
     """Root-independent facts for one request with fixed config, repo and providers."""
 
-    def __init__(self):
+    def __init__(self, *, tests=False):
+        self.tests = tests
         self.versions = {}
         self.externals = {}
         self.selector = None
@@ -338,6 +340,12 @@ class RecipeCache:
         self.compiler_targets = {}
         self.version_filter = {}
         self.target_first = False
+
+    def deptypes(self, package):
+        """Select test dependencies by the declaring package, not by the child."""
+        if self.tests is True or (self.tests and package in self.tests):
+            return dt.ALL
+        return dt.ALL & ~dt.TEST
 
     def read_package_rules(self, context):
         from spack.solver.requirements import RequirementParser
@@ -461,6 +469,7 @@ class RecipeDomains:
                 self.targets.append(matches[0])
             self.requested_targets.setdefault(root.name, set()).add(matches[0])
         self.repo = repo
+        self.deptypes = cache.deptypes
         self.roots = roots
         self.by_name: Dict[str, list] = {}
         for root in roots:
@@ -532,7 +541,7 @@ class RecipeDomains:
             if not release.satisfies(when):
                 continue
             for dep in deps.values():
-                if not dep.depflag & ~dt.TEST:
+                if not dep.depflag & self.deptypes(pkg.name):
                     continue
                 bounds = self.release_bounds(dep.spec)
                 if not bounds or not bounds[2]:
@@ -540,7 +549,11 @@ class RecipeDomains:
                 child, possible, _, _ = bounds
                 for guard, children in child.dependencies.items():
                     back = children.get(pkg.name)
-                    if back and back.depflag & ~dt.TEST and possible.satisfies(guard):
+                    if (
+                        back
+                        and back.depflag & self.deptypes(child.name)
+                        and possible.satisfies(guard)
+                    ):
                         return f"{release} -> {dep.spec} -> {back.spec}"
         return None
 
@@ -659,7 +672,7 @@ class RecipeDomains:
                 if when.edges_to_dependencies() or not preferred.satisfies(when):
                     continue
                 for dep in deps.values():
-                    if dep.depflag & (dt.LINK | dt.RUN):
+                    if dep.depflag & self.deptypes(pkg.name) & NON_BUILD:
                         incoming.setdefault(dep.spec.name, []).append((pkg, when, dep.spec))
                         target = preferred_roots.get(dep.spec.name)
                         if target and not target[1].versions.satisfies(dep.spec.versions):
@@ -805,12 +818,20 @@ class RecipeDomains:
                 if rule.policy == "one_of" and len(rule.requirements) > 1:
                     self.alternatives(pkg, option)
         # Keep alternatives that disable an otherwise conflicting root requirement.
+        mask = self.deptypes(pkg.name)
         for when, deps in pkg.dependencies.items():
             for name in sorted(deps.keys() & self.by_name.keys()):
-                if any(not root.intersects(deps[name].spec) for root in self.by_name[name]):
+                if deps[name].depflag & mask and any(
+                    not root.intersects(deps[name].spec) for root in self.by_name[name]
+                ):
                     self.alternatives(pkg, when)
         versions = self.versions(pkg)
-        possible = {name for deps in pkg.dependencies.values() for name in deps}
+        possible = {
+            name
+            for deps in pkg.dependencies.values()
+            for name, dep in deps.items()
+            if dep.depflag & mask
+        }
         if possible.intersection((*LANGUAGES, "fortran")):
             possible.update(("compiler-wrapper", "gcc-runtime", "libc"))
         possible.update({self.providers[n] for n in possible if n in self.providers})
@@ -841,7 +862,7 @@ class RecipeDomains:
             edges = when.edges_to_dependencies()
             if not edges or when in impossible or any(e.virtuals for e in edges):
                 continue
-            if any(d.depflag & ~dt.TEST for d in deps.values()):
+            if any(d.depflag & mask for d in deps.values()):
                 guarded.append((when, tuple((e.spec, e.direct) for e in edges)))
         combinations = 1
         for options in axes.values():
@@ -1466,8 +1487,9 @@ class Metadata:
         rules = []
         parent = label(spec)
         guards = self.recipes.guards.get((pkg.fullname, index), {}) if self.recipes else {}
+        mask = self.cache.deptypes(pkg.name)
         for when, deps in pkg.dependencies.items():
-            if not any(d.depflag & ~dt.TEST for d in deps.values()):
+            if not any(d.depflag & mask for d in deps.values()):
                 continue
             active = (
                 self.recipes.active(spec, when, guards)
@@ -1477,7 +1499,7 @@ class Metadata:
             if not active:
                 continue
             for dep in deps.values():
-                flags = dep.depflag & ~dt.TEST
+                flags = dep.depflag & mask
                 if flags:
                     origin = f"{parent} depends_on({dep.spec})"
                     if str(when):
@@ -1577,7 +1599,9 @@ class Metadata:
         from spack.solver.clauses import libc_is_compatible
 
         spec = self.domains[key][index]
-        for edge in spec.edges_to_dependencies(depflag=dt.LINK | dt.RUN):
+        # Concrete edges are historical facts: pin every non-build dependency
+        # rather than applying the current request's test selector to the artifact.
+        for edge in spec.edges_to_dependencies(depflag=NON_BUILD):
             dep = edge.spec
             child = self.domain(Spec(dep.name))
             if child != dep.fullname:
@@ -1603,7 +1627,7 @@ class Metadata:
                 return
             requires.setdefault(child, allowed).intersection_update(allowed)
             self.reuse_pins[key, index, child] = requires[child]
-            flags[child] = flags.get(child, dt.NONE) | (edge.depflag & (dt.LINK | dt.RUN))
+            flags[child] = flags.get(child, dt.NONE) | (edge.depflag & NON_BUILD)
             self.origins.setdefault((key, index, child), []).append(origin)
         for edge in spec.edges_to_dependencies(depflag=dt.BUILD):
             if edge.depflag != dt.BUILD or not {"c", "cxx", "fortran"}.intersection(edge.virtuals):
@@ -1687,7 +1711,7 @@ class Metadata:
                     and not key.startswith("builtin.")
                 ):
                     raise Unsupported(f"no fixed toolchain for {rule.origin}")
-                if self.recipes and self.recipes.sparse and rule.flags & (dt.LINK | dt.RUN):
+                if self.recipes and self.recipes.sparse and rule.flags & NON_BUILD:
                     parent = self.domains[key][index].architecture.target
                     if parent != self.recipes.targets[0] and not self.recipes.full_targets:
                         names = (
@@ -1737,7 +1761,7 @@ class Metadata:
                             or families == {self.recipes.families[child, i]}
                         )
                     }
-                if self.recipes and rule.flags & (dt.LINK | dt.RUN):
+                if self.recipes and rule.flags & NON_BUILD:
                     parent = self.domains[key][index].architecture.target
                     compatible = [parent, *parent.ancestors]
                     allowed = {i for i in allowed if domain[i].architecture.target in compatible}
@@ -1983,6 +2007,12 @@ class Metadata:
                 spec = self.domains[key][index]
                 if not spec.concrete:
                     continue
+                if not self.cache.deptypes(spec.name) & dt.TEST and spec.edges_to_dependencies(
+                    depflag=dt.TEST
+                ):
+                    # Without tests clingo may omit the old test closure from its
+                    # possible graph entirely. Never silently publish it anyway.
+                    raise Unsupported(f"{spec.name}: unrequested historical test dependencies")
                 for child in self.edges[key, index]:
                     if selected[child] not in self.reuse_pins[key, index, child]:
                         raise RuntimeError(f"installed dependency changed: {spec} -> {child}")
@@ -2076,8 +2106,9 @@ class Metadata:
             if self.recipes and key not in self.externals:
                 self.recipes.validate(self.packages[key], node)
                 guards = self.recipes.guards.get((node.fullname, selected[key]), {})
+                mask = self.cache.deptypes(node.name)
                 for when, deps in self.packages[key].dependencies.items():
-                    if not any(d.depflag & ~dt.TEST for d in deps.values()):
+                    if not any(d.depflag & mask for d in deps.values()):
                         continue
                     if when.edges_to_dependencies() and node.satisfies(
                         when
@@ -2201,7 +2232,7 @@ def cut_cycle(metadata, packages, selected):
 
 
 def unification_problem(metadata, selected, nodes=None):
-    """Check root and sibling build sets, including their link/run closures."""
+    """Check root and sibling build sets, including their link/run/test closures."""
     if metadata.partial and metadata.compiler_requests:
         for i, request in enumerate(metadata.original_roots):
             proxy = f"@input:{i}"
@@ -2268,7 +2299,7 @@ def unification_problem(metadata, selected, nodes=None):
             seen[child] = (slot, path)
             children = metadata.edges.get((slot, selected[slot]), {})
             pending.extend(
-                (slot, name, path) for name, flag in children.items() if flag & (dt.LINK | dt.RUN)
+                (slot, name, path) for name, flag in children.items() if flag & NON_BUILD
             )
         if not metadata.recipes:
             continue
@@ -2367,6 +2398,7 @@ def reachable_discounts(metadata, unseen, groups):
         reachable.setdefault(pkg.name, set())
         if key in metadata.externals:
             continue
+        mask = metadata.cache.deptypes(pkg.name)
         for i, node in enumerate(metadata.domains[key]):
             edges = {"gcc"} if pkg.name == "gcc-runtime" else set()
             discounts = set()
@@ -2374,7 +2406,7 @@ def reachable_discounts(metadata, unseen, groups):
                 if not node.satisfies(when, deps=False):
                     continue
                 for dep in deps.values():
-                    if not dep.depflag & ~dt.TEST:
+                    if not dep.depflag & mask:
                         continue
                     child = dep.spec.name
                     if child == "mpi":
@@ -2635,10 +2667,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 parent = metadata.domains[key][index].architecture.target
                 for position, (child, allowed) in enumerate(requires):
                     flags = metadata.edges[key, index].get(child, dt.NONE)
-                    if not flags & (dt.LINK | dt.RUN) or child in (
-                        "builtin.gcc-runtime",
-                        "builtin.glibc",
-                    ):
+                    if not flags & NON_BUILD or child in ("builtin.gcc-runtime", "builtin.glibc"):
                         continue
                     groups = [[], [], []]
                     for i in allowed:
@@ -3013,11 +3042,11 @@ def solve_round(
             metadata.inventory = inventory
         if retained:
             metadata.root_pins = {i: spec.dag_hash() for i, spec in retained.items()}
-            # Keep the locked link/run closure, but do not expose historical build
+            # Keep the locked non-build closure, but do not expose historical build
             # tools as new reuse candidates outside the configured selector.
             metadata.add_inventory(
                 spack.traverse.traverse_nodes(
-                    list(retained.values()), deptype=("link", "run") if native else "all"
+                    list(retained.values()), deptype=("link", "run", "test") if native else "all"
                 )
             )
         if duplicates == "minimal":
