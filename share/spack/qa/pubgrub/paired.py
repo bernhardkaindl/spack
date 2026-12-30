@@ -226,6 +226,27 @@ def agreement(case, clingo, pubgrub):
     return "same DAG" if graphs[0] == graphs[1] else "different graphs"
 
 
+def cold_difference(live, cold, *, strict):
+    if live["status"] == "unsat":
+        if strict and live["reasons"] != cold["reasons"]:
+            return "different conflict reasons"
+        return None
+    if live["objective_costs"] != cold["objective_costs"]:
+        return "different rank cost"
+
+    def decisions(result):
+        # A cut can have several witnesses for exactly the same package choices.
+        return {
+            key: value
+            for key, value in result["selected"].items()
+            if not key.startswith(("@unify:", "@cycle:"))
+        }
+
+    if strict and decisions(live) != decisions(cold):
+        return "different candidate decisions"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -272,11 +293,14 @@ def main():
             }
             if (
                 "maxsat-cold" in checks
-                and checks["maxsat"] == checks["maxsat-cold"] == "same DAG"
-                and results["maxsat"]["objective_costs"]
-                != results["maxsat-cold"]["objective_costs"]
+                and checks["maxsat"] == checks["maxsat-cold"]
+                and checks["maxsat"] in ("same DAG", "same conflict")
             ):
-                checks["maxsat"] = "different rank cost"
+                difference = cold_difference(
+                    results["maxsat"], results["maxsat-cold"], strict=args.check_cold
+                )
+                if difference:
+                    checks["maxsat"] = difference
             check = next(
                 (v for v in checks.values() if v not in ("same DAG", "same conflict")),
                 checks[engines[1]],

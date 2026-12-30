@@ -2080,8 +2080,8 @@ python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
 rm "$inventory"
 ```
 
-This checkpoint does not cover
-arbitrary externals, splicing, multiple runtime choices, full preference
+This checkpoint does not cover arbitrary externals, splicing,
+multiple runtime choices, full preference
 parity or independent root solves. Clingo remains the production solver.
 
 ### P3.2: rechecking optimization bounds across domain changes
@@ -2091,7 +2091,7 @@ local reuse needed 49 optimization rounds and 13 domain restarts. New
 variant requests included Kokkos, Umpire and Boost early, then separate
 Trilinos alternatives (`~amesos2`, `~ifpack2`, `~muelu`) late. Across
 all rounds the build-count objective alone cost 13,598 SAT calls and
-8.177 s out of 12.0 s optimizing. Root version preference was second
+8.177 s out of 11.885 s optimizing. Root version preference was second
 at 1.974 s. Even two successive rounds with identical costs could each
 require over 600 SAT calls.
 
@@ -2125,3 +2125,62 @@ cover an invalidated lower-priority optimum, two paid members of one group,
 a domain replacement that preserves only one bound, and a removed price.
 Per-priority `levels` in the live record totals time, calls and revalidated
 units (`retained`) across all restarts, not just the last snapshot.
+
+#### P3.2 paired results
+
+Same Linux/GCC host and recipes as P3.1, `unify: true`, `duplicates:
+minimal`, answer cache off. Two reversed-order fresh-process trials per
+row, each comparing clingo, live MaxSAT and cold MaxSAT. Cold starts a
+new worker with the full graph on every round; it measures more than
+just disabling core replay. One trial spanning a Spack revision change
+was rejected and replaced. The table reports process medians in seconds.
+
+| Workload | Local reuse | clingo | Cold MaxSAT | Live MaxSAT | clingo / live | Live rounds / restarts |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HPC 100 | false | 30.731 | 16.097 | 14.044 | 2.19x | 47 / 11 |
+| HPC 100 | dependencies | 32.278 | 28.605 | 16.336 | 1.98x | 45 / 12 |
+| HPC 100 | true | 37.841 | 26.767 | 15.757 | 2.40x | 45 / 11 |
+| JupyterLab 101, conflict | false | 33.547 | 9.387 | 8.558 | 3.92x | 28 / 11 |
+| JupyterLab 101, conflict | dependencies | 36.855 | 12.505 | 9.856 | 3.74x | 22 / 12 |
+| JupyterLab 101, conflict | true | 38.639 | 11.594 | 8.631 | 4.48x | 22 / 11 |
+
+All 12 comparisons matched clingo on eligible and reused hashes, ordered
+roots and typed DAGs, or on the two conflicting roots and transitive
+dependency chain. With reuse disabled, dependency-only and full local
+reuse, respectively, HPC 100 selected 0, 37 and 64 ordinary installed
+hashes and returned 395, 398 and 403 nodes. Both MaxSAT paths agreed on
+objective vectors, candidate decisions and conflict reasons. In the fresh
+success case one internal unification cut chose a different witness;
+neither package nor slot decisions changed.
+
+For HPC 100 with local reuse enabled, the build-count level revalidated
+11,875 unit bounds across the solve, reducing its SAT calls from 13,598
+to 608 and time from 8.679 to 0.549 s versus cold. Total live optimization
+took 4.029 s, of which 2.099 s was the first (root version) level including
+the initial SAT search. Metadata expansion took 5.113 s and reconstruction
+and validation 2.049 s. For the conflict, expansion took 4.390 s versus
+1.360 s optimizing. Two samples show direction, not a guarantee; these
+measurements do not establish parity for other unification modes.
+
+After the P2 build, reproduce with:
+
+```bash
+qa=share/spack/qa/pubgrub
+bin/spack -m python "$qa/check_live.py" --maxsat
+bin/spack python "$qa/check_live.py" --maxsat
+inventory=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inventory"
+for mode in false dependencies true; do
+    python3 "$qa/paired.py" --maxsat-only --check-cold --duplicates minimal \
+        --pairs 2 --reuse "$mode" --inventory "$inventory" \
+        --case hpc-100 --case jupyter-conflict > "p32-$mode.jsonl"
+done
+rm "$inventory"
+```
+
+**Next: P3.3, independent roots.** Benchmark `unify: false` against Spack's
+independent concretization path. Share read-only inventory and recipe data
+within a request but isolate each root's eligibility, choices, cuts and
+objectives. Start with two incompatible roots that succeed separately,
+then measure large root lists and one individually impossible root. Track
+total elapsed time and peak memory, including compiler and worker setup.
