@@ -610,7 +610,10 @@ class BuiltinRecipes(unittest.TestCase):
         for path, value in (
             ("m4:version", ["999"]),
             ("m4:prefer", ["%gcc"]),
+            ("hdf5:prefer", ["+subfiling"]),
             ("mpi:prefer", ["mpich"]),
+            ("mpi:variants", "~sigsegv"),
+            ("m4:variants", "sigsegv=invalid"),
         ):
             with self.subTest(path=path), spack.config.CONFIG.override(
                 "concretizer:solver", "maxsat"
@@ -620,6 +623,65 @@ class BuiltinRecipes(unittest.TestCase):
                 solver = spack.solver.create_solver(context=spack.context.default())
                 solver.solve_with_stats([Spec("m4")])
                 fallback.assert_called_once()
+
+    def test_native_variant_metadata(self):
+        with spack.config.CONFIG.override(
+            "packages:hdf5:variants", ["+cxx", "cxxstd=17", "+subfiling"]
+        ):
+            cache = live.RecipeCache()
+            cache.read_package_rules(spack.context.default())
+            metadata = live.Metadata(["hdf5~cxx"], None, None, cache)
+            key = metadata.domain(metadata.roots[0])
+            for i, node in enumerate(metadata.domains[key]):
+                if node.satisfies("+cxx"):
+                    self.assertTrue(node.satisfies("cxxstd=17"))
+                else:
+                    self.assertNotIn("cxxstd", node.variants)
+                    # The recipe's first value still has weight one, not two.
+                    self.assertIn(
+                        (("cxx", False), 1, False), metadata.recipes.changed_variants[key, i]
+                    )
+                self.assertEqual(node.satisfies("+subfiling"), node.satisfies("@1.14:+mpi"))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_variant_preferences(self):
+        for request, settings in (
+            ("m4", {"m4:variants": "~sigsegv"}),
+            ("m4+sigsegv", {"all:variants": ["~sigsegv", "libs=static"]}),
+            ("m4", {"m4:variants": "~sigsegv", "m4:prefer": ["+sigsegv"]}),
+            ("bzip2", {"all:variants": "~shared +pic", "bzip2:variants": ["+debug"]}),
+            ("libiconv libs=static", {"libiconv:variants": "libs=shared"}),
+            ("libiconv libs:=shared", {"libiconv:variants": "libs=static"}),
+            ("libpng", {"libpng:variants": "+stdio build_type=Debug"}),
+        ):
+            with self.subTest(request=request, settings=settings):
+                self.check_native_preferences(request, settings)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_reused_preferences(self):
+        artifact = reference(["m4@1.4.19~sigsegv"])[0]
+        settings = {"m4:variants": "+sigsegv", "m4:version": ["1.4.20"]}
+        with patch("spack.solver.reuse._specs_from_store", return_value=[artifact]):
+            root, stats = self.check_native_preferences("m4", settings, reuse=True)
+            self.assertEqual(root.dag_hash(), artifact.dag_hash())
+            self.assertIn(root.dag_hash(), stats["reused_hashes"])
+            settings["m4:prefer"] = ["+sigsegv"]
+            root, _ = self.check_native_preferences("m4", settings, reuse=True)
+            self.assertTrue(root.satisfies("@1.4.20+sigsegv"))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_reuse_preference_priorities(self):
+        static = reference(["libiconv@1.17 libs:=static"])[0]
+        shared = reference(["libiconv@1.18 libs:=shared"])[0]
+        settings = {"libiconv:variants": "libs=static", "libiconv:version": ["1.18"]}
+        with patch("spack.solver.reuse._specs_from_store", return_value=[shared, static]):
+            # Releases come first at roots, but variants come first on dependencies.
+            for request, expected in (("libiconv", shared), ("m4", static)):
+                with self.subTest(request=request):
+                    root, stats = self.check_native_preferences(request, settings, reuse=True)
+                    (chosen,) = [node for node in root.traverse() if node.name == "libiconv"]
+                    self.assertEqual(chosen.dag_hash(), expected.dag_hash())
+                    self.assertIn(expected.dag_hash(), stats["reused_hashes"])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_reused_variant_parity(self):

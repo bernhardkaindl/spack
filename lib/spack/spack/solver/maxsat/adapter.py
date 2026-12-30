@@ -342,6 +342,7 @@ class RecipeCache:
     def __init__(self):
         self.versions = {}
         self.version_preferences = {}
+        self.variant_preferences = set()
         self.externals = {}
         self.selector = None
         self.nonbuildable = set()
@@ -357,6 +358,8 @@ class RecipeCache:
 
         entries = {}
         for name, entry in context.config.get("packages", {}).items():
+            if entry.get("variants"):
+                self.variant_preferences.add(name)
             if entry.get("version"):
                 if (
                     name in ("glibc", "gcc-runtime")
@@ -415,7 +418,7 @@ class RecipeCache:
             self.load_rules(parser, context.repo.get_pkg_class(name))
 
     def load_rules(self, parser, pkg):
-        from spack.solver.requirements import RequirementKind
+        from spack.solver.requirements import RequirementKind, RequirementOrigin
 
         rules = (
             parser.rules_from_require(pkg)
@@ -438,7 +441,11 @@ class RecipeCache:
                         or value.values not in ((True,), (False,))
                         or any(
                             definition.variant_type != spack.variant.VariantType.BOOL
-                            for _, definition in pkg.variant_definitions(variant)
+                            or (
+                                rule.origin == RequirementOrigin.PREFER_YAML
+                                and (when.variants or when.edges_to_dependencies())
+                            )
+                            for when, definition in pkg.variant_definitions(variant)
                         )
                     ):
                         raise Unsupported(f"unsupported package policy for {pkg.name}: {spec}")
@@ -507,6 +514,8 @@ class RecipeDomains:
         self.definitions = {}
         self.releases = cache.versions
         self.version_preferences = cache.version_preferences
+        self.variant_preferences = cache.variant_preferences
+        self.defaults = {}
         self.version_filter = cache.version_filter
         self.package_rules = cache.package_rules
         self.family_choices = {}
@@ -648,6 +657,55 @@ class RecipeDomains:
                     }
         return None
 
+    def variant_defaults(self, pkg):
+        """Resolve CLI > packages.yaml > recipe, without changing recipe metadata."""
+        if pkg.name in self.defaults:
+            return self.defaults[pkg.name]
+        defaults = {}
+        if pkg.name in self.variant_preferences or "all" in self.variant_preferences:
+            preferred = spack.package_prefs.preferred_variants(
+                pkg.name, configuration=spack.context.default().config, repo=self.repo
+            )
+            if not preferred and pkg.name in self.variant_preferences:
+                raise Unsupported(f"{pkg.name}: no applicable package variant defaults")
+            for name, value in preferred.items():
+                try:
+                    definitions = spack.variant.prevalidate_variant_value(pkg, value)
+                except (spack.variant.InvalidVariantValueError, KeyError, ValueError) as exc:
+                    if pkg.name in self.variant_preferences:
+                        raise Unsupported(
+                            f"{pkg.name}: invalid variant preference {value}"
+                        ) from exc
+                    # A value under "all" need not be valid for every package.
+                    continue
+                if not value.values:
+                    continue
+                if len(definitions) != len(pkg.variant_definitions(name)) or any(
+                    v.sticky for v in definitions
+                ):
+                    raise Unsupported(f"{pkg.name}: ambiguous variant preference {value}")
+                defaults[name] = value.values
+
+        # A literal `libs=static` replaces the entire default set. `libs:=static`
+        # instead pins an exact value and still pays for unused default values.
+        explicit = {}
+        for root in self.by_name.get(pkg.name, ()):
+            for name, value in root.variants.items():
+                if value.concrete or not value.values or not pkg.has_variant(name):
+                    continue
+                if not all(v.multi for _, v in pkg.variant_definitions(name)):
+                    continue
+                if name in explicit and explicit[name] != value.values:
+                    raise Unsupported(f"{pkg.name}: competing literal defaults for {name}")
+                explicit[name] = value.values
+        defaults.update(explicit)
+        self.defaults[pkg.name] = defaults
+        return defaults
+
+    def default_value(self, pkg, definition):
+        preferred = self.variant_defaults(pkg).get(definition.name)
+        return definition.make_variant(*preferred) if preferred else definition.make_default()
+
     def request(self, pkg, request):
         key = pkg.fullname
         axes = self.axes.setdefault(key, {})
@@ -656,12 +714,25 @@ class RecipeDomains:
             if not pkg.has_variant(name):
                 raise Unsupported(f"{key}: unknown variant {name}")
             definitions = pkg.variant_definitions(name)
-            if all(v.make_default().satisfies(value) for _, v in definitions):
+            defaults = [self.default_value(pkg, v) for _, v in definitions]
+            if all(default.satisfies(value) for default in defaults):
                 continue
             values = axes.setdefault(name, [])
             if value.values not in values:
                 values.append(value.values)
                 changed = True
+            if not value.concrete and name in self.variant_defaults(pkg):
+                for (_, definition), default in zip(definitions, defaults):
+                    if not definition.multi:
+                        continue
+                    # An imposed value is free and can coexist with preferred values.
+                    combined = tuple(sorted(set(default.values).union(value.values)))
+                    if "none" in combined or combined in values:
+                        continue
+                    if definition.group_validator:
+                        raise Unsupported(f"{key}: constrained multi-value preference {name}")
+                    values.append(combined)
+                    changed = True
         if changed and key in self.cached:
             del self.cached[key]
             self.matches_cache.pop(key, None)
@@ -750,28 +821,30 @@ class RecipeDomains:
         return self.releases[pkg.fullname]
 
     @staticmethod
-    def variant_costs(spec, active):
+    def variant_costs(spec, active, preferred=None):
         for name, definition in active.items():
             if name not in spec.variants:
                 continue
             values = spec.variants[name].values
-            defaults = definition.make_default().values
+            recipe_defaults = definition.make_default().values
+            defaults = preferred.get(name, recipe_defaults) if preferred else recipe_defaults
             if values == defaults:
                 continue
             if definition.multi:
                 for value in defaults:
                     if value not in values:
                         yield (name, value), 1, True
-            order = list(defaults)
+            # packages.yaml changes which values are free, not the recipe's penalty order.
+            order = list(recipe_defaults)
             if not definition.values_defined_by_validator():
-                order.extend(v for v in definition.values or () if v not in defaults)
+                order.extend(v for v in definition.values or () if v not in recipe_defaults)
             for value in values:
                 if value not in defaults:
                     weight = order.index(value) + 1 if value in order else 100
                     yield (name, value), weight, False
 
     def variant_changes(self, spec, active):
-        changes = tuple(self.variant_costs(spec, active))
+        changes = tuple(self.variant_costs(spec, active, self.defaults.get(spec.name)))
         rules = self.package_rules.get(spec.name)
         if not changes or not rules:
             return changes
@@ -792,10 +865,11 @@ class RecipeDomains:
         if pkg.name in self.version_preferences and spec.version not in versions:
             raise Unsupported(f"{pkg.name}: preferred release order includes undeclared versions")
         rank = versions.index(spec.version) if spec.version in versions else len(versions)
+        # Historical build tools may activate definitions absent from the fresh domain.
         active = {}
-        for when, definitions in self.definitions[pkg.fullname]:
+        for when, definitions in pkg.variant_items():
             if spec.satisfies(when):
-                active.update((name, variant) for name, variant, _ in definitions)
+                active.update(definitions)
         return rank, self.variant_changes(spec, active)
 
     def condition(self, when):
@@ -875,7 +949,7 @@ class RecipeDomains:
         possible.update({self.providers[n] for n in possible if n in self.providers})
         if key not in self.definitions:
             self.definitions[key] = [
-                (when, [(name, v, v.make_default()) for name, v in variants.items()])
+                (when, [(name, v, self.default_value(pkg, v)) for name, v in variants.items()])
                 for when, variants in pkg.variant_items()
                 if all(
                     not e.direct or e.spec.name in possible for e in when.edges_to_dependencies()
