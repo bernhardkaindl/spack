@@ -1,0 +1,257 @@
+# Clingo 5 and 6: replaying Spack variant edits
+
+**Keep the existing production solver.** On a 100-root MPI conflict, reusing a
+grounded clingo 5.5 control cut the measured wait from 52.47 to 29.83 seconds,
+including Spack's explanation. This required knowing a small edit domain in
+advance. Merely changing the clingo version did not consistently help. One
+development build crashed on the first, unmodified 100-root solve.
+
+The [driver](../../../../share/spack/qa/clingo_incremental.py) is QA only.
+It does not change solver selection, caching, or `when_possible`. The one
+production fix is to close the backend after inserting model facts and **before**
+loading [error_messages.lp](../../spack/solver/error_messages.lp). Otherwise
+clingo 6 rejects the secondary solve with `cannot modify or solve the program
+while a handle is open`. All three `test_error_messages` cases failed this way
+on `.post95` before the fix; all three passed on each build below afterwards.
+The pre/post 5.x conflicting `mpileaks+debug` / `mpileaks~debug` reports and
+cost vectors matched.
+
+## Builds actually exercised
+
+[Potassco](https://potassco.org/clingo/) describes clingo as a grounder plus
+solver and still labels [series 6](https://docs.potassco.org/clingo/python-api/6.0/)
+work in progress. Multi-shot operation is also available in
+[series 5](https://docs.potassco.org/clingo/python-api/5.8/).
+In the supplied clone, `master` (`21894154b673`) was 5.8.3 and **`wip`**
+(`c943c3480399`) was 5.8.4, not 6. The 6.x tree was **`wip-20`**
+(`5f6132db2438`). The two tested wheels are earlier commits on that branch,
+not builds of its tip. No clingo sources were changed.
+
+| Source / required build | Native API | Control used by Spack | Revision evidence |
+| --- | --- | --- | --- |
+| Spack bootstrap 5.5.0 | LEGACY | `clingo.Control` | bootstrap commit `2a025667090d` |
+| PyPI 5.8.3 | CFFI | `clingo.control.Control` | release `v5.8.3`, clasp 3.4.2 |
+| TestPyPI 6.0.0.post93 | V6 | `spack.solver.compat._ClingoV6Control` | `5ee2996`, clasp `40c927c` |
+| TestPyPI 6.0.0.post95 | V6 | `spack.solver.compat._ClingoV6Control` | `efd47ff`, clasp `2f50c84` |
+
+Both 6.x wheels report native `6.0.0` and clasp `4.0.0`. The module has no
+top-level `__version__`; check `clingo.core.version()` **and** the distribution
+version. The wheel's `pyclingo --version` also prints the commit. The driver
+requires `--expect`, records the module path, detected API and actual control
+class, and uses [Spack's adapter](../../spack/solver/compat.py) with `tweety`,
+`Domain`, `usc` throughout. Run each build in a new process: Spack caches the
+module, API flavor and, on 6, a shared symbol library.
+
+**Blocker:** `.post95` returned SIGSEGV in native `clingo_control_solve`
+on the fresh 100-root A below, before any edit. GDB reproduced it in
+`libclingo.so`; separate `--single-shot` and `--eq=0` probes also failed
+after grounding, before the async handle returned. This is not UNSAT or a
+timing result. `.post93` completed the same workload. The binaries differ in
+both clingo and clasp; this does not identify the defective component or
+establish behavior at the untested tip. Do not rely on an in-process Python
+exception handler to recover from a native crash.
+
+## Experiment and correctness boundary
+
+1. Run each request with a fresh [ASP solver](../../spack/solver/asp.py) and
+   no answer cache. Capture the sorted production program sent to clingo.
+   Use only the first two programs to identify changed facts by multiplicity.
+   Accept Boolean `variant_set` and `variant_default_value_from_cli` constraints,
+   possible Boolean values, literal reasons and effect messages. Ignore `% Spec:`
+   comments. Reject other changes, including different control rules. Do not
+   append a second Spack program to the first one.
+2. Ground the common rules once. For each varying fact `f` put a private choice
+   `{qa_bit(i)}.` and `f :- qa_bit(i).` in the base. For each request, including
+   the first, ground a new named part that fixes **every** bit to membership
+   in that request. Multiple identical facts count as present if any copy
+   remains. This matters for a recipe and a root sharing an `effect_msg`.
+3. The new part declares `#external qa_expired(n).` (initially false) and
+   guards its integrity constraints with `not qa_expired(n)`. The following
+   part defines that external as a fact, retiring the old pins. Never re-ground
+   `base` or redefine a Spack head. A subsequent request may combine the
+   known bits differently, but any change in the remaining program requires a
+   rebuild. The driver fails instead of quietly timing a fresh fallback.
+
+For this restricted transformation there is one allowed bit assignment per
+step. Substituting it makes every selected rule a fact and every absent rule
+inactive. Retired checks are inert and no private predicate occurs in the
+objective. Projecting away the private atoms therefore gives the original
+program's stable models and costs. This reasoning depends on grounding the
+whole mutable domain up front: adding facts later cannot restore rules already
+simplified away. It does **not** guarantee identical choices among tied optima.
+
+The driver re-runs real setup for every shot, uses Spack's model callbacks,
+spec construction, post-processing and error causation, and checks the clingo
+call counter, exhausted optimization and error objective. Spack UNSAT here
+means an **optimal error-bearing model** followed by `UnsatisfiableSpecError`,
+not a raw clingo UNSAT result. Setup errors, timeouts, incomplete searches and
+crashes are not counted as conflicts.
+
+Every shot must match its fresh result. `--reference` also checks fresh runs
+against another build. Comparison covers input order, the Spack ASP/control
+fingerprint, full cost vector, ordered root hashes, unsolved inputs and every
+returned node keyed by package and duplicate ID: hash, version, architecture,
+external flag, **actual variant values**, and dependency hashes, flags and
+virtuals. Equal cost or equal root count alone is insufficient. The complete
+diagnostic is retained. Only order among sibling `required because` lines is
+allowed to differ, with a notice; parentage, repetition and messages must match.
+Inspect the exit status as well as JSON: the driver prints the records before
+running the comparison so that a mismatch can be investigated.
+
+## Measurements
+
+Spack base `c7cd9715681e`, diagnosis fix `1a7f3c5a36f6`, QA driver
+`67238434393d`, `spack-packages` `9bf2c8fb3753`, CPython 3.12.3,
+`linux-ubuntu24.04-zen2`, GCC 13.3.0 and glibc 2.39. Empty install store,
+no environment, reuse off, `minimal` duplicates, answer cache off,
+`PYTHONHASHSEED=0`. Exploratory single process runs per build on a busy shared
+host, not medians or a ranking of releases. Fresh controls run first, so later
+calls can benefit from warm Python and filesystem caches.
+
+All times are seconds. Wall runs from parsing the requests through return or
+full diagnostic, excluding process startup, clingo import, QA graph export
+and comparison. Setup is ASP generation; load parses the instance and rules;
+solve includes optimization and model callbacks. Diagnosis is the remainder
+of `_run_clingo` after load, ground and solve on failure, including the
+secondary solve. The 120-second limit applies only to primary search. Columns
+omit ordering, reconstruction, etc. and need not sum to wall.
+
+### 100 roots: A, conflicting B, then A again
+
+Use the [HPC roots](../../../../share/spack/qa/pubgrub/baseline.py) with
+`hdf5+mpi` (A), then replace only that root by `hdf5~mpi` (B).
+`netcdf-c+mpi` and other consumers require parallel HDF5. Sorted input sizes
+were 32,862,256 and 32,862,258 bytes before the control files. Eight facts
+were guarded. Shot 0 pays for a full ground. Return A is a real re-solve,
+**not** a comparison against an answer-cache hit.
+
+| Build | Request | Setup | Load | Ground | Solve | Diagnosis | Wall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5.5.0 | fresh A | 12.05 | 2.44 | 11.83 | 19.56 | - | 49.87 |
+| | fresh B | 4.88 | 1.77 | 11.06 | 20.94 | 13.55 | 52.47 |
+| | shot 0 A | 5.58 | 2.43 | 11.00 | 23.89 | - | 48.24 |
+| | shot 1 B | 5.94 | <0.01 | 0.72 | 5.66 | 16.79 | 29.83 |
+| | shot 2 A | 5.91 | <0.01 | 0.49 | 5.19 | - | 16.03 |
+| 5.8.3 | fresh A | 10.36 | 6.34 | 21.35 | 32.44 | - | 77.24 |
+| | fresh B | 5.45 | 5.11 | 19.06 | 48.10 | 99.29 | 177.50 |
+| | shot 0 A | 3.79 | 3.37 | 14.66 | 27.56 | - | 54.02 |
+| | shot 1 B | 3.78 | <0.01 | 0.83 | 14.65 | 88.24 | 107.97 |
+| | shot 2 A | 3.87 | <0.01 | 0.57 | 5.33 | - | 14.20 |
+| 6.post93 | fresh A | 6.92 | 1.47 | 8.99 | 23.73 | - | 44.51 |
+| | fresh B | 4.82 | 1.57 | 9.70 | 26.51 | 12.83 | 55.71 |
+| | shot 0 A | 5.71 | 1.26 | 9.82 | 25.11 | - | 45.35 |
+| | shot 1 B | 4.13 | <0.01 | 0.15 | 5.20 | 12.52 | 22.47 |
+| | shot 2 A | 4.10 | <0.01 | 0.10 | 2.84 | - | 10.23 |
+
+Factoring the two supplied programs cost another 2.08 / 1.65 / 2.00 seconds
+respectively, **not** including acquiring them. Per-shot checking and edit
+construction (0.20-0.38 seconds) are in wall. For B, conflicts fell from
+246 to 62 on both 5.x builds and from 278 to 85 on `.post93`. Diagnosis
+remained expensive even after almost eliminating grounding. The initial
+ground was not uniformly faster.
+
+All three successful builds matched across all 395 nodes, 3,102 edges,
+1,876 variant entries (including `chai~mpi` in this **unified** workload),
+100 root hashes and 37 objective entries. B had error cost 1000 throughout.
+One `netcdf-c+mpi requested explicitly` sibling moved in `.post93`'s report;
+the cause trees matched. These results do not cover a different 101-root
+partial solve or establish that Chai must always have the same MPI value.
+
+### A previously unseen combination and actual rounds
+
+For HDF5 and NetCDF-C, calibrate with both `+mpi` and both `~mpi`. The
+16-switch domain also admitted the **unseen** combination `hdf5~mpi
+netcdf-c+mpi`, then restored the original request. Fresh and replayed SAT
+graphs matched exactly (54 nodes / 227 variants, then 34 / 158), including
+both MPI values flipping and flipping back. The mixed case matched the
+fresh conflict, costs and explanation across all three builds tested here.
+
+| Build | Both off: fresh / shot 1 wall | Mixed: fresh / shot 2 wall | Mixed ground | Mixed solve | Return shot 3 wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5.5.0 | 13.33 / 3.55 | 16.08 / 5.40 | 5.19 / 0.19 | 6.59 / 1.97 | 3.44 |
+| 5.8.3 | 19.36 / 4.26 | 29.03 / 11.75 | 6.63 / 0.33 | 13.94 / 5.55 | 4.56 |
+| 6.post95 | 15.97 / 4.96 | 20.35 / 6.41 | 4.77 / 0.05 | 10.78 / 2.13 | 4.63 |
+
+Separately, real `solve_in_rounds` with `hdf5~mpi netcdf-c+mpi axom chai
+umpire` solved four roots, then `netcdf-c+mpi`. All three builds agreed on
+both rounds (62 nodes / 354 variants and 38 / 196). Wall times were
+22.82 + 13.11, 36.91 + 24.95 and 29.44 + 15.45 seconds respectively
+(`.post95` under GDB). Each pass was call zero on a fresh control. ASP size
+changed from 27,732,531 to 15,246,225 bytes. The remaining root set, IDs and
+reusable specs change between passes; the fixed-domain replay is **not** a
+replacement for that algorithm.
+
+## Reproduction
+
+Use this checkout's `bin/spack`, not a shell function pointing at a different
+tree. Start without an active environment or `SPACK_SOLVER_RANDOMIZATION`.
+The following assumes an already bootstrapped legacy module and local recipe
+checkout; use the paths and compiler appropriate to the host. The QA script
+requires Python 3.8+; these 6.x wheels require CPython 3.11+ on this platform.
+
+```bash
+qa=share/spack/qa/clingo_incremental.py
+py=$(bin/spack python --path)
+legacy=$(bin/spack python -c 'from pathlib import Path; from spack.solver.compat import clingo; print(Path(clingo().__file__).parent)')
+work=$(mktemp -d)
+export PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR="$work/uv"
+export SPACK_DATA_HOME="$work/data" SPACK_STATE_HOME="$work/state"
+export SPACK_CACHE_HOME="$work/cache" SPACK_CONFIG_HOME="$work/config"
+mkdir "$SPACK_CONFIG_HOME"
+printf 'repos:\n  builtin: %s\n' /path/to/spack-packages/repos/spack_repo/builtin > "$SPACK_CONFIG_HOME/repos.yaml"
+printf 'bootstrap:\n  enable: false\n' > "$SPACK_CONFIG_HOME/bootstrap.yaml"
+cat > "$SPACK_CONFIG_HOME/packages.yaml" <<'EOF'
+packages:
+  gcc:
+    externals:
+    - spec: gcc@13.3.0 languages:='c,c++,fortran'
+      prefix: /usr
+      extra_attributes:
+        compilers: {c: /usr/bin/gcc, cxx: /usr/bin/g++, fortran: /usr/bin/gfortran}
+EOF
+uv pip install --python "$py" --target "$work/v58" --only-binary :all: clingo==5.8.3
+for n in 93 95; do
+  uv pip install --python "$py" --target "$work/v$n" --only-binary :all: --no-deps \
+    --index-url https://test.pypi.org/simple "clingo==6.0.0.post$n"
+  PYTHONPATH="$work/v$n" "$work/v$n/bin/pyclingo" --version
+done
+```
+
+Use one binding per process. For the fast checks below, the mock conflict
+printed on stderr is intentional. JSON stays local and includes module paths.
+
+```bash
+PYTHONPATH="$legacy" bin/spack -m python share/spack/qa/check_clingo_incremental.py -v
+PYTHONPATH="$legacy" bin/spack python "$qa" --expect 5.5.0 --hpc 100 \
+  --edit 'hdf5~mpi' > "$work/hpc55.json"
+PYTHONPATH="$work/v58" bin/spack python "$qa" --expect 5.8.3 --hpc 100 \
+  --reference "$work/hpc55.json" --edit 'hdf5~mpi' > "$work/hpc58.json"
+PYTHONPATH="$work/v93" bin/spack python "$qa" --expect 6.0.0.post93 --hpc 100 \
+  --reference "$work/hpc55.json" --edit 'hdf5~mpi' > "$work/hpc93.json"
+
+PYTHONPATH="$legacy" bin/spack python "$qa" --expect 5.5.0 \
+  'hdf5+mpi' 'netcdf-c+mpi' --edit 'hdf5~mpi' 'netcdf-c~mpi' --edit 'hdf5~mpi' \
+  > "$work/mpi55.json"
+PYTHONPATH="$work/v95" bin/spack python "$qa" --expect 6.0.0.post95 \
+  --reference "$work/mpi55.json" 'hdf5+mpi' 'netcdf-c+mpi' \
+  --edit 'hdf5~mpi' 'netcdf-c~mpi' --edit 'hdf5~mpi' > "$work/mpi95.json"
+PYTHONPATH="$legacy" bin/spack python "$qa" --expect 5.5.0 --rounds \
+  'hdf5~mpi' 'netcdf-c+mpi' axom chai umpire > "$work/rounds55.json"
+```
+
+Each `--edit` replaces a prefix of the **original** roots. `fresh` and `shots`
+are lists of requests, each containing its rounds. Repeat the mock checks and
+rounds with each desired `PYTHONPATH` and matching `--expect`. With pytest on
+the same Python path, run `bin/spack python -m pytest
+lib/spack/spack/test/concretization/errors.py::test_error_messages`.
+
+## Production limits
+
+This is a replay experiment, not an end-to-end speedup claim. The driver first
+solves the reference cases and retains input text. A real caller would need to
+obtain the domain cheaply, pay for setup, bound retained solver state and retire
+the control on invalidation, interruption or timeout. An identical successful
+request may already hit Spack's answer cache. Before adoption, compare against
+that path, test long edit streams, cold metadata, varying compilers, real reuse
+inventories and changing recipes, check peak memory and require no variant or
+diagnostic regressions. Resolve and retest the 6.x native failure separately.
