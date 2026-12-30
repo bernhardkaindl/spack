@@ -199,3 +199,24 @@ below is **stock / incremental**, seconds.
   tied optima, partial rounds or the default answer cache. The older
   52.47 / 29.83 s observation was a separate single replay sample. Keep
   this implementation opt-in.
+
+## Final regression check at `b350fd16a5f0`
+
+* No solver changes since the 100-root comparison. Rechecked the isolated
+  5.5.0 LEGACY binding, disabled bootstrap and worktree-local install root.
+  `bin/spack python -m pytest` on the selected `core.py` and `errors.py`
+  cases passed **46/46 in 28.75 s** (606 deselected): incremental edits,
+  invalidation, rollback, cache round trips, injected contexts, partial
+  rounds, the solver contract, diagnostics and MaxSAT fallback. The mock
+  QA driver passed **4/4 in 1.728 s**, including the expected conflicts.
+* Schema validation accepted `clingo`, `clingo-incremental` and `maxsat`,
+  and rejected an unknown value. Checked the actual factory classes for
+  all three and confirmed the default still selects the stock ASP solver.
+  In an uncached mock `hdf5+mpi` / `hdf5~mpi` sequence, allowing partial
+  optimization and randomizing the input each forced `fresh`. Returning to
+  ordinary settings after each produced `initial`. All five requests
+  grounded at call 0 and returned the requested MPI value.
+* Ruff lint and formatting passed for all seven affected Python files;
+  project mypy with silent imports found no issues in the five Spack
+  sources. `git diff --check` passed. These are focused checks, not a full
+  suite or evidence for other bindings. Ready for opt-in evaluation only.
