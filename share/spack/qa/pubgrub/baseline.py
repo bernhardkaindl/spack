@@ -2,28 +2,36 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-"""Run one unified solver trial in a fresh `spack python` process. Emit one JSON record."""
+"""Run one solver trial in a fresh `spack python` process. Emit one JSON record."""
 
 import argparse
 import contextlib
+import functools
 import json
+import multiprocessing
 import pathlib
 import platform
 import resource
 import runpy
 import subprocess
 import sys
+import tempfile
 import time
+from typing import Callable, Dict, List
+from unittest.mock import patch
 
 import spack
 import spack.concretize
 import spack.config
 import spack.context
 import spack.deptypes as dt
+import spack.repo
+import spack.solver
 import spack.solver.asp as asp
 import spack.solver.compat
 import spack.spec
 import spack.spec_filter
+import spack.subprocess_context
 import spack.traverse
 
 # Nested CPU workloads. Change only HDF5's MPI setting for the conflict twin.
@@ -47,15 +55,16 @@ class FrozenInventory:
         self.path = path
         self.load_s = 0.0
 
-    def load(self):
+    @functools.cached_property
+    def specs(self):
         start = time.perf_counter()
         with self.path.open() as stream:
-            specs = [spack.spec.Spec.from_dict(entry) for entry in json.load(stream)]
+            specs = tuple(spack.spec.Spec.from_dict(entry) for entry in json.load(stream))
         self.load_s = time.perf_counter() - start
         return specs
 
     def __call__(self, is_usable, configuration):
-        return [spack.spec_filter.SpecFilter(self.load, is_usable)]
+        return [spack.spec_filter.SpecFilter(lambda: list(self.specs), is_usable)]
 
 
 class TrialDriver(asp.PyclingoDriver):
@@ -86,6 +95,19 @@ class TrialDriver(asp.PyclingoDriver):
             return answer
         finally:
             self.clingo_wall = time.perf_counter() - start
+
+
+def graph(concrete):
+    return {
+        s.dag_hash(): {
+            "spec": str(s),
+            "external": s.external,
+            "edges": sorted(
+                (e.spec.dag_hash(), int(e.depflag), e.virtuals) for e in s.edges_to_dependencies()
+            ),
+        }
+        for s in spack.traverse.traverse_nodes(concrete)
+    }
 
 
 def measure(roots, factory=None):
@@ -133,24 +155,55 @@ def measure(roots, factory=None):
         record["models"] = int(stats["summary"]["models"]["enumerated"])
     if record["status"] == "sat":
         record["reused_hashes"] = sorted(driver.reused)
-        nodes = list(spack.traverse.traverse_nodes(concrete))
         record["cost"] = min(result.answers)[0]
         record["root_hashes"] = [s.dag_hash() for s in concrete]
-        record["nodes"] = {
-            s.dag_hash(): {
-                "spec": str(s),
-                "external": s.external,
-                "edges": sorted(
-                    (e.spec.dag_hash(), int(e.depflag), e.virtuals)
-                    for e in s.edges_to_dependencies()
-                ),
-            }
-            for s in nodes
-        }
+        record["nodes"] = graph(concrete)
     return record
 
 
-def measure_live(roots, engine, reuse=False, factory=None):
+def measure_rounds(roots, factory):
+    start = time.perf_counter()
+    spack.concretize.ensure_compilers_in_configuration()
+    specs = [spack.spec.Spec(root) for root in roots]
+    solver = asp.Solver(context=spack.context.default(), specs_factory=factory)
+    driver = TrialDriver()
+    driver.inventory_start = start
+    solver.driver = driver
+    remaining = list(range(len(specs)))
+    passes = []
+    record = {"status": "sat", "passes": passes}
+    try:
+        for result in solver.solve_in_rounds(specs):
+            solved = result.specs_by_input
+            indices = [i for i in remaining if specs[i] in solved]
+            if not indices:
+                raise RuntimeError("clingo made no progress")
+            concrete = [solved[specs[i]] for i in indices]
+            passes.append(
+                dict(
+                    status="sat",
+                    indices=indices,
+                    nodes=graph(concrete),
+                    root_hashes=[s.dag_hash() for s in concrete],
+                    eligible_hashes=sorted(driver.eligible),
+                    reused_hashes=sorted(driver.reused),
+                )
+            )
+            remaining = [i for i in remaining if specs[i] not in solved]
+    except asp.UnsatisfiableSpecError as error:
+        message = str(error)
+        status = "timeout" if message.startswith("Spack is taking more than") else "unsat"
+        record.update(
+            status=status,
+            diagnostic=message,
+            remaining=remaining,
+            eligible_hashes=sorted(driver.eligible),
+        )
+    record["wall_s"] = time.perf_counter() - start
+    return record
+
+
+def measure_live(roots, engine, reuse=False, factory=None, unify=True):
     resolve = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))["resolve"]
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -158,7 +211,9 @@ def measure_live(roots, engine, reuse=False, factory=None):
     spack.concretize.ensure_compilers_in_configuration()
     ready = time.perf_counter()
     strategy = spack.config.CONFIG.get("concretizer:duplicates:strategy")
-    record = resolve(roots, engine=engine, duplicates=strategy, reuse=reuse, specs_factory=factory)
+    record = resolve(
+        roots, engine=engine, duplicates=strategy, reuse=reuse, specs_factory=factory, unify=unify
+    )
     record["wall_s"] = time.perf_counter() - start
     record["cpu_s"] = time.process_time() - cpu
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -166,6 +221,15 @@ def measure_live(roots, engine, reuse=False, factory=None):
     record["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if "phase_s" in record:
         record["phase_s"]["compiler_check"] = ready - start
+    normalize_live(record)
+    return record
+
+
+def normalize_live(record):
+    if "passes" in record:
+        for step in record["passes"]:
+            normalize_live(step)
+        return
     if record["status"] == "sat":
         record["root_hashes"] = record.pop("roots")
         for node in record["nodes"].values():
@@ -173,6 +237,129 @@ def measure_live(roots, engine, reuse=False, factory=None):
                 (child, int(dt.canonicalize(flags)), virtuals)
                 for child, flags, virtuals in node["edges"]
             )
+
+
+class SeparateDriver(TrialDriver):
+    """Report decisions that Spack's pool does not return with the concrete spec."""
+
+    def __init__(self, directory):
+        super().__init__()
+        self.directory = directory
+        self.inventory_start = time.perf_counter()
+
+    def solve(self, setup, specs, *args, **kwargs):
+        try:
+            result = super().solve(setup, specs, *args, **kwargs)
+        except asp.UnsatisfiableSpecError as error:
+            self.report(specs, diagnostic=str(error))
+            raise
+        self.report(specs, reused_hashes=sorted(self.reused))
+        return result
+
+    def report(self, specs, **fields):
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as stream:
+            json.dump(
+                dict(root=str(specs[0]), eligible_hashes=sorted(self.eligible), **fields), stream
+            )
+        # Another worker can fail and cause the pool to terminate during a write.
+        path = pathlib.Path(stream.name)
+        path.rename(path.with_suffix(".json"))
+
+
+def separate_clingo(roots, factory):
+    specs = [spack.spec.Spec(root) for root in roots]
+    with tempfile.TemporaryDirectory() as directory:
+
+        def solver(*, context, specs_factory=None):
+            instance = asp.Solver(context=context, specs_factory=factory)
+            instance.driver = SeparateDriver(directory)
+            return instance
+
+        # Use the production dispatcher, including its pool lifetime and input ordering.
+        with patch.object(spack.solver, "create_solver", solver):
+            try:
+                concrete = spack.concretize.concretize_spec_pairs([(s, None) for s in specs])
+            except (asp.UnsatisfiableSpecError, RuntimeError) as error:
+                # The pool wraps worker exceptions in RuntimeError. Only a typed
+                # driver failure with this exact message is a solver verdict.
+                for path in pathlib.Path(directory).glob("*.json"):
+                    trace = json.loads(path.read_text())
+                    if trace.get("diagnostic") == str(error):
+                        status = (
+                            "timeout"
+                            if str(error).startswith("Spack is taking more than")
+                            else "unsat"
+                        )
+                        return dict(
+                            trace,
+                            status=status,
+                            failed_index=list(map(str, specs)).index(trace["root"]),
+                        )
+                raise
+        traces: Dict[str, List[dict]] = {}
+        for path in pathlib.Path(directory).glob("*.json"):
+            trace = json.loads(path.read_text())
+            traces.setdefault(trace["root"], []).append(trace)
+        results = []
+        if len(specs) != len(concrete):
+            raise RuntimeError("incomplete independent clingo result")
+        for abstract, spec in zip(specs, concrete):
+            if not spec.satisfies(abstract):
+                raise RuntimeError(f"incorrect root: {spec} does not satisfy {abstract}")
+            trace = traces[str(abstract)].pop()
+            results.append(
+                dict(trace, status="sat", root_hashes=[spec.dag_hash()], nodes=graph([spec]))
+            )
+        return {"status": "sat", "results": results}
+
+
+solve_root: Callable[[List[str]], dict]
+
+
+def init_worker(marshaler, solve):
+    global solve_root
+    marshaler.restore()
+    solve_root = solve
+
+
+def separate_task(item):
+    index, root = item
+    result = solve_root([root])
+    normalize_live(result)
+    result["root"] = str(spack.spec.Spec(root))
+    if result["status"] == "sat":
+        for field in ("expanded", "rounds", "domains", "reasons"):
+            del result[field]
+    return index, result
+
+
+def separate_live(roots, engine, reuse, factory, jobs):
+    live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
+    _ = spack.repo.PATH.provider_index
+    spack.concretize.ensure_compilers_in_configuration()
+    solve = functools.partial(
+        live["resolve"],
+        engine=engine,
+        duplicates=spack.config.CONFIG.get("concretizer:duplicates:strategy"),
+        reuse=reuse,
+        specs_factory=factory,
+        cache=live["RecipeCache"](),
+    )
+    state = spack.subprocess_context.GlobalStateMarshaler(serialize_env=True)
+    with multiprocessing.Pool(jobs, initializer=init_worker, initargs=(state, solve)) as pool:
+        return live["independent_results"](pool.imap_unordered(separate_task, enumerate(roots)))
+
+
+def measure_separately(roots, engine, reuse, factory, jobs):
+    start = time.perf_counter()
+    if factory:
+        _ = factory.specs  # One snapshot inherited by all forked workers.
+    if engine == "clingo":
+        record = separate_clingo(roots, factory)
+    else:
+        record = separate_live(roots, engine, reuse, factory, jobs)
+    record["wall_s"] = time.perf_counter() - start
+    record["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return record
 
 
@@ -183,7 +370,7 @@ def main():
     )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--size", type=int, choices=(10, 30, 100), default=100)
-    inputs.add_argument("--roots", nargs="+", help="explicit unified workload instead of a prefix")
+    inputs.add_argument("--roots", nargs="+", help="explicit workload instead of a prefix")
     twins = parser.add_mutually_exclusive_group()
     twins.add_argument(
         "--conflict", action="store_true", help="request serial HDF5 with MPI NetCDF"
@@ -196,6 +383,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
     parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
+    parser.add_argument("--unify", choices=("true", "false", "when_possible"), default="true")
+    parser.add_argument("--jobs", type=int, help="limit independent-root workers")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--inventory", type=pathlib.Path, help="replay a frozen local store")
     source.add_argument("--freeze-local", action="store_true", help="emit installed specs as JSON")
@@ -220,8 +409,13 @@ def main():
         roots.append(f"py-jsonschema{flag}format-nongpl")
     if args.timeout < 0:
         parser.error("--timeout must be non-negative")
+    unify = {"true": True, "false": False, "when_possible": "when_possible"}[args.unify]
+    if args.jobs is not None and (unify or args.jobs < 1):
+        parser.error("--jobs requires --unify false and a positive limit")
+    if not unify and (multiprocessing.get_start_method() != "fork" or args.engine == "pubgrub"):
+        parser.error("independent trials require fork and clingo or MaxSAT")
     settings = {
-        "unify": True,
+        "unify": unify,
         "reuse": reuse,
         "duplicates:strategy": args.duplicates,
         "concretization_cache:enable": False,
@@ -236,10 +430,18 @@ def main():
                 live = runpy.run_path(str(pathlib.Path(__file__).with_name("live.py")))
                 value = live["local_reuse"](reuse, factory)
             stack.enter_context(spack.config.CONFIG.override(f"concretizer:{path}", value))
-        if args.engine == "clingo":
+        if not unify:
+            if args.jobs:
+                stack.enter_context(spack.config.CONFIG.override("config:build_jobs", args.jobs))
+            jobs = spack.concretize._processes_for(spack.concretize.solve_kind(False), len(roots))
+            settings["jobs"] = jobs
+            record = measure_separately(roots, args.engine, reuse, factory, jobs)
+        elif args.engine == "clingo" and unify == "when_possible":
+            record = measure_rounds(roots, factory)
+        elif args.engine == "clingo":
             record = measure(roots, factory)
         else:
-            record = measure_live(roots, args.engine, reuse, factory)
+            record = measure_live(roots, args.engine, reuse, factory, unify)
         if factory:
             record["inventory_load_s"] = factory.load_s
     repo = spack.context.default().repo.repo_for_pkg("hdf5")

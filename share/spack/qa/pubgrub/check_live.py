@@ -214,6 +214,23 @@ class MockRecipes(unittest.TestCase):
 
 
 class BuiltinRecipes(unittest.TestCase):
+    def test_release_conditional_build_system(self):
+        metadata = live["Metadata"](["sz@1.4.12.3"], None, None)
+        key = metadata.domain(metadata.roots[0])
+        for version, expected in (("1.4.12.3", "autotools"), ("2.1.12.5", "cmake")):
+            self.assertEqual(
+                {
+                    node.variants["build_system"].values
+                    for node in metadata.domains[key]
+                    if str(node.version) == version
+                },
+                {(expected,)},
+            )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_build_clients_share_the_larger_group(self):
+        self.compare_graph(["py-flask"], duplicates="minimal")
+
     def test_conditional_variant_choices_remain_independent(self):
         metadata = live["Metadata"](["hdf5+cxx~shared~mpi cxxstd=17"], None, None)
         key = metadata.domain(metadata.roots[0])
@@ -269,6 +286,43 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertEqual("builtin.libsigsegv" in trial["domains"], root == "m4+sigsegv")
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_independent_roots(self):
+        roots = ["m4+sigsegv", "m4~sigsegv", "m4+sigsegv"]
+        self.assertEqual(resolve(roots)["status"], "unsat")
+        batch = resolve(roots, unify=False)
+        self.assertEqual(batch["status"], "sat", batch)
+        self.assertEqual([r["root"] for r in batch["results"]], roots)
+        for root, result in zip(roots, batch["results"]):
+            alone = resolve([root])
+            for key in ("roots", "nodes", "objective_costs", "selected"):
+                self.assertEqual(result[key], alone[key])
+
+        failed = resolve([roots[0], "libiconv@1.14"], unify=False)
+        self.assertEqual(failed["status"], "unsat", failed)
+        self.assertEqual(failed["failed_index"], 1)
+        self.assertNotIn("results", failed)
+        self.assertNotIn("m4", str(failed["reasons"]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_maximum_coverage_rounds(self):
+        roots = ["hdf5~mpi", "netcdf-c+mpi", "h5bench"]
+        result = resolve(roots, unify="when_possible", duplicates="minimal")
+        self.assertEqual(result["status"], "sat", result)
+        first, second = result["passes"]
+        self.assertEqual(first["indices"], [1, 2])
+        self.assertEqual(second["indices"], [0])
+        self.assertEqual(result["roots"], second["roots"] + first["roots"])
+        self.assertTrue(second["reused_hashes"])
+        self.assertLessEqual(set(second["reused_hashes"]), set(first["nodes"]))
+
+        failed = resolve(["m4", "libiconv@1.14"], unify="when_possible")
+        self.assertEqual(failed["status"], "unsat", failed)
+        self.assertEqual(failed["remaining"], [1])
+        self.assertEqual([step["indices"] for step in failed["passes"]], [[0]])
+        self.assertNotIn("roots", failed)
+        self.assertIn("conflicts(@1.14)", str(failed["reasons"]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_local_reuse(self):
         baseline = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))
         root = "m4+sigsegv"
@@ -276,6 +330,10 @@ class BuiltinRecipes(unittest.TestCase):
         newer = reference([root, "libsigsegv@2.16"])[0]
         self.assertEqual(older.version, newer.version)
         self.assertNotEqual(older.dag_hash(), newer.dag_hash())
+        retained = resolve([older, root], unify="when_possible")
+        self.assertEqual(retained["status"], "sat", retained)
+        self.assertEqual(retained["roots"], [older.dag_hash()] * 2)
+        self.assertEqual(retained["passes"][0]["indices"], [0, 1])
         inventory = [older, newer, older["libsigsegv"], newer["libsigsegv"]]
 
         def factory(is_usable, configuration):
@@ -308,6 +366,15 @@ class BuiltinRecipes(unittest.TestCase):
         compare([root], True, [newer, newer["libsigsegv"]])
         compare([root, "libsigsegv@2.15"], True, [older, older["libsigsegv"]])
         compare([root, "libsigsegv@2.14"], True, [])
+        separate = resolve(
+            [root, "libsigsegv", root], unify=False, reuse="dependencies", specs_factory=factory
+        )
+        self.assertEqual(separate["status"], "sat", separate)
+        first, library, repeated = separate["results"]
+        self.assertEqual(first["reused_hashes"], [newer["libsigsegv"].dag_hash()])
+        self.assertEqual(library["eligible_hashes"], [])
+        self.assertEqual(library["reused_hashes"], [])
+        self.assertEqual(first["reused_hashes"], repeated["reused_hashes"])
         # Retain the old build tool inside M4 without pinning the separate fresh root.
         trial = compare([root, "gmake@4.3"], True, [newer, newer["libsigsegv"]])
         self.assertIn(newer["gmake"].dag_hash(), trial["nodes"])

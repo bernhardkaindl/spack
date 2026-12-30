@@ -824,7 +824,7 @@ parity unless explicitly identified as implementation-specific.
 | Setting and shipped behavior | Today | Implementation and parity check |
 | --- | --- | --- |
 | `force` (normally off) | Shared | Keep [environment preparation](../../spack/environment/environment.py) in charge of clearing or retaining concrete roots. Test incremental additions, included environments, group `needs`, forced re-solves and unchanged lockfiles on failure. This is not `reuse: false`. |
-| `unify: true` or `false` | Partial | Joint QA solve only. Reuse Spack's joint and separate dispatch, preserving concrete inputs, duplicates in the input list, order, worker configuration and UI events. Conflicting root pins must fail together but succeed separately. |
+| `unify: true` or `false` | Partial | [P3.3](#p33-independent-roots) compares joint and separate QA solves. Conflicting pins can succeed separately. Still need production dispatch for the new backend, retained concrete inputs and UI events. |
 | `unify: when_possible` | Missing | Implement [rounds](../../spack/solver/when_possible.lp): maximize the number of jointly solved inputs per round, then apply policy; disable skipped inputs' conditions, offer solved closures for reuse, retry the remainder and require progress. A greedy split is not equivalent. |
 | `reuse: true`, `false`, `dependencies` or mapping | Partial | [P3.1](#p31-exact-local-reuse) checks the three modes with a local store and [ReusableSpecsSelector](../../spack/solver/reuse.py). Still need arbitrary `roots`, `include`, `exclude`, `from` (`local`, `buildcache`, `external`, `environment`), source overrides, environment `path` and the environment factory. Test mirror and included-environment hashes and exclusions. |
 | `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | P2 supports `none` and a subset of `minimal` for build-only edges, with configured default and per-name limits. Share the [counter policy](../../spack/solver/input_analysis.py) before ASP emission. Complete virtual, compiler and nested unification handling. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
@@ -982,7 +982,7 @@ the conflict. These historical API measurements exclude startup; rerun the
 current clingo version alongside the candidate, including any shared speedups.
 
 **Build the comparison around real dispatch.** The current
-[baseline](../../../../share/spack/qa/pubgrub/baseline.py) forces joint solves
+[baseline](../../../../share/spack/qa/pubgrub/baseline.py) defaults to joint solves
 with reuse and answer caching disabled. Keep that control, but add paired
 CLI, [spec-pair](../../spack/concretize.py) and [environment](../../spack/environment/environment.py)
 runs. Changing a YAML value and still calling `Solver.solve` would not test
@@ -1724,8 +1724,8 @@ repository still has a separate, deliberately small fixture adapter.
   uses a linear-size at-most-one encoding for domains wider than six.
 - For builtins minimize release rank and changes from defaults for roots,
   then the same two costs for dependencies. With `minimal`, next minimize
-  secondary slots, build edges missing their first permitted release and
-  route indices. Break remaining ties by guard guesses. This **approximates**
+  secondary slots, route indices and then build edges missing their first
+  permitted release (order updated in P3.3). Break remaining ties by guard guesses. This **approximates**
   the [clingo priorities](../../spack/solver/concretize.lp); it does not
   charge a different version rank for a different guard bit. Plain streaming
   PubGrub can retry one ordering for tied root variants and expensive private
@@ -2178,9 +2178,94 @@ done
 rm "$inventory"
 ```
 
-**Next: P3.3, independent roots.** Benchmark `unify: false` against Spack's
-independent concretization path. Share read-only inventory and recipe data
-within a request but isolate each root's eligibility, choices, cuts and
-objectives. Start with two incompatible roots that succeed separately,
-then measure large root lists and one individually impossible root. Track
-total elapsed time and peak memory, including compiler and worker setup.
+### P3.3: Independent roots
+
+With `--unify false`, the [baseline](../../../../share/spack/qa/pubgrub/baseline.py)
+calls Spack's [spec-pair dispatcher](../../spack/concretize.py) for clingo,
+not a joint solve with a different configuration value. A driver records
+the eligible and actually reused hashes per root, including decisions
+that cannot be inferred from the final hashes. The MaxSAT benchmark uses
+the same process limit and a Linux `fork` pool. The
+[live API](../../../../share/spack/qa/pubgrub/live.py) also accepts
+`resolve(roots, engine="maxsat", unify=False)` for sequential checks.
+This is QA support, not a new production configuration option.
+
+Load one frozen local inventory before forking. Within a worker reuse
+release ordering, host externals and the selector, **not** its selection.
+Recompute eligibility for each root. Each solve has its own filtered
+variant definitions, domains, cuts, objectives and Rust worker. Restore
+input order, including repeats. On failure return the failing index and
+diagnostic instead of exposing partial results. With several impossible
+roots the first failure observed in parallel need not be the lowest index.
+
+The first 100-root comparison failed at two roots and was discarded:
+
+- `adios` selected `sz@1.4.12.3` with an illegal CMake default. Check
+  conditional variant values against each candidate and again on the
+  reconstructed graph. Expand alternatives only when the default is
+  invalid: enumerating every guarded alternative produced 2,740 LLVM
+  candidates and slowed down several Python roots. Dependency-guarded
+  values and invalid multi-valued defaults remain unsupported.
+- `py-flask` selected the same two wheel releases as clingo but assigned
+  six unconstrained clients to the wrong one. Minimize build route indices
+  before per-edge release preferences. This groups those clients with the
+  two bootstrap clients rather than the one requiring the newer tool.
+  Neither fix switches on a package name. Route costs still approximate
+  clingo's per-parent build-set IDs when several tools can split.
+
+#### P3.3 paired results
+
+Linux Ubuntu 24.04, Zen 2, Python 3.12.3, clingo 5.5.0, Spack base
+`26fc035de8ae`, recipes `9bf2c8fb3753`, `minimal` duplicates, answer cache
+off, 86 local inventory records when enabled. Two fresh-process pairs per
+case, reversing order. Times are median seconds for the whole request,
+including startup, compiler setup, pool work, result collection and shutdown.
+Memory is the median sampled peak **process-tree PSS** in MiB, including Rust,
+sampled about every 200 ms. Short peaks can be missed.
+
+| Independent workload | Jobs | Reuse | clingo s | MaxSAT s | clingo MiB | MaxSAT MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `hdf5~mpi`, `netcdf-c+mpi` | 2 | false | 16.327 | 1.473 | 2053 | 106 |
+| `m4+sigsegv`, `libiconv@1.14` (failure) | 2 | false | 25.522 | 0.932 | 2058 | 49 |
+| HPC 10 | 8 | false | 75.163 | 3.200 | 7474 | 333 |
+| HPC 30 | 8 | true | 126.388 | 4.237 | 8442 | 449 |
+| M4 variants and `libsigsegv` | 1 | dependencies | 33.236 | 1.392 | 1202 | 92 |
+| HPC 100 | 8 | true | 343.076 | 18.141 | 8191 | 620 |
+
+The first four controls were timed before the two fixes and rechecked
+against their saved clingo results afterwards. Both engines attributed the
+impossible root to index 1 and the GCC conflict. The single-worker case
+had 72, 75 and 80 eligible hashes in succession. On HPC 100, both pairs
+matched every ordered root hash, typed edge, eligible and reused hash:
+5,201 nodes, 32,616 edges and 2,672 reuse decisions summed across roots,
+not unique across the request. The process ranges were 324.168–361.984 s
+and 18.027–18.256 s respectively (18.9x at the medians). A separate
+`unify: true` control with the same inventory still matched at 35.358 s
+versus 14.867 s. These are exploratory measurements on a shared host,
+not a claim of parity across configurations.
+
+After the P2 build, reproduce with:
+
+```bash
+qa=share/spack/qa/pubgrub
+inventory=$(mktemp)
+bin/spack python "$qa/baseline.py" --freeze-local > "$inventory"
+compare() {
+    python3 "$qa/paired.py" --maxsat-only --duplicates minimal --pairs 2 \
+        --inventory "$inventory" "$@"
+}
+compare --unify false --case serial-hdf5 --case independent-conflict --case hpc-10
+compare --unify false --reuse true --case hpc-30 --case hpc-100
+compare --unify false --jobs 1 --reuse dependencies --case independent-reuse
+compare --unify true --reuse true --case hpc-100
+rm "$inventory"
+```
+
+**Next: P3.4, `unify: when_possible`.** Match
+[Spack's rounds](../../spack/solver/asp.py) and
+[input objective](../../spack/solver/when_possible.lp). Maximize the
+number of jointly solved roots before ordinary preferences, disable all
+constraints from skipped inputs and offer solved closures for reuse in
+later rounds. Compare per-round coverage, final graphs and progress on
+compatible roots, conflicting subsets, retained roots and an impossible
+remainder. Measure the full request, not only the first round.

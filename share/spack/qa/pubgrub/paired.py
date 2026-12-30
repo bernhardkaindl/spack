@@ -35,6 +35,10 @@ for count in range(1, len(IO_ADDITIONS) + 1):
 DEFAULT_CASES = tuple(CASES)
 CASES["wheel-bootstrap"] = ["py-wheel@0.48.0"]
 CASES["m4-rebuild"] = ["m4+sigsegv", "libsigsegv@2.15"]
+CASES["independent-reuse"] = ["m4+sigsegv", "libsigsegv", "m4~sigsegv"]
+CASES["independent-conflict"] = ["m4+sigsegv", "libiconv@1.14"]
+CASES["rounds-conflict"] = CASES["independent-conflict"]
+CASES["rounds-split"] = ["hdf5~mpi", "netcdf-c+mpi", "h5bench"]
 HPC = {f"hpc-{size}": size for size in (10, 30, 100)}
 HPC["serial-hdf5-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
@@ -60,7 +64,31 @@ def rust_rss(pid):
     return 0
 
 
-def trial(engine, case, duplicates, reuse="false", inventory=None):
+def tree_pss(pid):
+    """Sample the pool and Rust workers without counting shared pages once per fork."""
+    pending = [pid]
+    seen = set()
+    total = 0
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        path = pathlib.Path("/proc") / str(current)
+        try:
+            for children in path.glob("task/*/children"):
+                pending.extend(map(int, children.read_text().split()))
+            with (path / "smaps_rollup").open() as stream:
+                for line in stream:
+                    if line.startswith("Pss:"):
+                        total += int(line.split()[1])
+                        break
+        except (ProcessLookupError, FileNotFoundError):
+            continue  # The worker exited between enumeration and sampling.
+    return total
+
+
+def trial(engine, case, duplicates, reuse="false", inventory=None, unify="true", jobs=None):
     command = [
         str(SPACK),
         "python",
@@ -71,7 +99,11 @@ def trial(engine, case, duplicates, reuse="false", inventory=None):
         duplicates,
         "--reuse",
         reuse,
+        "--unify",
+        unify,
     ]
+    if jobs:
+        command.extend(("--jobs", str(jobs)))
     if inventory:
         command.extend(("--inventory", str(inventory)))
     if case in HPC:
@@ -84,26 +116,30 @@ def trial(engine, case, duplicates, reuse="false", inventory=None):
         command.extend(("--roots", *CASES[case]))
     start = time.perf_counter()
     peak = 0
+    separate = unify == "false"
+    limit = 180 * (HPC.get(case) or len(CASES[case])) if separate else 180
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     ) as proc:
         while True:
             try:
-                stdout, stderr = proc.communicate(timeout=0.02)
+                stdout, stderr = proc.communicate(timeout=0.2 if separate else 0.02)
                 break
             except subprocess.TimeoutExpired:
-                if time.perf_counter() - start > 180:
+                if time.perf_counter() - start > limit:
                     proc.kill()
                     proc.communicate()
-                    return {"status": "timeout", "diagnostic": "180 s worker limit"}
-                if engine != "clingo":
+                    return {"status": "timeout", "diagnostic": f"{limit} s worker limit"}
+                if separate:
+                    peak = max(peak, tree_pss(proc.pid))
+                elif engine != "clingo":
                     peak = max(peak, rust_rss(proc.pid))
         if proc.returncode:
             raise RuntimeError(f"{engine} worker failed: {stderr}")
     elapsed = time.perf_counter() - start
     record = json.loads(stdout)
     record["process_wall_s"] = elapsed
-    record["rust_sampled_peak_kib"] = peak
+    record["tree_sampled_peak_pss_kib" if separate else "rust_sampled_peak_kib"] = peak
     return record
 
 
@@ -174,6 +210,19 @@ def same_jupyter_conflict(clingo, pubgrub):
     return True
 
 
+def same_dag(clingo, pubgrub):
+    if clingo["status"] != "sat" or pubgrub["status"] != "sat":
+        return "unexpected verdict"
+    if clingo.get("eligible_hashes", []) != pubgrub.get("eligible_hashes", []):
+        return "different inventories"
+    if clingo.get("reused_hashes", []) != pubgrub.get("reused_hashes", []):
+        return "different reuse decisions"
+    if clingo["root_hashes"] != pubgrub["root_hashes"]:
+        return "different roots"
+    graphs = [{h: n["edges"] for h, n in r["nodes"].items()} for r in (clingo, pubgrub)]
+    return "same DAG" if graphs[0] == graphs[1] else "different graphs"
+
+
 def agreement(case, clingo, pubgrub):
     for status in ("timeout", "unsupported"):
         if status in (clingo["status"], pubgrub["status"]):
@@ -183,6 +232,46 @@ def agreement(case, clingo, pubgrub):
             return "different inputs"
     if clingo.get("eligible_hashes", []) != pubgrub.get("eligible_hashes", []):
         return "different inventories"
+    if clingo["settings"]["unify"] == "when_possible":
+        if len(clingo["passes"]) != len(pubgrub["passes"]):
+            return "different number of rounds"
+        remaining = set(range(len(clingo["roots"])))
+        for i, (left, right) in enumerate(zip(clingo["passes"], pubgrub["passes"])):
+            indices = left["indices"]
+            if not indices or indices != right["indices"] or not remaining.issuperset(indices):
+                return f"round {i}: different coverage"
+            remaining.difference_update(indices)
+            check = same_dag(left, right)
+            if check != "same DAG":
+                return f"round {i}: {check}"
+        if case not in ("rounds-conflict", "conflict"):
+            if not remaining and clingo["status"] == pubgrub["status"] == "sat":
+                return "same DAG"
+            return "incomplete round solve"
+        if remaining != {clingo["roots"].index("libiconv@1.14")} or not all(
+            r.get("remaining") == sorted(remaining) for r in (clingo, pubgrub)
+        ):
+            return "wrong failing remainder"
+        case = "conflict"
+    if not clingo["settings"]["unify"]:
+        if case in ("conflict", "independent-conflict"):
+            index = clingo["roots"].index("libiconv@1.14")
+            if not all(r.get("failed_index") == index for r in (clingo, pubgrub)):
+                return "wrong failing root"
+            case = "conflict"
+        else:
+            if not all(
+                r["status"] == "sat" and len(r["results"]) == len(r["roots"])
+                for r in (clingo, pubgrub)
+            ):
+                return "incomplete independent solve"
+            for i, (left, right) in enumerate(zip(clingo["results"], pubgrub["results"])):
+                if left["root"] != right["root"] or left["root"] != clingo["roots"][i]:
+                    return f"root {i}: different input order"
+                check = same_dag(left, right)
+                if check != "same DAG":
+                    return f"root {i} ({left['root']}): {check}"
+            return "same DAG"
     if case == "jupyter-conflict":
         if same_jupyter_conflict(clingo, pubgrub):
             return "same conflict"
@@ -216,17 +305,23 @@ def agreement(case, clingo, pubgrub):
             ):
                 return "same conflict"
         return "unexpected conflict result"
-    if clingo["status"] != "sat" or pubgrub["status"] != "sat":
-        return "unexpected verdict"
-    if clingo.get("reused_hashes", []) != pubgrub.get("reused_hashes", []):
-        return "different reuse decisions"
-    if clingo["root_hashes"] != pubgrub["root_hashes"]:
-        return "different roots"
-    graphs = [{h: n["edges"] for h, n in r["nodes"].items()} for r in (clingo, pubgrub)]
-    return "same DAG" if graphs[0] == graphs[1] else "different graphs"
+    return same_dag(clingo, pubgrub)
 
 
 def cold_difference(live, cold, *, strict):
+    if "passes" in live:
+        for i, (left, right) in enumerate(zip(live["passes"], cold["passes"])):
+            difference = cold_difference(left, right, strict=strict)
+            if difference:
+                return f"round {i}: {difference}"
+        if live["status"] == "sat":
+            return None
+    if "results" in live:
+        for i, (left, right) in enumerate(zip(live["results"], cold["results"])):
+            difference = cold_difference(left, right, strict=strict)
+            if difference:
+                return f"root {i}: {difference}"
+        return None
     if live["status"] == "unsat":
         if strict and live["reasons"] != cold["reasons"]:
             return "different conflict reasons"
@@ -255,6 +350,8 @@ def main():
     parser.add_argument("--case", action="append", choices=(*CASES, *HPC))
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="none")
     parser.add_argument("--reuse", choices=("false", "true", "dependencies"), default="false")
+    parser.add_argument("--unify", choices=("true", "false", "when_possible"), default="true")
+    parser.add_argument("--jobs", type=int, help="limit independent-root workers")
     parser.add_argument("--inventory", type=pathlib.Path, help="frozen local store JSON")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
@@ -267,6 +364,14 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if args.unify != "true" and not args.maxsat_only:
+        parser.error("independent and round trials require --maxsat-only")
+    if args.unify != "when_possible" and any(c.startswith("rounds-") for c in args.case or ()):
+        parser.error("round cases require --unify when_possible")
+    if args.jobs is not None and (args.unify != "false" or args.jobs < 1):
+        parser.error("--jobs requires --unify false and a positive limit")
+    if args.unify != "false" and any(c.startswith("independent-") for c in args.case or ()):
+        parser.error("independent cases require --unify false")
     if args.check_cold and not args.maxsat_only:
         parser.error("--check-cold requires --maxsat-only")
     if args.reuse != "false" and not (args.maxsat_only and args.inventory):
@@ -285,7 +390,15 @@ def main():
         for i in range(args.pairs):
             order = engines if i % 2 == 0 else engines[::-1]
             results = {
-                engine: trial(engine, case, args.duplicates, args.reuse, args.inventory)
+                engine: trial(
+                    engine,
+                    case,
+                    args.duplicates,
+                    args.reuse,
+                    args.inventory,
+                    args.unify,
+                    args.jobs,
+                )
                 for engine in order
             }
             checks = {

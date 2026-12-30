@@ -121,6 +121,7 @@ If you're new to Spack and want to start using it, see :doc:`getting_started`, o
    :caption: Advanced Topics
 
    advanced_topics
+   solver/maxsat
 
 .. toctree::
    :maxdepth: 2
