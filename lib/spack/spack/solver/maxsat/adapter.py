@@ -276,7 +276,7 @@ def compiler_families(edges, languages=LANGUAGES):
 
 
 class GccRuntime:
-    """Recognize the GCC recipe's runtime rules for a single shared compiler."""
+    """Recognize the GCC recipe's runtime and link/run propagation rules."""
 
     def __init__(self, compiler, repo):
         self.version = compiler.version
@@ -315,7 +315,6 @@ class GccRuntime:
         self.runtime = Spec(f"{self.package}{impose}")
 
     def propagate(self, constraint, *, when):
-        # Every build uses the same GCC key, so the link/run upper bound holds by equality.
         if self.package != "*" or when != self.guard or constraint != f"gcc@:{self.version}":
             raise Unsupported(f"unmodeled GCC propagation: {constraint} when {when}")
 
@@ -610,6 +609,7 @@ class RecipeDomains:
         self.package_rules = cache.package_rules
         self.family_choices = {}
         self.shared_families: Tuple[str, ...] = ()
+        self.compiler_slots: Dict[str, List[int]] = {}
         self.families = {}
         self.unmixed_family = None
         self.checked_roots = False
@@ -1747,6 +1747,49 @@ class Metadata:
             self.cache.compiler_targets[cache_key] = supported
         return self.cache.compiler_targets[cache_key]
 
+    def configure_compiler_slots(self):
+        """Reserve two compiler slots only when both installations are mandatory."""
+        if len(self.compiler_requests) < 2:
+            return
+        for family, key in (("gcc", "builtin.gcc"), ("llvm", CLANG)):
+            pins = [
+                edge.spec
+                for edges in self.compiler_requests.values()
+                for edge in edges
+                if edge.spec.name == family
+            ]
+            if len(pins) < 2:
+                continue
+            domain = self.externals.get(key, ())
+            matches = [{i for i, s in enumerate(domain) if s.satisfies(pin)} for pin in pins]
+            if set.intersection(*matches):
+                continue
+            required = set.union(*matches)
+            if (
+                len(required) != 2
+                or len(pins) != len(self.compiler_requests)
+                or any(len(edges) != 1 for edges in self.compiler_requests.values())
+                or any(len(group) != 1 for group in matches)
+                or any(self.virtuals[lang] != family for lang in LANGUAGES)
+                or self.compiler_exceptions is not None
+                or self.inventory
+                or self.root_pins
+                or self.cache.package_rules
+                or self.cache.default_rules
+                or family in self.cache.version_preferences
+                or any(root.name in ("gcc", "llvm", "gcc-runtime") for root in self.roots)
+            ):
+                raise Unsupported(f"ambiguous or non-fresh {family} compiler slots")
+            if self.max_dupes(family) < 2:
+                raise Unsupported(f"not enough compiler slots for {family}")
+            slots = sorted(required, key=lambda i: domain[i].version, reverse=True)
+            if domain[slots[0]].version == domain[slots[1]].version:
+                raise Unsupported(f"same-version {family} compiler slots")
+            order = self.recipes.compiler_versions(self.repo.get_pkg_class(family), domain)
+            if order.index(domain[slots[0]].version) > order.index(domain[slots[1]].version):
+                raise Unsupported(f"non-monotone {family} compiler preferences")
+            self.recipes.compiler_slots[key] = slots
+
     def index_reuse(self, factory):
         from spack.externals_config import external_config_with_implicit_externals
         from spack.solver.reuse import ReusableSpecsSelector
@@ -1891,7 +1934,12 @@ class Metadata:
                 runtimes = {
                     c.version: GccRuntime(c, self.repo) for c in self.externals["builtin.gcc"]
                 }
-                self.domains[key] = candidates(pkg, list(runtimes))
+                versions = list(runtimes)
+                if self.recipes and "builtin.gcc" in self.recipes.compiler_slots:
+                    # The runtime must satisfy both lower bounds and use an active GCC.
+                    newest = self.recipes.compiler_slots["builtin.gcc"][0]
+                    versions = [self.externals["builtin.gcc"][newest].version]
+                self.domains[key] = candidates(pkg, versions)
                 if self.recipes:
                     variants = []
                     # One runtime may serve clients built for incomparable targets.
@@ -2065,6 +2113,8 @@ class Metadata:
         if compiled:
             if any(r.flags != dt.BUILD for r in languages):
                 raise Unsupported(f"{key}: expected build-only compiler dependencies")
+            if self.recipes.compiler_slots and any(r.spec.name == "fortran" for r in languages):
+                raise Unsupported("multiple compiler releases with Fortran")
             compilers = {
                 r.spec.name: self.compiler_for(key, r.spec.name, index) for r in languages
             }
@@ -2097,12 +2147,15 @@ class Metadata:
     def route_builds(self, key, index, requires, flags):
         # Merge all constraints from this parent before letting it choose a slot.
         for child, allowed in list(requires.items()):
-            if child in self.proxies or child in self.externals or flags[child] != dt.BUILD:
+            if child in self.proxies or flags[child] != dt.BUILD:
+                continue
+            compilers = self.recipes.compiler_slots.get(child) if self.recipes else None
+            if child in self.externals and not compilers:
                 continue
             pkg = self.packages[child]
             if not {"build-tools", "compiler"}.intersection(getattr(pkg, "tags", ())):
                 continue
-            limit = self.max_dupes(pkg.name)
+            limit = len(compilers) if compilers else self.max_dupes(pkg.name)
             if limit == 1:
                 continue
             if self.recipes and child in self.recipes.root_flags:
@@ -2126,12 +2179,21 @@ class Metadata:
                     self.domains[slot] = self.domains[child]
                     self.packages[slot] = pkg
                     self.new_domains[slot] = list(range(len(self.domains[child])))
-                for penalty, group in enumerate((first, allowed - first)):
+                    if compilers:
+                        self.externals = {**self.externals, slot: domain}
+                # A mandatory compiler hash is charged once. On otherwise free
+                # edges prefer the newer release, not the first configured one.
+                groups = (
+                    (allowed & {compilers[number]},) if compilers else (first, allowed - first)
+                )
+                for penalty, group in enumerate(groups):
                     if group:
                         choice = len(choices)
                         choices.append(choice)
                         self.choices[route, choice] = (slot, group)
-                        self.route_costs[route, choice] = (penalty, number)
+                        self.route_costs[route, choice] = (
+                            (number, 0) if compilers else (penalty, number)
+                        )
                         self.origins[route, choice, slot] = origins
             self.new_domains[route] = choices
             del requires[child]
@@ -2228,7 +2290,9 @@ class Metadata:
                 if (key, index) not in self.rejected:
                     cache[index] = (rules, self.compiler_conflicts.get((key, index), ()))
             self.rules[key, index] = rules
-            compiler_requests = () if self.partial else self.compiler_requests.get(key, ())
+            compiler_requests = self.compiler_requests.get(key, ())
+            if self.partial and not (self.recipes and self.recipes.compiler_slots):
+                compiler_requests = ()
             if compiler_requests:
                 languages = {r.spec.name for r in rules if r.spec.name in (*LANGUAGES, "fortran")}
                 if not languages or any(
@@ -2613,11 +2677,48 @@ class Metadata:
                     ):
                         raise Unsupported(f"compiler mixing is disabled for {language}")
 
+    def gcc_bound_problem(self, selected):
+        """A GCC client bounds its link/run descendants' GCC, not build-only tools."""
+        pending = []
+        routes = {}
+        for (parent, index, child), route in self.routes.items():
+            if child != "builtin.gcc" or selected.get(parent) != index:
+                continue
+            slot, _ = self.choices[route, selected[route]]
+            if slot == child:
+                routes[parent] = route
+            else:
+                pending.append((parent, (route,)))
+        # Only two versions are active. Follow the older clients' selected
+        # paths and cut any path ending at a newer client, except the runtime.
+        seen = set()
+        while pending:
+            parent, path = pending.pop()
+            if parent in seen or parent == "builtin.gcc-runtime":
+                continue
+            seen.add(parent)
+            if parent in routes:
+                keys = {k: [selected[k]] for k in path + (routes[parent],)}
+                return f"{parent}: newer GCC than a link/run dependent", keys
+            for child, flags in self.edges.get((parent, selected[parent]), {}).items():
+                if not flags & (dt.LINK | dt.RUN):
+                    continue
+                source = path + (parent,)
+                if child in self.proxies:
+                    source += (child,)
+                    child, _ = self.proxies[child][selected[child]]
+                pending.append((child, source))
+        return None
+
     def reconstruct(self, selected):
         if (
             CLANG in selected
             and "builtin.llvm" in selected
-            and (self.requires_fresh_builds or self.max_dupes("llvm") < 2)
+            and (
+                self.requires_fresh_builds
+                or self.max_dupes("llvm") < 2
+                or CLANG in self.recipes.compiler_slots
+            )
         ):
             raise Unsupported("compiler mixing policy with LLVM as both compiler and library")
         nodes: Dict[str, Spec] = {}
@@ -2868,7 +2969,16 @@ def cut_cycle(metadata, packages, selected):
 
 def unification_problem(metadata, selected, nodes=None):
     """Check root and sibling build sets, including their link/run/test closures."""
-    if metadata.partial and metadata.compiler_requests:
+    if metadata.recipes and metadata.recipes.compiler_slots:
+        if metadata.partial and any(
+            selected[f"@input:{i}"] for i in range(len(metadata.original_roots))
+        ):
+            raise Unsupported("partial coverage cannot reserve both compiler slots")
+        if "builtin.gcc" in metadata.recipes.compiler_slots:
+            problem = metadata.gcc_bound_problem(selected)
+            if problem:
+                return problem
+    elif metadata.partial and metadata.compiler_requests:
         for i, request in enumerate(metadata.original_roots):
             proxy = f"@input:{i}"
             if selected[proxy]:
@@ -3290,7 +3400,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                 runtime = child == "builtin.gcc-runtime"
                                 costs_by_target = runtime_costs if runtime else target_costs
                                 costs_by_target[child, i] = weight
-                    compiler = child in ("builtin.gcc", CLANG)
+                    compiler = metadata.slots.get(child, child) in ("builtin.gcc", CLANG)
                     if metadata.recipes and (compiler or pkg.fullname in metadata.recipes.costs):
                         inputs = inputs_by_key.get(child, {})
                         if inputs:
@@ -3859,6 +3969,8 @@ def solve_round(
                 metadata.index_reuse(specs_factory)
         if metadata.dependency_requests and metadata.inventory:
             raise Unsupported("dependency constraints with reusable or external recipes")
+        if native:
+            metadata.configure_compiler_slots()
         ready = time.perf_counter()
         restarts = 0
         stream = engine == "pubgrub" and not metadata.limits

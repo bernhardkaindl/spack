@@ -9,10 +9,10 @@ library built from the same package. Check the reconstructed graph, not just
 the worker's assignment. Never present a failure in a restricted provider
 domain as proof that Spack cannot solve the request.
 
-Exact agreement on which compiler builds *unconstrained* dependencies is a
-separate optimization. It can wait for an opt-in integration if deviations
-are disclosed and users can retain clingo. Keep the following outside the
-initial supported scope and route to clingo before claiming production support:
+An unexpected variant or hash on an *unconstrained* tool is also a
+regression. Check choices throughout the DAG, not just on the requested
+packages. Keep the following outside the supported scope and route to
+clingo before claiming production support:
 
 - Flang or competing C/C++ compiler families on **one** unified package.
   Partial unification with mixing enabled supports direct GCC and Clang
@@ -22,8 +22,8 @@ initial supported scope and route to clingo before claiming production support:
   via the LLVM recipe. Do not infer it from the Clang version. The detected
   external Clang 18 and 20 specs used here had no GCC build edge.
 - Policies requiring a compiler per dependency, a non-default compiler
-  preference hierarchy (including propagated `%%` requests), or different
-  versions of a family on different nodes.
+  preference hierarchy (including propagated `%%` requests), or more
+  than two installations of a family on different nodes.
 
 ## Choosing an external within a compiler family
 
@@ -55,8 +55,8 @@ both. Clang for C/C++ with GCC for Fortran is legal even when mixing is
 disabled. The GCC runtime's build dependency on GCC is not a language edge.
 
 Different roots in a unified solve can explicitly request GCC and Clang.
-The adapter selects one eligible external per family. Using both for C
-requires two `c` virtual slots, and likewise for C++. The default `minimal`
+With both families requested, select one eligible external per family.
+Using both for C requires two `c` virtual slots, and likewise for C++. The default `minimal`
 duplicate policy provides two of each; `none` provides one. An allow-list
 does not override a duplicate limit.
 
@@ -112,10 +112,35 @@ bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_compiler_unmixing \
   BuiltinRecipes.test_native_unified_mixed_compilers \
   BuiltinRecipes.test_native_partial_compilers \
+  BuiltinRecipes.test_native_separate_compiler_versions \
   BuiltinRecipes.test_native_partial_compiler_limits \
   BuiltinRecipes.test_native_compiler_policy_guards \
   BuiltinRecipes.test_native_mixed_compiler_guards
 ```
+
+## Two required releases of one compiler family
+
+For fresh C/C++ clients the factory can reserve two build slots when each
+direct compiler request identifies a single configured installation, and
+both releases must be active. For example, `m4 %gcc@12` and `zlib-ng
+%gcc@14` must not be split across two `when_possible` rounds just because
+they both use GCC. Other clients may be unpinned. On otherwise free edges
+the newer installation wins once both compiler variant costs are paid.
+
+The shared `gcc-runtime` must match the newer active GCC. The older GCC
+client also propagates a compiler upper bound through **link and run**
+edges, not through pure build edges or to the runtime itself. Cut a
+violating selected path and let the worker reconsider the build slots.
+In the example, `libsigsegv` stays on GCC 12 but `gmake` can use GCC 14.
+For Clang there is no such GCC propagation: `m4 %llvm@18` and `zlib-ng
+%llvm@20` can both use Clang 20 tools and libraries.
+
+Check the package slot cap and active language caps separately. Retry
+with stock clingo on ambiguous installations, unsupported policy or
+inventory combinations, Fortran, or if a request must actually be
+deferred: the reserved slots rely on **both** pins being mandatory.
+Competing requests on the same package still use ordinary partial
+selection. A restricted slot failure is never a proof of unsatisfiability.
 
 ## Literal compiler flags
 

@@ -849,6 +849,7 @@ class BuiltinRecipes(unittest.TestCase):
                 actual = spack.solver.create_solver(context=context).solve(inputs).specs
         self.assert_variant_parity(expected, actual)
         self.assertCountEqual(compiler_edges(expected), compiler_edges(actual))
+        self.assertEqual([s.dag_hash() for s in expected], [s.dag_hash() for s in actual])
         return actual
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
@@ -1098,6 +1099,71 @@ class BuiltinRecipes(unittest.TestCase):
                 )
                 self.assertEqual(result.specs[0]["c"].name, "gcc")
                 self.assertEqual(result.specs[1]["c"].name, "llvm")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_separate_compiler_versions(self):
+        externals = live.host_toolchain(spack.context.default())
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "concretizer:duplicates:strategy", "minimal"
+        ):
+            for key in ("builtin.gcc", live.CLANG):
+                with self.subTest(compiler=key):
+                    family = "gcc" if key == "builtin.gcc" else "llvm"
+                    hosts = externals.get(key, ())
+                    versions = [s.version for s in hosts]
+                    unique = sorted(
+                        s.version
+                        for s in hosts
+                        if versions.count(s.version) == 1 and s.satisfies("cxx")
+                    )
+                    if len(unique) < 2:
+                        self.skipTest(f"requires two unambiguous {family} releases")
+                    older, newer = unique[0], unique[-1]
+                    requests = [f"m4 %{family}@={older}", f"zlib-ng %{family}@={newer}"]
+                    (partial,) = self.assert_compiler_round_parity(requests)
+                    actual = self.assert_compiler_parity(requests)
+                    context = spack.context.default()
+                    self.assertEqual(
+                        [s.dag_hash() for s in actual], [s.dag_hash() for s in partial.specs]
+                    )
+                    m4, zlib = actual
+                    self.assertEqual(m4["c"].version, older)
+                    self.assertEqual(zlib["c"].version, newer)
+                    self.assertIs(m4["gmake"]["c"], zlib["c"])
+                    if family == "gcc":
+                        self.assertIs(m4["libsigsegv"]["c"], m4["c"])
+                        self.assertIs(m4["gcc-runtime"], zlib["gcc-runtime"])
+                        self.assertIs(m4["gcc-runtime"]["gcc"], zlib["c"])
+                        (more,) = self.assert_compiler_round_parity([*requests, "libsigsegv"])
+                        self.assertIs(more.specs[0]["libsigsegv"], more.specs[2])
+                        blocked = [
+                            Spec(f"m4@{m4.version}+sigsegv %gcc@={older}"),
+                            Spec(f"libsigsegv@{more.specs[2].version} %gcc@={newer}"),
+                        ]
+                        with patch.object(asp.Solver, "solve_in_rounds", return_value=()) as retry:
+                            solver = spack.solver.create_solver(context=context)
+                            self.assertEqual(list(solver.solve_in_rounds(blocked)), [])
+                            self.assertIs(retry.call_args.args[0], blocked)
+                            self.assertIn("partial coverage", solver.fallback_reason)
+                    else:
+                        self.assertIs(m4["libsigsegv"]["c"], zlib["c"])
+
+                    (reverse,) = self.assert_compiler_round_parity(
+                        [f"m4 %{family}@={newer}", f"zlib-ng %{family}@={older}"]
+                    )
+                    self.assertEqual(reverse.specs[0]["libsigsegv"]["c"].version, newer)
+                    inputs = list(map(Spec, requests))
+                    for setting in (family, "cxx"):
+                        with config.override(
+                            f"concretizer:duplicates:max_dupes:{setting}", 1
+                        ), patch.object(asp.Solver, "solve_in_rounds", return_value=()) as retry:
+                            solver = spack.solver.create_solver(context=context)
+                            self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
+                            self.assertIs(retry.call_args.args[0], inputs)
+                            self.assertIn("compiler slots", solver.fallback_reason)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_compiler_limits(self):

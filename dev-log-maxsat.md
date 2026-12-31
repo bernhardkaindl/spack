@@ -501,3 +501,28 @@ independent QA checks in 5.226 s, including the expected FFTW diagnostics.
 Ruff, formatting, targeted mypy and whitespace checks passed. This
 guard does not establish uniqueness for other ties. Neither the default
 solver nor the `when_possible` path changed.
+
+### Two required compiler releases in one solve
+
+Previously `m4 %gcc@12` and `zlib-ng %gcc@14` needed clingo or got split
+despite the two available compiler slots. Reserve slots only when the
+fresh requests uniquely identify both installations. Route each build
+through its allowed slot and cut paths that propagate an older GCC upper
+bound to a newer link/run client. Build-only tools can use the newer GCC.
+The single runtime matches it. Clang has no such link/run bound.
+
+The extended version and same-client partial tests passed in 150.772 s.
+After adding reversed pins and checking full ordered hashes in the shared
+compiler helper, four live tests passed in 237.831 s (GCC 12.4.0/14.2.0,
+Clang 18.1.3/20.1.2, clingo 5.5.0 LEGACY, `PYTHONHASHSEED=0`, cache and
+installed reuse off). No retry on the unified, partial, mixed-family or
+unpinned `libsigsegv` parity cases. The cap and forced-deferral checks
+verified intact inputs on retry, not native success. Ruff, scoped format,
+targeted mypy and whitespace passed. Pylance timed out.
+
+Separate blocker reproduced on this tree: with `packages:gcc:prefer:
+["@15"]` and `reuse: false`, either an injected selector or a temporary
+store containing a non-external GCC 15.2.0 linked to the host glibc made
+stock select `qcnxttz` for `zlib-ng` (`pssepq6`). Native silently chose
+the configured GCC 14.2.0 `3ps6rc5` (`mqegxjy`). No compiler was built
+or installed on the host. This remains a parity failure.
