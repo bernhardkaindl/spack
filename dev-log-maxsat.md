@@ -722,3 +722,14 @@ after restricted MaxSAT returned no solution. Stock diagnosed the extra
 `float`. This is correct fallback, not a parity blocker. The proposed
 additional proof and its required controls are deferred in
 [maxsat-exact-conflicts.md](lib/spack/docs/solver/maxsat-exact-conflicts.md).
+
+### Search-based failure control
+
+On `b33a33da41f5`, replayed `fftw+mpi precision:=quad` in four fresh
+processes, ordered clingo / MaxSAT / MaxSAT / clingo. All four produced
+the identical complete clingo diagnostic, including the recipe conflict
+and its causes. API wall times were 13.274 / 13.168 / 12.865 / 13.165 s.
+Both MaxSAT attempts first failed in restricted domains and retried
+clingo, so this is **not a native comparison or speedup**. The stock
+search reported 1,627 choices and 45 conflicts in each run. This single
+root does not replace a large search-intensive UNSAT benchmark.
