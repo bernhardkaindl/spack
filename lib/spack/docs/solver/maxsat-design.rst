@@ -71,6 +71,10 @@ library. Reusing a package preserves its historical build dependencies
 without forcing a new client to use those same build tools.
 
 An existing concrete root is mandatory, not just a reuse preference.
+For a root-only ``/hash`` reference, use the shared Spack lookup with the
+solver's context. Match all constraints in the request and key the result
+by the resolved spec, as in clingo. Leave dependency hashes to clingo
+and keep the original requests for a retry, including in partial rounds.
 Pin its exact hash and supply its link/run closure even when ordinary
 reuse is off. After reconstruction, use ``ConcreteSpecsByHash`` to give
 shared dependencies a single identity across fresh and retained graphs.

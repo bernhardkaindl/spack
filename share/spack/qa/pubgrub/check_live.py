@@ -25,6 +25,7 @@ import spack.context
 import spack.deptypes as dt
 import spack.environment as ev
 import spack.externals
+import spack.hash_lookup
 import spack.paths
 import spack.repo
 import spack.solver.asp as asp
@@ -421,6 +422,83 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertTrue(result.specs[0].satisfies("~sigsegv"))
             self.assert_variant_parity(expected, result.specs)
             self.assertEqual(result.specs, partial.specs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_hash_roots(self):
+        config = spack.config.create()
+        context = spack.context.default()._replace(config=config)
+        entry = {"spec": "libsigsegv@2.15", "prefix": "/opt/libsigsegv"}
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "packages:libsigsegv:externals", [entry]
+        ):
+            solver = spack.solver.create_solver(context=context)
+            pin = next(s for s in solver.selector.reusable_specs([]) if s.name == "libsigsegv")
+            prefix = pin.dag_hash()[:10]
+            app = Spec("m4+sigsegv")
+            expected = asp.Solver(context=context).solve([Spec(f"/{prefix}"), app])
+            with patch.object(
+                spack.context, "default", side_effect=AssertionError("global lookup")
+            ), patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ), patch.object(asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")):
+                for name in ("", "libsigsegv@2.15"):
+                    request = Spec(f"{name}/{prefix}")
+                    inputs = [request, app]
+                    result, _, stats = solver.solve_with_stats(inputs)
+                    self.assertIn(pin.dag_hash(), stats["reused_hashes"])
+                    (partial,) = solver.solve_in_rounds(inputs)
+                    for actual in (result, partial):
+                        self.assertEqual(
+                            list(actual.specs_by_input), list(expected.specs_by_input)
+                        )
+                        self.assert_variant_parity(expected.specs, actual.specs)
+                        self.assertEqual(
+                            [s.dag_hash() for s in actual.specs],
+                            [s.dag_hash() for s in expected.specs],
+                        )
+                        self.assertIs(actual.specs[0], actual.specs[1]["libsigsegv"])
+                    self.assertEqual(request.abstract_hash, prefix)
+                    self.assertFalse(request.concrete)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_hash_errors_and_retry(self):
+        entry = {"spec": "libsigsegv@2.15", "prefix": "/opt/libsigsegv"}
+        pin = spack.externals.external_spec(entry, repo=spack.repo.PATH)
+        digest = pin.dag_hash()
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("packages:libsigsegv:externals", [entry]):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            inputs = [Spec(f"/{digest}"), Spec("m4+sigsegv")]
+            with patch.object(asp.Solver, "solve_with_stats") as retry, patch.object(
+                asp.Solver, "solve_in_rounds", return_value=iter([])
+            ) as rounds, patch.object(
+                solver, "_run_round", return_value={"status": "unsupported", "diagnostic": "late"}
+            ) as run:
+                solver.solve_with_stats(inputs)
+                list(solver.solve_in_rounds(inputs))
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0][0].dag_hash(), digest)
+                self.assertIs(retry.call_args.args[0], inputs)
+                self.assertIs(rounds.call_args.args[0], inputs)
+                self.assertEqual(inputs[0].abstract_hash, digest)
+                solver.solve_with_stats([Spec(f"m4 ^libsigsegv/{digest}")])
+                self.assertIn("concrete dependency", solver.fallback_reason)
+                self.assertEqual(run.call_count, 2)
+            with patch.object(asp.Solver, "solve_with_stats", side_effect=AssertionError("retry")):
+                with patch.object(
+                    spack.binary_distribution, "BinaryCacheQuery", return_value=lambda s: []
+                ):
+                    with self.assertRaises(spack.spec.InvalidHashError):
+                        solver.solve([Spec(f"libsigsegv@2.14/{digest}")])
+                with patch.object(
+                    spack.hash_lookup, "_matching_external_specs", return_value=[pin, pin]
+                ):
+                    with self.assertRaises(spack.spec.AmbiguousHashError):
+                        solver.solve(inputs)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_named_dependencies(self):

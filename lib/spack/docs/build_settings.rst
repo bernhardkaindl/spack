@@ -112,8 +112,10 @@ set the following under ``spack:`` in its manifest:
 Selecting MaxSAT leaves ``reuse`` unchanged. The backend uses Spack's
 configured sources and filters for installed packages, build caches,
 environments and externals. It can retain concrete roots when adding specs
-to a unified environment. ``--fresh`` disables ordinary artifact reuse;
-it does not discard existing lockfile pins or configured externals.
+to a unified environment. A root such as ``/hash`` or ``name/hash``
+pins that concrete spec. Hashes on dependencies still use clingo.
+``--fresh`` disables ordinary artifact reuse; it does not discard explicit
+pins, existing lockfile entries or configured externals.
 
 With ``unify: when_possible``, MaxSAT maximizes the number of roots solved
 in each round within its candidate domains. A later round can reuse earlier

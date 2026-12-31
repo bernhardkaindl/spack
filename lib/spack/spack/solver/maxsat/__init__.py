@@ -12,6 +12,7 @@ from collections import Counter
 from typing import IO, TYPE_CHECKING, Dict, Generator, List, Optional, Sequence, Tuple
 
 import spack.context
+import spack.hash_lookup
 import spack.traverse
 import spack.version
 from spack.solver import asp
@@ -130,6 +131,21 @@ class Solver(asp.Solver):
         self.fallback_reason = reason
         report = tty.msg if diagnostics else tty.debug
         report(f"MaxSAT falling back to clingo: {reason}")
+
+    def _native_inputs(
+        self, specs: Sequence[Spec], *, asp_requested: bool
+    ) -> Tuple[Sequence[Spec], Optional[str]]:
+        if asp_requested:
+            return specs, "ASP program requested"
+        # Match ASP's concrete result keys, but keep the original inputs for a retry.
+        if any(s.abstract_hash for s in specs):
+            specs = [
+                spack.hash_lookup.lookup_hash(s, context=self.context)
+                if s.abstract_hash and not s.edges_to_dependencies()
+                else s
+                for s in specs
+            ]
+        return specs, self._unsupported(specs)
 
     def _unsupported(self, specs: Sequence[Spec]) -> Optional[str]:
         repos = self.context.repo.repos
@@ -270,9 +286,9 @@ class Solver(asp.Solver):
         if not specs:
             return
         tests = _test_selector(tests)
-        reason = "ASP program requested" if out is not None else self._unsupported(specs)
+        requests, reason = self._native_inputs(specs, asp_requested=out is not None)
         if not reason:
-            remaining = list(specs)
+            remaining = list(requests)
             inventory: Dict[str, List[Spec]] = {}
             cache = self._cache(tests)
             rounds = []
@@ -319,14 +335,12 @@ class Solver(asp.Solver):
     ) -> Tuple[Result, Optional[Timer], Optional[Dict]]:
         self.fallback_reason = None
         tests = _test_selector(tests)
-        reason = (
-            "ASP program requested" if out is not None or setup_only else self._unsupported(specs)
-        )
+        requests, reason = self._native_inputs(specs, asp_requested=out is not None or setup_only)
         if not reason:
             timer = Timer()
             try:
                 with timer.measure("maxsat"):
-                    model = self._run(specs, tests=tests)
+                    model = self._run(requests, tests=tests)
             except (subprocess.SubprocessError, OSError) as exc:
                 _worker_failure(exc)
                 reason = "worker failure"
@@ -336,7 +350,7 @@ class Solver(asp.Solver):
                     raise asp.UnsatisfiableSpecError(model["diagnostic"])
                 if model["status"] == "sat":
                     with timer.measure("validate"):
-                        result = _result(specs, model, self.context)
+                        result = _result(requests, model, self.context)
                     if result is not None and not result.unsolved_specs:
                         timer.stop()
                         tty.debug(

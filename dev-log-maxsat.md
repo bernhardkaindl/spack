@@ -428,3 +428,20 @@ defers loading clingo until a retry.
 On the combined tree 19 independent, progress and MaxSAT tests passed in
 8.09 s with one Python 3.12 multi-threaded fork warning in the existing
 parallel test. Ruff, formatting, targeted mypy and whitespace checks passed.
+
+### Hash-pinned roots
+
+Both new live tests failed before the change: unnamed `/hash` and named
+`libsigsegv@2.15/hash` never reached the native solver. Resolve standalone
+root hashes with the injected lookup context and handle them as retained
+roots, including under `reuse: false`. Like stock, both unified and partial
+results use the **resolved** spec as the mapping key. Keep the original
+request objects on both retry paths. Dependency hashes still require ASP.
+
+Six live checks passed in 47.545 s, including lookup from private external
+configuration, invalid and ambiguous hashes, full graph parity and shared
+dependency identity, an environment pin and intentional late worker failure.
+The external libsigsegv (`d2vy2od`) and new m4 (`pagrtt4`) matched stock
+without retry. The read-only local store control also mapped the anonymous
+pin to `sfb3i4e` beside `ydjvsjx`. Seventeen focused pytest cases passed
+in 9.81 s, as did Ruff, scoped formatting, targeted mypy and whitespace.
