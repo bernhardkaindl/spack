@@ -160,6 +160,53 @@ Run `bin/spack -m python share/spack/qa/check_clingo_worker.py -v`
 with private configuration, cache and store paths exported to child
 processes. This does not select or modify a production backend.
 
+### Builtin MPI conflict preflight (p342, QA only)
+
+The [builtin fixture](../../../../dev-log-p342-incremental-builtin.md)
+fixes `mpi`, PFFT and a flagged `mpi-serial` provider. PFFT requires
+`fftw+mpi+pfft_patches`, so changing the explicit FFTW root from
+`fftw@3.3.11+mpi` to `fftw@3.3.11~mpi` contradicts a recipe dependency.
+Both inputs still trigger the production `one_of` exclusion. In the QA
+partition eight of ten guards change, but the fixed program, rules and
+guard domain stay identical. The 14,245,015-byte guarded program fits
+the 24 MiB text limit.
+
+**The first result does not fit the worker protocol.** The guarded
+worker proved A on call 0 within the display (135,124 atoms), address
+space (1,441,300 KiB peak virtual) and time limits. Its exact compact
+JSON reply needed **225,258 bytes** for a 131,072-byte packet. The
+outcome alone needed 144,259 bytes, including 107,794 for the full
+per-input spec dictionaries. Dropping the 78,374-byte raw model would
+both invalidate the comparison and fail to solve the size problem.
+The attempt cost 17.130 s through discard. No row was delivered, no
+conflict, restore or independent reference was run, and there is no
+parity or speed claim. The [QA worker](../../../../share/spack/qa/check_clingo_worker.py)
+now reports size refusals as counts only and retires the worker. Such
+a refusal is not an error model and must not trigger stock diagnosis.
+
+**Next QA transport proposal, not enabled:** keep one 128 KiB sequenced
+packet and the existing JSON for replies that fit. Test a lossless
+encoding for larger replies instead of omitting fields, changing graph
+representation or adding multipart state. After the refusal, a private
+level-1 zlib round trip of the exact bytes produced 26,549 bytes and
+restored the original byte for byte. Nothing compressed went on the wire.
+
+* Require a separate, explicit decoded-byte budget before trying this
+  (proposed 256 KiB for this QA gate). If the current 128 KiB limit must
+  also apply to decoded JSON, A remains ineligible. Bound the encoder's
+  staging buffer, and count an eight-byte header (four-byte magic/version
+  and a network-order decoded length) against the unchanged wire cap.
+* Reject oversized packets or declared lengths **before** inflation.
+  Limit output to the declared length plus one sentinel byte. Require
+  exactly that declared length, one complete zlib stream and no unconsumed
+  or trailing input. Reject malformed, truncated or over-limit data
+  before JSON parsing or publication. Retain step, route, native call,
+  deadline, memory and discard checks, including during encoding and decoding.
+* Test exact round trips and failure cleanup on small controls first.
+  Neither the conflict's raw size nor its compressed size is known. Only
+  after all three replies fit should a paired run compare complete results
+  and charge all attempts, including fallback and re-grounding.
+
 ### Comparing the actual factory paths
 
 See the [rolling results and adoption decision](../../../../solver-improvements-status.md).
