@@ -1816,6 +1816,25 @@ class Metadata:
         selector = self.cache.selector
         self.add_inventory(selector.reusable_specs(self.roots, policy=self.recipes.policy))
 
+    def check_compiler_inventory(self, specs, *, include_store):
+        """Do not silently narrow ASP's compiler choices to host externals."""
+        names = set(spack.compilers.config.supported_compilers(repo=self.repo))
+        if include_store:
+            # ASP adds installed compilers independently of the selector, even
+            # with reuse disabled. Scan the store once, not once per compiler.
+            installed = self.cache.context.store.db.query(
+                predicate_fn=lambda record: record.spec.name in names, sort=False
+            )
+            specs = itertools.chain(specs, installed)
+        for spec in specs:
+            # A compiler-tagged package can be just a library (llvm~clang~flang).
+            if (
+                spec.name in names
+                and not spec.external
+                and any(v.name in COMPILER_WRAPPER_LANGUAGES for v in spec.provided_virtuals)
+            ):
+                raise Unsupported(f"non-external compiler: {spec}")
+
     def add_inventory(self, specs, *, from_round=False):
         seen = {s.dag_hash() for group in self.inventory.values() for s in group}
         arch = spack.spec.ArchSpec.default_arch()
@@ -4016,9 +4035,11 @@ def solve_round(
         if inventory is not None:
             metadata.inventory = inventory
             if native and cache.previous_round:
-                metadata.add_inventory(
-                    spack.traverse.traverse_nodes(cache.previous_round), from_round=True
-                )
+                # ASP offers the entire last deployment, including its build
+                # compilers, even if only a parent passed the original selector.
+                previous = list(spack.traverse.traverse_nodes(cache.previous_round))
+                metadata.check_compiler_inventory(previous, include_store=False)
+                metadata.add_inventory(previous, from_round=True)
         if retained:
             if metadata.requires_fresh_builds:
                 raise Unsupported("compiler policy with retained concrete roots")
@@ -4057,6 +4078,11 @@ def solve_round(
             # Filter against the original requests, before stripping compiler
             # constraints or replacing retained roots with their package names.
             selected = cache.selector.reusable_specs(roots, policy=metadata.recipes.policy)
+            # ASP also extracts all concrete input nodes, not just non-build pins.
+            pinned = spack.traverse.traverse_nodes(list(retained.values()))
+            metadata.check_compiler_inventory(
+                itertools.chain(selected, pinned), include_store=True
+            )
             if not virtual_roots and not cache.virtual_preferences:
                 conflict = metadata.proven_root_conflict(selected)
                 if conflict:

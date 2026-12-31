@@ -49,6 +49,21 @@ If distinct installations still tie, retry the original request with clingo.
 A direct variant pin can disambiguate the choice. See the
 [reordered GCC and LLVM cases](../../../../dev-log-p336-compiler-tie-qa.md).
 
+## Installed compilers and historical build tools
+
+The production factory cannot restrict compiler selection to configured
+externals just because `reuse: false`. Stock also offers Spack-installed
+compilers and can impose their link/run dependencies without offering
+those dependencies for independent reuse.
+
+Until that distinction is modeled, retry the original request on a
+non-external language provider in the store, selector output, concrete
+input closure or previous round's deployment. Check the actual frozen
+virtuals: `llvm~clang~flang` can be a library only. Do not walk every
+artifact's historical build edges in advance. If an earlier round
+brings an installed compiler into scope, discard the buffered results
+and retry **all** inputs. See the [GCC 15 and library-only controls](../../../../dev-log-p339-inventory.md).
+
 ## Compiler mixing on fresh Linux builds
 
 `concretizer:compiler_mixing: false` and `[]` require one compiler identity

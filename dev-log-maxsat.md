@@ -644,3 +644,19 @@ fallback and check ordered DAG hashes and typed variants. Ruff, scoped
 format, Python compilation, whitespace and targeted mypy 1.20.2 passed.
 Optional `--check-untyped-defs` has 55 diagnostics versus 56 on the
 committed baseline. Pylance timed out. No general compiler parity claim.
+
+### Installed compiler inventory and partial rounds
+
+Integrated [the inventory guard](dev-log-p339-inventory.md) through
+`d8ac3ba8e50b`. Both paths that silently selected GCC 14 instead of the
+eligible non-external GCC 15 now retry with the original inputs, even
+with reuse disabled. A compiler offered only by the previous deployment
+causes a full retry without yielding that first native round. An ordinary
+historical build edge alone does not make a compiler available at the
+start. Library-only LLVM and filtered host externals still run natively.
+
+Six combined live tests passed in 173.430 s on clingo 5.5.0 LEGACY,
+including the shared-family regression. Ruff, changed-range formatting,
+Python compilation, targeted mypy and whitespace checks passed. This
+closes the observed wrong answers by delegation, not by implementing
+native installed compiler closures.

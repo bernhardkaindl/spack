@@ -73,12 +73,14 @@ reference behavior; neither those nor adapter tests prove native routing.
    [compiler preferences](maxsat-compiler-preferences.md) for the checked
    subset and remaining mixed-language, release and ABI cases.
 2. **Do not silently narrow reuse.** Stock `possible_compilers` adds installed
-   compilers even with `reuse: false`; ASP can also use non-external compilers
-   from selected sources. Native `host_toolchain` only considers external
-   GCC/Clang. `add_inventory` skips e.g. installed GCC.
-   A different SAT answer need not trigger a retry. Guard relevant
-   omitted candidates first; preserve compiler-only dependency hashes without
-   making them independently selectable. See C
+   compilers even with `reuse: false`. The factory retries on non-external
+   compilers in the store, selected sources, concrete inputs and previous
+   deployments. See `test_native_non_external_compiler_inventory`,
+   `test_native_non_external_compiler_rounds`,
+   `test_native_historical_compiler_inventory` and
+   `test_native_library_only_llvm_inventory`. Native support would need to
+   preserve compiler-only dependency hashes without making them independently
+   selectable. See C
    `test_compiler_with_dependencies_is_reused_when_reuse_is_false` and
    `test_concretize_with_reused_compiler_and_no_configured_compilers`.
 3. **Check compiler ties.** Host compilers pay concrete variant

@@ -140,6 +140,9 @@ separate build environments. Two C/C++ clients can also require
 different releases of one family, for example ``m4 %gcc@12`` and
 ``zlib-ng %gcc@14``, if each pin identifies a single installation.
 Ambiguous equal-cost compiler installations use clingo.
+Spack-installed compilers can be candidates even with ``--fresh``.
+MaxSAT retries with clingo if a non-external compiler is available
+from the store, the selected inventory or a concrete input or prior round.
 With ``compiler_mixing: false`` or a list
 of exceptions, the backend checks compiler identity per language across
 the root unification set. Restricted mixing with installed artifacts,
