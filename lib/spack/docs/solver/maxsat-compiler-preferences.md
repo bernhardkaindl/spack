@@ -60,6 +60,22 @@ requires two `c` virtual slots, and likewise for C++. The default `minimal`
 duplicate policy provides two of each; `none` provides one. An allow-list
 does not override a duplicate limit.
 
+For `when_possible` with a one-slot C or C++ limit, an unpinned client
+must be able to follow the family of the selected requests. The search
+therefore represents either family on fresh C/C++ clients, including build
+tools, when GCC and Clang compete. One shared choice per active language
+admits either family or, only when the limit permits, both. Using both
+costs an extra virtual slot. This constraint belongs in the coverage
+optimization: rejecting a complete plan after the fact cannot identify
+which requests to defer.
+
+The next round can reuse a Clang-built `gmake` while selecting GCC for
+all fresh clients. Historical build-only edges stay in the deployed DAG
+but do not consume the new round's compiler slots. Check the hashes of
+active providers again after reconstruction. A separate `llvm` package
+limit below two rules out the adapter's simultaneous external compiler
+and built library roles; retry that case with clingo.
+
 For example, with `compiler_mixing: [libsigsegv]`, `m4 %llvm` and
 `libsigsegv %gcc` can share the same GCC-built `libsigsegv`. With
 `compiler_mixing: [zlib-ng]`, `m4 %llvm` and `zlib-ng %gcc` instead
@@ -85,6 +101,7 @@ on the native parity cases:
 bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_compiler_unmixing \
   BuiltinRecipes.test_native_unified_mixed_compilers \
+  BuiltinRecipes.test_native_partial_compiler_limits \
   BuiltinRecipes.test_native_compiler_policy_guards \
   BuiltinRecipes.test_native_mixed_compiler_guards
 ```

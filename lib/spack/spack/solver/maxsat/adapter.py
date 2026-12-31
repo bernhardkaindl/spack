@@ -609,6 +609,7 @@ class RecipeDomains:
         self.version_filter = cache.version_filter
         self.package_rules = cache.package_rules
         self.family_choices = {}
+        self.shared_families: Tuple[str, ...] = ()
         self.families = {}
         self.unmixed_family = None
         self.checked_roots = False
@@ -1120,6 +1121,9 @@ class RecipeDomains:
         if possible.intersection((*LANGUAGES, "fortran")):
             possible.update(("compiler-wrapper", "gcc-runtime", "libc"))
         possible.update({self.providers[n] for n in possible if n in self.providers})
+        families = self.family_choices.get(key, (None,))
+        if self.shared_families and possible.intersection(LANGUAGES):
+            families = self.shared_families
         if key not in self.definitions:
             self.definitions[key] = [
                 (when, [(name, v, self.default_value(pkg, v)) for name, v in variants.items()])
@@ -1217,7 +1221,6 @@ class RecipeDomains:
                     if node.satisfies(when, deps=False):
                         # Repeated predicates on the same edges share a truth value.
                         groups.setdefault(predicate, []).append(when)
-                families = self.family_choices.get(key, (None,))
                 if len(domain) + len(families) * 2 ** len(groups) > budget:
                     raise Unsupported(f"{key}: dependency guard budget exceeded")
                 for family, *bits in itertools.product(families, *((False, True),) * len(groups)):
@@ -1705,8 +1708,9 @@ class Metadata:
 
     def compiler_for(self, key, language, index):
         # C and C++ are provided together. Fortran may use a separate family.
-        if language in LANGUAGES and (key, index) in self.recipes.families:
-            return self.recipes.families[key, index]
+        family = self.recipes.families.get((self.slots.get(key, key), index))
+        if language in LANGUAGES and family:
+            return family
         group = LANGUAGES if language in LANGUAGES else ("fortran",)
         families = compiler_families(self.compiler_requests.get(key, ()), group)
         if len(families) > 1:
@@ -2088,6 +2092,9 @@ class Metadata:
             )
         return rules
 
+    def max_dupes(self, name):
+        return self.limits.get(name, self.limits.get("default", 1))
+
     def route_builds(self, key, index, requires, flags):
         # Merge all constraints from this parent before letting it choose a slot.
         for child, allowed in list(requires.items()):
@@ -2096,7 +2103,7 @@ class Metadata:
             pkg = self.packages[child]
             if not {"build-tools", "compiler"}.intersection(getattr(pkg, "tags", ())):
                 continue
-            limit = self.limits.get(pkg.name, self.limits.get("default", 1))
+            limit = self.max_dupes(pkg.name)
             if limit == 1:
                 continue
             if self.recipes and child in self.recipes.root_flags:
@@ -2569,9 +2576,9 @@ class Metadata:
         self.recipes.rules_cache.clear()
         raise DomainChanged
 
-    def validate_compilers(self, roots):
+    def validate_compilers(self, roots, nodes):
         """Check virtual slot limits globally, but unmix only the root unification set."""
-        if self.partial or (not self.compiler_requests and self.compiler_exceptions is None):
+        if not self.compiler_requests and self.compiler_exceptions is None:
             return
         restricted = set()
         if self.compiler_exceptions is not None:
@@ -2581,7 +2588,10 @@ class Metadata:
                 if node.name not in self.compiler_exceptions
             }
         providers, compilers = {}, {}
-        for node in spack.traverse.traverse_nodes(roots):
+        for key, node in nodes.items():
+            # Historical build-only edges are provenance, not active virtual clients.
+            if key in self.reused:
+                continue
             for edge in node.edges_to_dependencies(depflag=dt.BUILD):
                 for language in edge.virtuals:
                     if language not in COMPILER_WRAPPER_LANGUAGES:
@@ -2589,7 +2599,7 @@ class Metadata:
                     digest = edge.spec.dag_hash()
                     used = providers.setdefault(language, set())
                     used.add(digest)
-                    if len(used) > self.limits.get(language, self.limits.get("default", 1)):
+                    if len(used) > self.max_dupes(language):
                         raise Unsupported(f"not enough virtual compiler slots for {language}")
                     if (
                         node.dag_hash() in restricted
@@ -2598,7 +2608,11 @@ class Metadata:
                         raise Unsupported(f"compiler mixing is disabled for {language}")
 
     def reconstruct(self, selected):
-        if self.requires_fresh_builds and CLANG in selected and "builtin.llvm" in selected:
+        if (
+            CLANG in selected
+            and "builtin.llvm" in selected
+            and (self.requires_fresh_builds or self.max_dupes("llvm") < 2)
+        ):
             raise Unsupported("compiler mixing policy with LLVM as both compiler and library")
         nodes: Dict[str, Spec] = {}
         visiting, reasons = set(), []
@@ -2687,7 +2701,7 @@ class Metadata:
         for root in roots:
             spack.spec._inject_patches_variant(root, repo=self.repo)
         spack.spec.assign_hashes(roots, repo=self.repo)
-        self.validate_compilers(roots)
+        self.validate_compilers(roots, nodes)
         scopes = [
             scope
             for i, scope in enumerate(self.scopes)
@@ -3104,6 +3118,31 @@ def hidden_imposers(
     return pending
 
 
+def share_compiler_slots(metadata, packages, key, index, requires, duplicates, preferences):
+    """One shared choice per active language: either family, or both if permitted."""
+    families = metadata.recipes.shared_families
+    for rule in metadata.rules.get((key, index), ()):
+        language = rule.spec.name
+        if language not in LANGUAGES:
+            continue
+        slot = f"@language:{language}"
+        if slot not in packages:
+            choices = packages[slot] = [{"id": i, "requires": []} for i in range(len(families))]
+            for i, family in enumerate(families):
+                if family != metadata.virtuals[language]:
+                    preferences[slot, i] = 1
+            if metadata.max_dupes(language) > 1:
+                choices.append({"id": len(families), "requires": []})
+                duplicates[slot, len(families)] = 1
+                preferences[slot, len(families)] = 1
+        family = metadata.compiler_for(key, language, index)
+        allowed = [families.index(family)]
+        if metadata.max_dupes(language) > 1:
+            allowed.append(len(families))
+        requires.append((slot, allowed))
+        metadata.origins[key, index, slot] = [f"{rule.origin} via {family}"]
+
+
 def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
     """Optimize a lower bound, then reveal the selected candidates' missing edges."""
     packages: Dict[str, List[dict]] = {"root": [{"id": 0}]}
@@ -3125,6 +3164,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
         or metadata.cache.default_rules
     )
     family_costs: Dict[Tuple[str, int], int] = {}
+    shared = metadata.recipes and metadata.recipes.shared_families
     if metadata.inventory:
         packages["@building"] = [{"id": i, "requires": []} for i in (0, 1)]
     installed: List[Dict[Tuple[str, int], int]] = [{}, {}, {}, {}]
@@ -3251,7 +3291,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                     external_ties[child, i] = rank
                         for i, candidate in enumerate(metadata.domains[child]):
                             family = metadata.recipes.families.get((child, i))
-                            if family and family != metadata.virtuals["c"]:
+                            if not shared and family and family != metadata.virtuals["c"]:
                                 family_costs[child, i] = 1
                             fresh = i < len(costs)
                             penalties = objectives if fresh else installed
@@ -3325,6 +3365,10 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                     for entry in entries:
                         metadata.origins[proxy, entry["id"], child] = origins
                     requires[position] = (proxy, list(range(len(entries))))
+            if shared and key != "root" and reply["unavailable"] is None:
+                share_compiler_slots(
+                    metadata, packages, key, index, requires, objectives[-3], family_costs
+                )
             if key == "root" and metadata.partial:
                 requires.append(("@progress", list(range(len(metadata.roots)))))
             if metadata.inventory and (key, index) in builds:
@@ -3361,7 +3405,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 # Even a fresh solve can use concrete host compilers. Keep the
                 # levels stable before the first compiler domain is discovered.
                 prices = [*prices, *installed]
-            if metadata.recipes and metadata.recipes.family_choices:
+            if metadata.recipes and metadata.recipes.family_choices and not shared:
                 prices = [*prices[:2], family_costs, *prices[2:]]
             if (
                 metadata.cache.package_rules
@@ -3394,6 +3438,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                         expanded.append(installed[2])
                     if id(price) in missing_defaults:
                         expanded.append(missing_defaults[id(price)])
+                    if shared and price is installed[1]:
+                        expanded.append(family_costs)
                 prices = expanded
             priorities = {id(price): i for i, price in enumerate(prices)}
             variant_prices = [
@@ -3739,6 +3785,20 @@ def solve_round(
             metadata.limits = config.get("concretizer:duplicates:max_dupes", {})
         elif duplicates != "none":
             raise Unsupported(f"duplicate strategy: {duplicates}")
+        if (
+            metadata.partial
+            and metadata.compiler_requests
+            and any(metadata.max_dupes(lang) == 1 for lang in LANGUAGES)
+        ):
+            # Unpinned clients (including build tools) must be free to follow
+            # whichever explicit family survives maximum-coverage selection.
+            families = {metadata.virtuals[lang] for lang in LANGUAGES}
+            for edges in metadata.compiler_requests.values():
+                families.update(compiler_families(edges))
+            if len(families) > 1:
+                if families != {"gcc", "llvm"}:
+                    raise Unsupported("unsupported compiler families in partial rounds")
+                metadata.recipes.shared_families = tuple(sorted(families))
         inventory_start = time.perf_counter()
         if native and not cache.externals:
             # Filter against the original requests, before stripping compiler

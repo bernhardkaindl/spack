@@ -301,3 +301,26 @@ passing run used cached pytest 8.4.2 and xdist 3.9.0 via offline uv with
 the existing bootstrap clingo 5.5.0 site-packages on `PYTHONPATH`. Ruff,
 formatting, targeted mypy and whitespace checks passed. No change to the
 default solver or incremental eligibility for partial rounds.
+
+### P3.34 - Partial compiler slot capacity
+
+Three new subcases failed before the change. With `m4 %gcc` and
+`zlib-ng %llvm`, one C slot (or one C++ slot with the inputs reversed)
+incorrectly admitted both in one native round. With `duplicates: none`,
+`m4` and `zlib-ng %llvm` produced an unalignable graph: the unpinned
+clients did not follow Clang.
+
+Model a shared family choice per language in the restricted partial
+search, not just in post-validation. Check active compiler hashes rather
+than charging historical build-only edges. Both limits now select
+`zlib-ng` (`2rektku`) first, then `m4` (`phoaxgx`) with the same
+Clang-built `gmake` (`sekgpqc`) reused under a fresh GCC client. The
+unpinned control matches in one round. No fallback on these comparisons;
+the tests check input mapping, typed variants and full ordered hashes.
+An `llvm: 1` cap on simultaneous compiler/library roles is an explicit
+refusal, **not** native support.
+
+Seven live tests passed in 160.320 s, including competing families,
+dual LLVM roles, partial reuse and late rollback. The intentional worker
+failure exercised the retry test. Ruff lint, formatting of the adapter
+and edited QA ranges, targeted mypy and whitespace checks passed.

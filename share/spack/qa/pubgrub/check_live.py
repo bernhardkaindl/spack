@@ -999,6 +999,53 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertEqual(result.specs[1]["c"].name, "llvm")
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_partial_compiler_limits(self):
+        externals = live.host_toolchain(spack.context.default())
+        if not all(
+            any(s.satisfies("cxx") for s in externals.get(key, ()))
+            for key in ("builtin.gcc", live.CLANG)
+        ):
+            self.skipTest("requires GCC and Clang")
+        config = spack.config.CONFIG
+        mixed = ["m4 %gcc", "zlib-ng %llvm"]
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "concretizer:unify", "when_possible"
+        ), config.override("concretizer:duplicates:strategy", "minimal"):
+            for setting, value, requests in (
+                ("max_dupes:c", 1, mixed),
+                ("max_dupes:cxx", 1, mixed[::-1]),
+                ("strategy", "none", ["m4", "zlib-ng %llvm"]),
+            ):
+                with self.subTest(setting=setting), config.override(
+                    f"concretizer:duplicates:{setting}", value
+                ):
+                    context = spack.context.default()
+                    inputs = list(map(Spec, requests))
+                    expected = list(asp.Solver(context=context).solve_in_rounds(inputs))
+                    with patch.object(
+                        asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+                    ):
+                        solver = spack.solver.create_solver(context=context)
+                        actual = list(solver.solve_in_rounds(inputs))
+                    self.assertEqual(len(actual), len(expected))
+                    for left, right in zip(expected, actual):
+                        self.assertEqual(list(left.specs_by_input), list(right.specs_by_input))
+                        self.assert_variant_parity(left.specs, right.specs)
+                        self.assertEqual(
+                            [s.dag_hash() for s in left.specs], [s.dag_hash() for s in right.specs]
+                        )
+                    if setting == "strategy":
+                        self.assertEqual(len(actual), 1)
+                    else:
+                        first, second = (r.specs[0] for r in actual)
+                        self.assertEqual([first.name, second.name], ["zlib-ng", "m4"])
+                        self.assertEqual(first["gmake"].dag_hash(), second["gmake"].dag_hash())
+                        self.assertEqual(second["c"].name, "gcc")
+                        self.assertEqual(second["gmake"]["c"].name, "llvm")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_competing_compiler_families(self):
         externals = live.host_toolchain(spack.context.default())
         gcc = [s.version for s in externals.get("builtin.gcc", ()) if s.satisfies("cxx")]
@@ -2745,6 +2792,10 @@ class BuiltinRecipes(unittest.TestCase):
             [(n["package"], n["version"], n["external"]) for n in nodes.values()],
             [(s.name, str(s.version), s.external) for s in expected],
         )
+        with spack.config.CONFIG.override("concretizer:duplicates:max_dupes:llvm", 1):
+            limited = resolve(roots, duplicates="minimal")
+            self.assertEqual(limited["status"], "unsupported")
+            self.assertIn("LLVM as both compiler and library", limited["diagnostic"])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_clang_with_gnu_fortran(self):
