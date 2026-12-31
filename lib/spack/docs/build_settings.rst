@@ -253,7 +253,9 @@ Each source in ``from`` is itself an object with the following attributes:
    * - Attribute name
      - Description
    * - type (mandatory, string)
-     - Can be ``local``, ``buildcache``, or ``external``.
+     - Can be ``local``, ``buildcache``, ``external``, or ``environment``.
+   * - path (optional, string)
+     - For ``environment``, the name or directory of the environment to reuse.
    * - include (optional, list of specs)
      - If present, reusable specs must match at least one of the constraints in the list.
    * - exclude (optional, list of specs)

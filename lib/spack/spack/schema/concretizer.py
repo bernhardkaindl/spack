@@ -71,6 +71,7 @@ properties: Dict[str, Any] = {
                                 "items": {
                                     "type": "object",
                                     "description": "Source configuration for reusable specs",
+                                    "required": ["type"],
                                     "properties": {
                                         "type": {
                                             "type": "string",

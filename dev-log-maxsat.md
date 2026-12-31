@@ -395,3 +395,13 @@ same ABI cause: 16.641 s stock and 1.063 s native API wall. These two
 processes overlapped; this is a functional sample, not a speed estimate.
 Ruff, scoped formatting, Python compilation, targeted mypy and whitespace
 checks passed. Pylance requests timed out.
+
+### Reuse source validation
+
+`reuse: {from: [{}]}` passed the shared schema but raised `KeyError:
+'type'` during solver construction. Require `type` on each listed source
+before constructing the selector. The CLI now rejects the input as a
+configuration error. Seven configuration and reuse tests passed in 4.73 s,
+including standalone and environment schema rejection and existing local,
+buildcache and filter cases. Ruff, formatting, targeted mypy and whitespace
+checks passed. The default source list is unchanged.

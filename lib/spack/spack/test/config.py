@@ -21,6 +21,7 @@ import spack.error
 import spack.package_base
 import spack.paths
 import spack.platforms
+import spack.schema.concretizer
 import spack.schema.config
 import spack.schema.env
 import spack.schema.include
@@ -706,6 +707,14 @@ def test_config_format_error(mutable_config: Configuration):
     """This is raised when we try to write a bad configuration."""
     with pytest.raises(spack.config.ConfigFormatError):
         mutable_config.set("packages", {"bad": "data"}, scope="site")
+
+
+def test_reuse_source_requires_type():
+    data = {"concretizer": {"reuse": {"from": [{"type": "local"}, {}]}}}
+    with pytest.raises(spack.config.ConfigFormatError):
+        spack.config.validate(data, spack.schema.concretizer.schema)
+    with pytest.raises(spack.config.ConfigFormatError):
+        spack.config.validate({"spack": data}, spack.schema.env.schema)
 
 
 def get_config_error(filename, schema, yaml_string):

@@ -87,10 +87,11 @@ reference behavior; neither those nor adapter tests prove native routing.
    under both completion modes. See C
    `test_compiler_selection_when_external_has_variant_penalty` and
    [variant ties](maxsat-verification.md).
-4. **Separate configuration errors from retries.** `reuse.from: [{}]` passes
-   schema validation but the selector indexes `source["type"]` before solving.
-   Require `type` in the shared schema. For clingo-free independent solves,
-   address the parent-process bootstrap without racing worker retries.
+4. **Separate configuration errors from retries.** Each `reuse.from` entry
+   requires `type` in the shared schema. Reject `reuse.from: [{}]` before
+   constructing a selector, not as a solver refusal. For clingo-free
+   independent solves, address the parent-process bootstrap without racing
+   worker retries.
 
 For each parity case fix inputs, merged settings, recipes and inventory;
 forbid fallback and compare input mapping, round coverage, typed variant maps,
