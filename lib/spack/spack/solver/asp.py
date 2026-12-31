@@ -2522,9 +2522,15 @@ class SpackSolverSetup:
             )
         self._validate_input_specs(specs)
         self.gen = ProblemInstanceBuilder()
+        # Parsing compiler externals also computes package hashes. Share the result within
+        # this setup, before any compiler is excluded as a candidate for the solve.
+        configured_compilers = spack.compilers.config.all_compilers_from(
+            self.context.config, repo=self.context.repo
+        )
+        libcs = spack.externals_config.all_libcs(self.context, compilers=configured_compilers)
         self.clauses = SpecClauseGenerator(
             repo=self.context.repo,
-            libcs=sorted(spack.externals_config.all_libcs(self.context)),
+            libcs=sorted(libcs),
             explicitly_required_namespaces={
                 node.name: node.namespace
                 for node in traverse.traverse_nodes(specs)
@@ -2537,7 +2543,9 @@ class SpackSolverSetup:
         compilers_from_reuse = {
             x for x in reuse if x.name in supported_compilers and not x.external
         }
-        candidate_compilers = possible_compilers(context=self.context)
+        candidate_compilers = possible_compilers(
+            context=self.context, configured_compilers=configured_compilers
+        )
         # Compilers installed by Spack are candidates for the solve, no matter what
         # "concretizer:reuse" says. Their link and run dependencies are needed to impose a
         # reused compiler, but they must not become reusable specs on their own: that is up
@@ -2578,7 +2586,7 @@ class SpackSolverSetup:
                 self.gen.fact(fn.host_libc(libc.name, libc.version))
 
         self.gen.newline()
-        for pkg_name in spack.compilers.config.supported_compilers(repo=self.context.repo):
+        for pkg_name in supported_compilers:
             self.gen.fact(fn.compiler_package(pkg_name))
 
         # Calculate develop specs
@@ -3057,12 +3065,20 @@ class ProblemInstanceBuilder:
         self.asp_problem.append("")
 
 
-def possible_compilers(*, context: "spack.context.SpackContext") -> Set["spack.spec.Spec"]:
+def possible_compilers(
+    *,
+    context: "spack.context.SpackContext",
+    configured_compilers: Optional[Iterable[spack.spec.Spec]] = None,
+) -> Set["spack.spec.Spec"]:
     result = set()
 
     cache = FileCompilerCache(context.misc_cache)
     # Compilers defined in configuration
-    for c in spack.compilers.config.all_compilers_from(context.config, repo=context.repo):
+    if configured_compilers is None:
+        configured_compilers = spack.compilers.config.all_compilers_from(
+            context.config, repo=context.repo
+        )
+    for c in configured_compilers:
         detector = CompilerPropertyDetector(c, repo=context.repo, cache=cache)
         if spack.platforms.using_libc_compatibility() and not c_compiler_runs(detector):
             try:

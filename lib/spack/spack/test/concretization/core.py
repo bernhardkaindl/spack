@@ -6050,6 +6050,23 @@ def test_concrete_input_specs_skip_the_dependency_precheck(mock_packages, config
     spack.solver.asp.SpackSolverSetup(context=spack.context.default()).setup([spec])
 
 
+def test_compiler_configuration_is_read_once_per_setup(config, mock_packages, monkeypatch):
+    """Libc detection and compiler selection share a snapshot, but not across solve rounds."""
+    context = spack.context.default()
+    packages = spack.externals_config.external_config_with_implicit_externals(context)
+    compilers = spack.compilers.config.all_compilers_from(context.config, repo=context.repo)
+    snapshots = iter([compilers, []])
+    monkeypatch.setattr(
+        spack.compilers.config, "all_compilers_from", lambda config, *, repo: next(snapshots)
+    )
+
+    setup = spack.solver.asp.SpackSolverSetup(context=context)
+    setup.setup([Spec("brillig")], packages_with_externals=packages)
+    assert setup.possible_compilers
+    setup.setup([Spec("brillig")], packages_with_externals=packages)
+    assert not setup.possible_compilers
+
+
 #: conftest.py disables compiler detection for every test, the tests below need the real one
 _init_packages_yaml = spack.compilers.config._init_packages_yaml
 
