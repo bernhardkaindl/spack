@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 import contextlib
+import gc
 import gzip
 import io
 import json
@@ -10,7 +11,10 @@ import pathlib
 import platform
 import re
 import sys
+import weakref
+from types import SimpleNamespace
 from typing import Any, Dict
+from unittest.mock import Mock
 
 import pytest
 
@@ -53,6 +57,7 @@ import spack.util.filesystem
 import spack.util.hash
 import spack.util.lang
 import spack.util.spack_yaml as syaml
+import spack.util.timer
 import spack.variant as vt
 import spack.version.git_ref_lookup
 from spack.concretize_ui import SolveKind
@@ -5961,6 +5966,57 @@ def test_solver_result_contract(injected_context, solver_factory):
     assert dwarf["libelf"].dag_hash() == elf.dag_hash() == pinned.dag_hash()
     assert min(result.answers)[0] and result.criteria
     assert timer is not None and stats is not None
+
+
+def test_clingo_retains_only_the_first_minimum_on_timeout(injected_context, monkeypatch, tmp_path):
+    """A partial answer keeps the first tied minimum but counts every callback."""
+    from spack.solver import asp, compat, trace
+
+    class Symbols(list):
+        """A weak-referenceable list so the test itself doesn't retain models."""
+
+    native = compat.default_clingo_control()
+    retained = []
+    handle = Mock()
+    handle.wait.return_value = False
+    handle.get.return_value.satisfiable = True
+
+    def solve(*, on_model, async_):
+        def submit(cost, attr):
+            symbols = Symbols([attr])
+            on_model(SimpleNamespace(cost=cost, symbols=lambda **kwargs: symbols))
+            return weakref.ref(symbols)
+
+        low, high = sorted(a.symbol for a in native.symbolic_atoms.by_signature("attr", 2))
+        candidates = [(1, low), (0, high), (0, low), (0, low), (0, high)]
+        refs = [submit([cost], attr) for cost, attr in candidates]
+        gc.collect()
+        retained.extend(i for i, ref in enumerate(refs) if ref() is not None)
+        return contextlib.nullcontext(handle)
+
+    config = injected_context.config
+    timeout = {"timeout": 6, "error_on_timeout": False}
+    monkeypatch.setattr(asp, "time", SimpleNamespace(monotonic=iter(range(7)).__next__))
+    driver = asp.PyclingoDriver()
+    driver.control = SimpleNamespace(add=native.add, ground=native.ground, solve=solve)
+    setup = asp.SpackSolverSetup(context=injected_context)
+    specs, path = [Spec("pkg-a")], tmp_path / "trace"
+    with config.override("concretizer", timeout), trace.capture(
+        str(path), dump_inputs=False, config=config, specs=specs
+    ):
+        with pytest.warns(UserWarning, match="using the best configuration found so far"):
+            answer = driver._run_clingo(
+                specs, setup, 'attr("choice",1..2).', [], spack.util.timer.Timer()
+            )
+    assert retained == [2]
+    handle.cancel.assert_called_once_with()
+    assert answer == asp.Answer(cost=[0], attrs=[("choice", ("1",))], opt_priority=[], nmodels=5)
+    events = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
+    assert [(e["phase"], e["models"]) for e in events if "models" in e] == [
+        ("clingo.wait", 5),
+        ("clingo.timeout", 5),
+        ("clingo.search-end", 5),
+    ]
 
 
 @pytest.fixture()

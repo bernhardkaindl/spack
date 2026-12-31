@@ -80,3 +80,73 @@ coexist during a callback. The candidate does not skip diagnostic work.
 
 Checkpoint: measured prototype only. Check retention, equal costs, hidden
 causes, timeout, interrupt and retry behavior before changing the driver.
+
+## 2026-12-31 - bounded callback retention
+
+After `9176ba5975ac`, applied the measured change to
+[the driver](lib/spack/spack/solver/asp.py). Verified against the saved
+candidate and the base module; only an explanatory comment subsequently
+changed. The incumbent, callback count and lazy index are local to one
+invocation, not fields on a driver or a retained native control.
+
+* **Red/green.** The [new regression](lib/spack/spack/test/concretization/core.py)
+  observed all five submitted symbol lists still live on stock instead of
+  just index 2. The updated driver released the losers before returning
+  from the solve context. Lower cost wins first, then lower ordered
+  symbols, then the first of two identical minima. A simulated timeout
+  warned and cancelled once; wait, timeout, search end and the returned
+  answer all counted five.
+* First combined run: 14 passed, 15 failed. The harness exported
+  `SPACK_USER_CONFIG_PATH` into the **private** config and thereby
+  redirected the mock fixtures' own user scopes to a shared scratch
+  directory. A six-second partial timeout escaped the first test and
+  correctly forced fresh solves. Dropped that override for pytest,
+  restored the private fixture and scoped the new test's timeout with
+  `config.override`. No timeout file left in the private config.
+* Reran the same selection with `bin/spack python -m pytest`:
+  **29 passed in 30.55 s**. All of `test/cmd/solve.py` (including
+  strict timeout, interrupt and MaxSAT retry diagnosis), `test_error_messages`
+  in `test/concretization/errors.py`, and these `test/concretization/core.py`
+  selectors (prefix each with `test_`):
+
+  ```text
+  clingo_retains_only_the_first_minimum_on_timeout
+  solver_result_contract concretization_cache_roundtrip_result
+  incremental_tied_one_of incremental_tied_recipe_defaults
+  incremental_edits_and_conflict incremental_two_boolean_guards
+  incremental_reused_dependency incremental_cache_and_rollback
+  incremental_lifetime_and_timeout incremental_changed_inputs_and_rounds
+  maxsat_fallback_preserves_inputs maxsat_respects_injected_context
+  ```
+
+Two additional private, serial, locked checks used the actual 5.5.0 LEGACY
+binding with the base and applied methods in the same process:
+
+1. **8/8 matched**: four native equal-cost alternatives, four differing
+   only in hidden `condition_reason` atoms, strict and partial timeout,
+   unknown after callbacks, native UNSAT without callbacks, interruption
+   and a clean next solve on the same driver. For the hidden tie, enumerate
+   all models of `error(1000,"tied reason"). 1 { condition_reason(8,1..4) } 1.
+   #show error/2.` The visible lists were identical. Both paths selected
+   `condition_reason(8,1)` and ran the secondary handler. Compared ordered
+   callbacks, selected and secondary symbols, messages, answer, trace
+   fields except elapsed time and handle exits. Forced the deadlines and
+   `KeyboardInterrupt` at the wait boundary after four real callbacks;
+   injected the unknown result. No published answer on strict timeout,
+   unknown, native UNSAT or interrupt. Restore counted just one model.
+2. **Three factory A/B/A comparisons** (`bin/spack -m python`): ordered
+   `fftw+mpi`, `quantum-espresso+invino`; switch FFTW to `~mpi` for the
+   conflict, then restore. Ordinary clingo used calls `0/0/0`, incremental
+   `initial/reuse/reuse` on `0/1/2`, MaxSAT `non-builtin repository` retries
+   `0/0/0`. Each search counted **two** callbacks. Within each backend,
+   base and applied matched on inputs, winning and secondary symbols,
+   answers, criteria, ordered specs including variants and hashes, search
+   statistics, output, exception and trace. This exercises the actual
+   retry, not a native MaxSAT performance comparison.
+
+Ruff 0.15.0 check and format passed on both changed modules. Cached mypy
+1.20.2 with project config and `--follow-imports=silent` found no issues
+in either (notes on untyped code). Not the pinned CI tools or a full
+suite. No other clingo versions tested. **Keep as a memory improvement
+only**: the large failure no longer retains seven losing lists through
+diagnosis. No evidence of a general CPU or wall-time win.
