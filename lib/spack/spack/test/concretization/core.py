@@ -10,6 +10,7 @@ import platform
 import re
 import sys
 from typing import Any, Dict
+from unittest.mock import Mock
 
 import pytest
 
@@ -5162,6 +5163,25 @@ def test_imposed_spec_dependency_duplication(mock_packages: spack.repo.Repo):
     assert len([line for line in asp if re.search(r"trigger_id\(\d+\)", line)]) == 2
     # There should be 4 effects total
     assert len([line for line in asp if re.search(r"effect_id\(\d+\)", line)]) == 4
+
+
+def test_variant_definition_lookup_per_setup(mock_packages: RepoPath, monkeypatch):
+    """Share the recipe lookup, not the result of validating a particular request."""
+    clauses = spack.solver.clauses.SpecClauseGenerator(repo=mock_packages)
+    clauses.spec_clauses(Spec("variant-values-override v=baz"))
+
+    pkg = mock_packages.get_pkg_class("variant-values")
+    lookup = Mock(wraps=pkg.variant_definitions)
+    monkeypatch.setattr(pkg, "variant_definitions", lookup)
+    clauses.spec_clauses(Spec("variant-values@1.0 v=foo"))
+    clauses.spec_clauses(Spec("variant-values@2.0 v=bar"))
+    with pytest.raises(vt.InvalidVariantValueError, match="invalid values for variant 'v'"):
+        clauses.spec_clauses(Spec("variant-values@1.0 v=bar"))
+    lookup.assert_called_once_with("v")
+
+    other = spack.solver.clauses.SpecClauseGenerator(repo=mock_packages)
+    other.spec_clauses(Spec("variant-values@2.0 v=bar"))
+    assert lookup.call_count == 2
 
 
 @pytest.mark.regression("51842")

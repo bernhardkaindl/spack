@@ -16,6 +16,7 @@ from typing import (
     Any,
     Callable,
     Collection,
+    Dict,
     Iterable,
     List,
     Optional,
@@ -759,11 +760,18 @@ class ConditionalValue:
         return self.value < other.value
 
 
+VariantDefinitionCache = Dict[
+    Tuple[Type["spack.package_base.PackageBase"], str], List[Tuple["spack.spec.Spec", Variant]]
+]
+
+
 def prevalidate_variant_value(
     pkg_cls: "Type[spack.package_base.PackageBase]",
     variant: VariantValue,
     spec: Optional["spack.spec.Spec"] = None,
     strict: bool = False,
+    *,
+    definition_cache: Optional[VariantDefinitionCache] = None,
 ) -> List[Variant]:
     """Do as much validation of a variant value as is possible before concretization.
 
@@ -777,6 +785,8 @@ def prevalidate_variant_value(
         spec: optionally restrict validation only to variants defined for this spec
         strict: if True, raise an exception if no variant definition is valid for any
             constraint on the spec.
+        definition_cache: optionally reuse ordered recipe definitions within one solver setup.
+            Applicability and value validation still depend on the current request.
 
     Return:
         list of variant definitions that will accept the given value. List will be empty
@@ -786,9 +796,16 @@ def prevalidate_variant_value(
     if variant.name in RESERVED_NAMES:
         return []
 
-    # raise if there is no definition at all
-    if not pkg_cls.has_variant(variant.name):
-        raise UnknownVariantError(f"No such variant '{variant.name}' in package {pkg_cls.name}")
+    key = (pkg_cls, variant.name)
+    definitions = definition_cache.get(key) if definition_cache is not None else None
+    if definitions is None:
+        if not pkg_cls.has_variant(variant.name):
+            raise UnknownVariantError(
+                f"No such variant '{variant.name}' in package {pkg_cls.name}"
+            )
+        definitions = pkg_cls.variant_definitions(variant.name)
+        if definition_cache is not None:
+            definition_cache[key] = definitions
 
     # do as much prevalidation as we can -- check only those
     # variants whose when constraint intersects this spec
@@ -796,7 +813,7 @@ def prevalidate_variant_value(
     possible_definitions = []
     valid_definitions = []
 
-    for when, pkg_variant_def in pkg_cls.variant_definitions(variant.name):
+    for when, pkg_variant_def in definitions:
         if spec and not spec.intersects(when):
             continue
         possible_definitions.append(pkg_variant_def)
