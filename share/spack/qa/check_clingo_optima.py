@@ -23,6 +23,10 @@ class Declined(RuntimeError):
     """Do not use this answer or retain this control."""
 
 
+class ErrorModel(Declined):
+    """Only a separate stock solve can diagnose this request."""
+
+
 class ObservableOptimum:
     """One optN shot on an already grounded Spack control. Not a solver backend."""
 
@@ -201,8 +205,10 @@ class SuccessfulOptimum(ObservableOptimum):
         return proof
 
     def _block_symbols(self, model, present, absent):
-        if not model.cost or model.cost[0] or any(s.name == "error" for s in present):
-            raise Declined("cannot project an error model")
+        if not model.cost:
+            raise Declined("missing objective")
+        if model.cost[0] or any(s.name == "error" for s in present):
+            raise ErrorModel("cannot project an error model")
         if any(s.name not in ("attr", "opt_priority") or not s.positive for s in present):
             raise Declined("unexpected display symbol")
         if self.optima:

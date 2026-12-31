@@ -790,3 +790,18 @@ and hit the original entry on restore. Both graphs matched stock.
 The cache test and settings retry passed together in 36.228 s. Ruff,
 scoped formatting, compilation, targeted mypy and whitespace passed.
 This covers unified solves, not concurrency or a native answer cache.
+
+### Guarded clingo worker recovery
+
+Integrated [P341 Linux QA](dev-log-p341-incremental-worker.md) through
+`79dffe4c5469`. On the merged tree all 22 `check_clingo_*.py` tests
+passed in 23.168 s (private mock configuration, external GCC 13.3.0,
+bootstrap disabled, clingo 5.5.0 LEGACY, hash seed 0). The tests cover
+reaping a stalled callback and using only the remaining deadline to
+recover an exact diagnosis on a new stock control. Expected conflict
+messages appeared. Ruff, formatting, compilation and whitespace passed.
+
+The isolated mock sequence took 2.852 s versus 2.502 s stock including
+recovery. This is **not** a production speedup. Check the complete
+builtin reply against the packet limit before scaling. No change to
+the factory, the multi-member `one_of` exclusion or the default.

@@ -113,9 +113,52 @@ One mock A/B/A stream and one builtin MPI A/B pair matched their stock
 graphs, flags, variants and costs.
 
 The display cap is checked before model allocation, but Python deadlines
-cannot preempt native grounding or clause insertion. A killable,
-memory-limited worker and verified fresh-stock recovery are still needed.
-This experiment does not change production eligibility.
+cannot preempt native grounding or clause insertion. P341 tests process
+isolation and fresh-stock recovery without changing production eligibility.
+
+### Supervising guarded proofs (p341, Linux QA only)
+
+An in-process deadline can reject a late model but cannot interrupt a
+blocked native callback. The [worker check](../../../../share/spack/qa/check_clingo_worker.py)
+runs the [success-only proof](../../../../share/spack/qa/check_clingo_guarded.py)
+in a separate process, not in the production factory. It uses mock
+packages, cached 5.5.0 LEGACY and disabled bootstrap. One supervisor
+allows three requests of up to four roots, each with a 35 s wall budget
+including launch. The child reports absolute solve and block deadlines
+(15 s and 2 s). A late packet cannot extend either deadline.
+
+Linux `prlimit` caps virtual address space at 2 GiB **per process**, not
+per process tree. Guarded text and display limits remain 24 MiB and
+160,000 atoms. A complete reply must fit one 128 KiB Unix sequenced
+packet. A timeout or interruption discards the worker and any staged
+answer, kills its private process group and reaps the child. In the
+[forced stall](../../../../dev-log-p341-incremental-worker.md), the
+supervisor killed a callback after it had staged a model; the retry
+grounded in a new process and returned the edited variant. This does
+not widen production eligibility or demonstrate large-case feasibility.
+
+**An error model is not a diagnosis.** Only this refusal starts a
+separate stock worker, after reaping the guarded one. It gets the
+remainder of the original request deadline, not a new 35 s. An
+interruption, timeout, tie or invalid edit cannot supply a result.
+The check also stopped a fallback with `SIGSTOP` and verified that its
+deadline killed and reaped it without publishing a partial diagnostic.
+
+In the [mock FFTW sequence](../../../../dev-log-p341-incremental-worker.md),
+`fftw+mpi` succeeded on call 0. `fftw~mpi` conflicted with
+`quantum-espresso+invino` on reused call 1. Fresh stock diagnosed the
+conflict; restoring `+mpi` required **another new process, ground and
+call 0**. All three outcomes matched independent stock, including
+ordered graphs, flags, variants, hashes, all 37 costs and byte-exact
+diagnostics. The failed attempt cost 0.102 s and fallback 0.799 s.
+The sequence was **slower** in this single sample (2.852 s vs 2.502 s
+fresh). Even this mock's diagnostic packet took 103,098 bytes. Check
+reply size as well as program and display size before considering
+larger inputs; the historical 100-root ASP already exceeds 24 MiB.
+
+Run `bin/spack -m python share/spack/qa/check_clingo_worker.py -v`
+with private configuration, cache and store paths exported to child
+processes. This does not select or modify a production backend.
 
 ### Comparing the actual factory paths
 

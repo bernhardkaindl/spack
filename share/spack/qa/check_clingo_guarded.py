@@ -58,11 +58,13 @@ def before(deadline, phase):
 
 
 class GuardedOptimum(SuccessfulOptimum):
-    def __init__(self, driver, setup, display, assignments, call, deadline):
+    def __init__(self, driver, setup, display, assignments, call, deadline, watch=None):
         super().__init__(driver, setup.context.repo)
         self.display = display
         self.assignments = assignments
         self.call = call
+        self.watch = watch
+        self.request_end = deadline
         self.deadline = min(
             deadline, time.monotonic() + setup.context.config.get("concretizer:timeout")
         )
@@ -70,12 +72,16 @@ class GuardedOptimum(SuccessfulOptimum):
     def _on_proven(self, model, on_model):
         start = time.monotonic()
         self.block_end = min(self.deadline, start + MAX_BLOCK_S)
+        if self.watch:
+            self.watch("block", self.block_end)
         self.display.check()
         before(self.block_end, "block")
         super()._on_proven(model, on_model)
         # Also veto a late return from the native add_clause, even if search exhausted.
         before(self.block_end, "block")
         self.block_s = time.monotonic() - start
+        if self.watch:
+            self.watch("solve", self.deadline)
 
     def _checked(self, symbols):
         for i, symbol in enumerate(symbols):
@@ -97,6 +103,8 @@ class GuardedOptimum(SuccessfulOptimum):
     def solve(self, *, on_model, async_):
         self.display.check()
         before(self.deadline, "solve")
+        if self.watch:
+            self.watch("solve", self.deadline)
         # The stock callback stages the full model locally. _run_clingo cannot consume
         # it, construct an Answer or start diagnosis until this context exits normally.
         with super().solve(on_model=on_model, async_=async_) as handle:
@@ -104,9 +112,11 @@ class GuardedOptimum(SuccessfulOptimum):
         if self.guards != self.assignments or self.statistics["summary"]["call"] != self.call:
             raise Declined("guard assignment or native call mismatch")
         before(self.deadline, "solve")
+        if self.watch:
+            self.watch("request", self.request_end)
 
 
-def request(solver, roots, previous_call=-1):
+def request(solver, roots, previous_call=-1, *, allow_diagnostic=False):
     """Use the real factory recorder and also preserve the full model and flag metadata."""
     if not 1 <= len(roots) <= 4:
         raise Declined("expected one to four roots")
@@ -129,11 +139,17 @@ def request(solver, roots, previous_call=-1):
         asp.ErrorHandler, "raise_if_errors", observe
     ):
         (row,) = qa["factory_request"](solver, roots, previous_call)
-    if len(models) != 1 or len(results) != 1:
-        raise Declined("expected exactly one successful uncached reconstruction")
+    if len(models) != 1:
+        raise Declined("expected exactly one uncached model")
     row["model"] = sorted(map(str, models[0]))
-    result = results[0]
     outcome = row["outcome"]
+    if allow_diagnostic and row["route"] == "fresh" and outcome["status"] == "unsat":
+        if results:
+            raise Declined("unexpected reconstruction of a diagnostic")
+        return row
+    if len(results) != 1:
+        raise Declined("expected exactly one successful uncached reconstruction")
+    result = results[0]
     outcome["warnings"] = result.warnings
     outcome["by_input"] = [
         (str(root), result.specs_by_input[root].to_dict()) for root in result.abstract_specs
@@ -141,11 +157,15 @@ def request(solver, roots, previous_call=-1):
     nodes = result.answers[0][2]
     for key, spec in nodes.items():
         outcome["nodes"][f"{key.pkg}/{key.id}"]["flags"] = spec.compiler_flags.to_dict()
+    traversal = list(spack.traverse.traverse_nodes(result.specs))
+    outcome["ordered_edges"] = [
+        (node.dag_hash(), edge.spec.dag_hash(), int(edge.depflag), edge.virtuals)
+        for node in traversal
+        for edge in node.edges_to_dependencies()
+    ]
     represented = {id(s) for s in nodes.values()}
     outcome["extra_flags"] = [
-        (s.dag_hash(), s.compiler_flags.to_dict())
-        for s in spack.traverse.traverse_nodes(result.specs)
-        if id(s) not in represented
+        (s.dag_hash(), s.compiler_flags.to_dict()) for s in traversal if id(s) not in represented
     ]
     return row
 
@@ -153,8 +173,9 @@ def request(solver, roots, previous_call=-1):
 class GuardedSession:
     """One fixed program. Never resume a declined, interrupted or completed stream."""
 
-    def __init__(self, context):
+    def __init__(self, context, *, watch=None):
         self.context = context
+        self.watch = watch
         self.state = None
         self.closed = False
 
@@ -210,7 +231,9 @@ class GuardedSession:
                 incremental._Session(program, native, calls + 1, frozenset(required)),
                 display,
             )
-            driver.control = GuardedOptimum(driver, setup, display, assignments, calls, deadline)
+            driver.control = GuardedOptimum(
+                driver, setup, display, assignments, calls, deadline, self.watch
+            )
 
         with patch.object(driver, "_load_and_ground", prepare):
             try:
@@ -221,7 +244,11 @@ class GuardedSession:
             finally:
                 # Break the driver -> proof -> driver cycle, including on cancellation.
                 driver.control = None
-        if pending is None or proof.control is not pending[0].control:
+        if (
+            pending is None
+            or proof.control is not pending[0].control
+            or type(proof.control) is not compat.clingo().Control
+        ):
             raise Declined("unexpected guarded control")
         ((cost, symbols),) = proof.optima
         if list(cost) != row["outcome"]["cost"] or sorted(map(str, symbols)) != row["model"]:
