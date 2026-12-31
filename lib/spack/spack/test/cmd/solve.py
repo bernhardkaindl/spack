@@ -49,7 +49,7 @@ def test_progress_and_cache_hit(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="private capture requires POSIX permissions")
-def test_replay_after_interrupt(tmp_path, mutable_config, monkeypatch):
+def test_replay_after_interrupt(tmp_path, mutable_config, monkeypatch, capfd):
     mutable_config.set("concretizer:concretization_cache:enable", False)
     path = tmp_path / "trace"
     program = path / "clingo-0001"
@@ -71,6 +71,7 @@ def test_replay_after_interrupt(tmp_path, mutable_config, monkeypatch):
     assert json.loads((path / "roots.json").read_text()) == ["mpileaks"]
     assert all(not p.stat().st_mode & 0o077 for p in [path, *path.rglob("*")])
     assert replay.replay(program)["satisfiable"]
+    assert capfd.readouterr().out.splitlines()[-1].endswith("solve handle ready")
     (program / "rule-00.lp").unlink()
     with pytest.raises(ValueError, match="Incomplete clingo rules"):
         replay.replay(program)
@@ -123,17 +124,34 @@ def test_trace_limits_do_not_abort_search(tmp_path, mutable_config, monkeypatch)
     assert not list(limited.rglob("*.lp"))
 
 
-def test_wait_and_timeout(tmp_path, mutable_config, monkeypatch):
+@pytest.mark.parametrize("timeout,waits", [(1, 0), (6, 5)])
+def test_wait_and_timeout(tmp_path, mutable_config, monkeypatch, timeout, waits):
     path = tmp_path / "trace"
     mutable_config.set("concretizer:concretization_cache:enable", False)
-    mutable_config.set("concretizer:timeout", 6)
+    mutable_config.set("concretizer:timeout", timeout)
     stalled = MagicMock()
-    stalled.solve.return_value.__enter__.return_value.wait.return_value = False
+    handle = MagicMock()
+    handle.wait.return_value = False
+
+    def enter():
+        assert phases(path)[-1] == "clingo.solve"
+        return handle
+
+    stalled.solve.return_value.__enter__.side_effect = enter
     monkeypatch.setattr(asp, "default_clingo_control", lambda: stalled)
     monkeypatch.setattr(asp, "time", SimpleNamespace(monotonic=iter(range(7)).__next__))
     with pytest.raises(asp.UnsatisfiableSpecError, match="stopping concretization"):
         solve("--trace-dir", str(path), "mpileaks")
-    assert phases(path)[-3:] == ["clingo.wait", "clingo.timeout", "aborted"]
+    assert handle.wait.call_count == waits
+    events = phases(path)
+    progress = ["clingo.wait"] if waits else []
+    assert events[events.index("clingo.solve") :] == [
+        "clingo.solve",
+        "clingo.handle-ready",
+        *progress,
+        "clingo.timeout",
+        "aborted",
+    ]
 
 
 def test_nested_trace_is_thread_local(tmp_path, mutable_config):

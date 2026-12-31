@@ -826,6 +826,8 @@ class PyclingoDriver:
         timeout_end = time.monotonic() + time_limit if time_limit > 0 else float("inf")
         error_on_timeout = setup.context.config.get("concretizer:error_on_timeout", True)
         with self.control.solve(on_model=on_model, async_=True) as handle:
+            # Native preprocessing can block even an asynchronous solve before we can poll it.
+            trace.event("clingo.handle-ready")
             # Allow handling of interrupts every second.
             #
             # pyclingo's `SolveHandle` blocks the calling thread for the duration of each

@@ -787,9 +787,12 @@ It does not include package names, paths, the process environment or exception t
 This applies to the event file, **not** to the normal command output.
 Start a report with the reviewed event file, how long you waited and the command with private details removed.
 
-* ``clingo.setup`` is Python fact generation; ``clingo.ground`` and ``clingo.solve`` are native clingo work.
-  During search, ``clingo.wait`` reports the model count every five unfinished one-second waits.
-  The absence of these events during grounding does not indicate a timeout.
+* ``clingo.setup`` is Python fact generation; ``clingo.ground`` starts native grounding.
+* ``clingo.solve`` starts the native solve call.
+  Preprocessing can delay its return even in asynchronous mode.
+  ``clingo.handle-ready`` means Spack can now poll the solve and check its deadline.
+  A ``concretizer:timeout`` can expire before that point; it is not a wall-clock limit on the command.
+  ``clingo.wait`` reports the model count every five unfinished one-second waits, not during grounding or while waiting for the handle.
 * A ``clingo.cache-hit`` skips the native solve, not setup or reconstruction.
   An environment with no new specs may skip solving altogether (``environment.no-new-specs``).
   Environment tracing supports ``concretizer:unify: true`` and ``when_possible`` without spec groups, not parallel, independent solves.
@@ -830,6 +833,7 @@ Use the recorded Spack and clingo versions where possible. Run the second comman
    $ spack python -m spack.solver.replay private-run/clingo-0001/diagnosis.jsonl
 
 Replay uses Spack's default clingo controls, without a Spack timeout, and reports phase timings and search statistics or a diagnostic symbol count.
+For the primary program, compare the ``solving`` and ``solve handle ready`` timestamps to see how long it took to obtain the handle.
 The diagnostic count covers the errors, reasons and cause edges selected by ``#show``, not the number of input facts.
 It reproduces the native workload, not compiler discovery, recipe evaluation, cache behavior, Python callbacks, graph reconstruction or error formatting.
 An optimal clingo model can contain errors: a satisfiable native result does not by itself mean Spack could concretize the specs.

@@ -44,6 +44,7 @@ def replay(directory: pathlib.Path):
     control.ground([("base", [])])
     print(f"{time.monotonic() - start:.3f}s: solving", flush=True)
     with control.solve(async_=True) as handle:
+        print(f"{time.monotonic() - start:.3f}s: solve handle ready", flush=True)
         while not handle.wait(1.0):
             pass
         result = handle.get()
