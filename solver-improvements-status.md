@@ -92,6 +92,13 @@ not just costs. A hit, Python setup or an unchanged lock cannot benefit
 from a different native solver. This is stock solving, **not** the
 incremental backend.
 
+In a [fresh-process CLI check](dev-log-p374-repeat-exposure.md), switching
+from 5.5 to the corrected 6 build **without** disabling the cache returned
+the existing `zlib+shared` answer. Even `concretize --force` hit a
+previous entry. With caching off, both binaries actually ran on identical
+ASP and returned identical JSON. The unchanged environment skipped both
+the cache and search. Use the trace to distinguish these cases.
+
 ### When does the MaxSAT repeat penalty matter?
 
 **How often in real use is unknown.** The benchmarks deliberately ask

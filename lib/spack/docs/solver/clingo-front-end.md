@@ -22,6 +22,14 @@ fallback machinery. Separate the effect of these Python changes at fixed
 clingo from the effect of a [different binary](../../../../dev-log-stock-fixed6.md)
 on unmodified Spack.
 
+The answer key describes the generated program and rules, **not** the
+clingo build. In the [CLI exposure check](../../../../dev-log-p374-repeat-exposure.md)
+both a build switch and `concretize --force` recovered an existing 5.5
+answer without entering clingo 6. An unchanged lock skipped even that
+lookup. Disable answer caching on both sides of a binary comparison and
+verify a `clingo.start` event for each. A fresh process is necessary for
+changing bindings but is not sufficient to force a search.
+
 ## Invariants
 
 The inputs to clingo, their order and the optimization policy are unchanged.

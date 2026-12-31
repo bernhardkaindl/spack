@@ -23,6 +23,11 @@ program, ordinary error decoding, numbering and exception are unchanged.
   saved FFTW diagnosis yielded 1,776 symbols on this build. The replay
   test checks the complete ordered sequence against the live handler on
   the same binding, not an assumed count across versions.
+* A separate compiler-reuse selection passed **18/18 on each** of 5.5.0
+  and the corrected source build: `core.py -k '(compiler and (reuse or
+  installed or hash)) or reusing_gcc_same_version_different_libcs'`.
+  This exercises the class of requests behind potassco/clingo#738 in
+  Spack, in addition to testing the reduced native example.
 
 This targets formatting after the first message, not time to first
 conflict. The [design](lib/spack/docs/solver/clingo-front-end.md#preserving-order-in-live-diagnosis)
