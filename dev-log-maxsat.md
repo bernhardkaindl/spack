@@ -539,3 +539,25 @@ groups each forced a fresh control. The preflight stopped before loading
 and grounding: **no new solve or timing**, and the historical speedup
 does not describe the guarded backend. Keep the guard while a separate
 QA investigation checks whether observable optima can be proven unique.
+
+### Same-version compiler variant ties
+
+Integrated [the external compiler comparisons](dev-log-p336-compiler-tie-qa.md)
+through `7289b7770c28`. Fixed the demonstrated selection of different
+GCC Boolean values at equal cost. The factory retries on ambiguous
+variants; hard pins and unequal penalties still run natively. Four
+integrated live checks passed in 318.276 s, including the two-release
+and repeated-root cases. Ruff, scoped formatting, Python compilation,
+targeted mypy and whitespace passed.
+
+Two additional factory probes exposed distinct blockers:
+
+* Same version **and variants**, different external prefixes: reversing
+  the entries changed the native `gmake~guile %gcc` root between `chqtasg`
+  and `vzp5kbd` while stock chose `vzp5kbd` both times. Prefixes were
+  temporary; the example hashes depend on the directory.
+* `m4 %llvm@18` plus unpinned `zlib-ng` yielded 11 nodes instead of
+  stock's 9. The reverse client assignment also differed. For
+  `zlib-ng %llvm@18` plus `py-llvmlite`, both graphs had 61 nodes, but
+  native had 1 Clang and 46 GCC client edges vs stock's 46 and 1.
+  All were accepted without retry. Counts alone would miss this.

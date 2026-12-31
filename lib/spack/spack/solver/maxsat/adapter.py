@@ -3281,6 +3281,43 @@ def share_compiler_slots(metadata, packages, key, index, requires, duplicates, p
         metadata.origins[key, index, slot] = [f"{rule.origin} via {family}"]
 
 
+def guard_compiler_variant_ties(metadata, packages, selected, variant_prices):
+    """An equal-cost host compiler need not be the one clingo would select."""
+    for key in ("builtin.gcc", CLANG):
+        if key not in selected:
+            continue
+        domain = metadata.domains[key]
+        choice = selected[key]
+        compiler = domain[choice]
+        peers = {
+            i
+            for i, spec in enumerate(domain)
+            if spec.version == compiler.version and spec.variants != compiler.variants
+        }
+        if not peers:
+            continue
+        # Respect hard pins and the language requirements of the selected clients.
+        for parent, index in selected.items():
+            for child, allowed in packages[parent][index]["requires"]:
+                if child == key:
+                    peers.intersection_update(allowed)
+        if not peers:
+            continue
+        # Use the worker's actual charges, keeping missing defaults on a separate level.
+        costs: List[Dict[int, int]] = [{} for _ in domain]
+        for level, name, ids, sources, weight in variant_prices:
+            if name != key or any(selected.get(k) == i for k, i in sources):
+                continue
+            for i in ids:
+                costs[i][level] = costs[i].get(level, 0) + weight
+        policy_cost = metadata.cache.policy_cost
+        if any(
+            costs[i] == costs[choice] and policy_cost(domain[i]) == policy_cost(compiler)
+            for i in peers
+        ):
+            raise Unsupported(f"{key}: ambiguous same-version compiler variants")
+
+
 def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
     """Optimize a lower bound, then reveal the selected candidates' missing edges."""
     packages: Dict[str, List[dict]] = {"root": [{"id": 0}]}
@@ -3704,6 +3741,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 )
                 if pending:
                     continue
+            if recipes and engine != "pubgrub":
+                guard_compiler_variant_ties(metadata, packages, selected, variant_prices)
             break
     return {
         "status": "sat",

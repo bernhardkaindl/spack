@@ -134,7 +134,11 @@ rounds. If a conditional dependency between roots can force a conflicting
 variant on another root, Spack may use clingo to resolve the choice.
 
 For fresh unified builds, separate roots can request GCC and Clang when
-the duplicate limits allow both. With ``compiler_mixing: false`` or a list
+the duplicate limits allow both. Two C/C++ clients can also require
+different releases of one family, for example ``m4 %gcc@12`` and
+``zlib-ng %gcc@14``, if each pin identifies a single installation.
+Ambiguous equal-cost compiler variants use clingo.
+With ``compiler_mixing: false`` or a list
 of exceptions, the backend checks compiler identity per language across
 the root unification set. Restricted mixing with installed artifacts,
 partial rounds, or additional externals still requires clingo.

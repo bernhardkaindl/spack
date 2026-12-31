@@ -41,6 +41,13 @@ despite its higher version weight. An explicit `%llvm@20` still restricts
 eligibility before scoring. Check `test_native_unified_mixed_compilers` and
 `test_gcc_version_and_runtime_selection` in the live driver.
 
+Do not use configuration order to break a tie between distinct compiler
+variants. Intersect same-release alternatives with the active clients'
+hard requirements and compare the effective variant and policy charges.
+If distinct variants still tie, retry the original request with clingo.
+A direct variant pin can disambiguate the choice. See the
+[reordered GCC and LLVM cases](../../../../dev-log-p336-compiler-tie-qa.md).
+
 ## Compiler mixing on fresh Linux builds
 
 `concretizer:compiler_mixing: false` and `[]` require one compiler identity
@@ -56,8 +63,9 @@ disabled. The GCC runtime's build dependency on GCC is not a language edge.
 
 Different roots in a unified solve can explicitly request GCC and Clang.
 With both families requested, select one eligible external per family.
-Using both for C requires two `c` virtual slots, and likewise for C++. The default `minimal`
-duplicate policy provides two of each; `none` provides one. An allow-list
+Using both for C requires two `c` virtual slots, and likewise for C++.
+The default `minimal` duplicate policy provides two of each; `none`
+provides one. An allow-list
 does not override a duplicate limit.
 
 For `when_possible` with a one-slot C or C++ limit, an unpinned client
@@ -113,6 +121,8 @@ bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_unified_mixed_compilers \
   BuiltinRecipes.test_native_partial_compilers \
   BuiltinRecipes.test_native_separate_compiler_versions \
+  BuiltinRecipes.test_native_same_version_compiler_variants \
+  BuiltinRecipes.test_native_same_version_compiler_tie_retry \
   BuiltinRecipes.test_native_partial_compiler_limits \
   BuiltinRecipes.test_native_compiler_policy_guards \
   BuiltinRecipes.test_native_mixed_compiler_guards
