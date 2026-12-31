@@ -347,3 +347,14 @@ for explanation only, including filtering, versus 16.5% in the branch
 run. These are replays of one model, not independent solve timings.
 Also passed 47 focused error and incremental tests (15.85 s), Ruff,
 formatting, targeted mypy and whitespace checks.
+
+### Configuration coverage
+
+Integrated the [settings matrix](lib/spack/docs/solver/maxsat-settings.md)
+from `a1ebb9bc5fea` and reconciled it with the new compiler tests. The
+[branch audit](dev-log-p335-settings.md) checked all 14 top-level schema
+properties, nested keys, links and test references. This is not a claim
+that all combinations have been solved. In particular, loaded compiler
+inventories, previously spliced artifacts and clingo bootstrap in
+independent environment solves need separate handling. Static analysis
+and answer caching are performance work, not evidence of wrong variants.
