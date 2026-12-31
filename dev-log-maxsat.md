@@ -780,3 +780,13 @@ MaxSAT implements ASP's graph pruning. Together with the existing guard
 test, three checks passed in 32.644 s (clingo 5.5.0 LEGACY, hash seed 0).
 Ruff, scoped formatting, compilation and whitespace passed. The Pylance
 syntax request timed out. No solver behavior changed.
+
+### Stock answer-cache isolation
+
+Integrated [the private-cache check](dev-log-p341-cache-qa.md) through
+`c7d8cfcbe3a2`. Native M4 solves did not touch stock answers. An ASP
+output retry hit the existing entry, missed after the variant changed
+and hit the original entry on restore. Both graphs matched stock.
+The cache test and settings retry passed together in 36.228 s. Ruff,
+scoped formatting, compilation, targeted mypy and whitespace passed.
+This covers unified solves, not concurrency or a native answer cache.
