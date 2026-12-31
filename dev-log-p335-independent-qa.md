@@ -105,3 +105,16 @@ the editor syntax service timed out.
 
 Status: code and tests ready. No changes to pool lifecycle or solver
 fallback. The isolated check did not attempt a real bootstrap installation.
+
+## Checkpoint 5: complete
+
+Pushed the tested unit `1460ecd39f97` and verified the new branch tip on
+`origin`. Removed the staged release executable, then reran the seven
+focused tests without it: **7 passed in 3.75 s**. Removed the private
+probe, fixtures and caches. Checked all four local links in the
+[design note](lib/spack/docs/solver/maxsat-independent-bootstrap.md)
+without building Sphinx.
+
+No blocker for the in-process guard. Deferring clingo for pools would
+require a separate design for safe retries, not a jobs-count shortcut.
+Only Linux `fork` and the existing 5.5.0 binding were exercised.
