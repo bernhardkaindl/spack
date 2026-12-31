@@ -3284,10 +3284,10 @@ alone would not tell us which tied variant clingo selects.
 The [`spack solve` trace](../developer_guide.rst#tracing-and-replaying-slow-solves)
 separates a stalled setup, grounding, search, worker reply or explanation.
 It is scoped to one invocation; normal solves neither create files nor
-capture user inputs. A fresh control or worker starts a numbered session.
+capture user inputs. A fresh optimization control or worker starts a numbered session.
 Retained clingo controls keep ordered Boolean assignments, and each MaxSAT
-worker keeps its own sequence of complete delta frames. An explicit retry
-is a separate session, never a native success.
+worker keeps its own sequence of complete delta frames. A clingo retry
+is a separate attempt, never a native MaxSAT success.
 
 The second opt-in, `--dump-inputs`, saves a bounded, private prefix
 before blocking. For a clingo contradiction this includes the actual
@@ -3296,6 +3296,17 @@ primary optimization problem. Replay isolates native work, not the
 Python environment. Cache hits, unsupported inputs and pre-search proofs
 need not produce any native inputs. An incomplete trace is not a parity
 certificate. Do not use instrumented waits for release comparisons.
+
+For [environment edits](../../../../dev-log-p368-round-trace.md), trace
+the real `Environment.concretize` inside its write transaction, not a
+second solve of the user specs. `unify: true` and `when_possible` run
+serially; exclude independent solves and additional groups, which can
+select process pools. A single recorder and input budget span all rounds.
+Number native sessions across backends, not by the number of results
+yielded: MaxSAT can discard validated rounds and retry the entire request
+with clingo. Each worker owns its own ordered deltas and frontiers. A cache
+hit has no native session. `complete` precedes the environment write and
+does not certify a lockfile update.
 
 ### P3.61: Distinguishing Python work from a MaxSAT worker stall
 

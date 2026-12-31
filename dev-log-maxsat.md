@@ -1366,3 +1366,13 @@ All 9,232 builtin recipes were byte-identical in both modes. All four
 395-node native results matched both stock references. Reran 37 package
 hash tests on the integration tree; all passed, as did Ruff check and
 formatting. No hash or cache format changes.
+
+## P3.68 - Serial round tracing
+
+2026-12-31. Integrated `5483ee36917a`. [The locked edit](dev-log-p368-round-trace.md)
+replayed two worker streams (four then three requests), two clingo
+controls and a diagnostic after a late retry. No lock changes on failure.
+On the integrated tree with builtin `9bf2c8fb3753`, 25 command tests
+and three native trace tests passed, including metadata expansion and
+interruption. Ruff, scoped formatting, targeted mypy and whitespace
+passed. Additional groups and independent solves are still excluded.

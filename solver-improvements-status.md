@@ -325,10 +325,13 @@ lists and model facts. [Replay instructions and limits](lib/spack/docs/developer
 cover the clingo control, separate explanation and ordered MaxSAT frames.
 For a [locked environment](dev-log-p346-env-trace.md), use
 `spack -e myenv concretize --trace-dir NEW-DIR` on the actual edit.
-It requires one unified group and **can write the environment**. A
-`complete` event covers solving, not writing the lock. An unchanged
-environment may skip the solver entirely. Capture is opt-in and not
-included in timings.
+This **can write the environment**. It accepts `unify: true` and
+[serial `when_possible` rounds](dev-log-p368-round-trace.md) without
+additional spec groups. Replay each numbered worker or control separately.
+On a late retry, clingo starts over even if MaxSAT validated earlier
+rounds. A `complete` event covers solving, not writing the lock.
+An unchanged environment may skip the solver entirely. Capture is
+opt-in and not included in timings.
 
 ## Default decision and next checks
 
