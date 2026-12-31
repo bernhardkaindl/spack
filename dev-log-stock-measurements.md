@@ -2,7 +2,9 @@
 
 2026-12-31 · `solver/stock-measurements` · Measured the clean, detached
 **`c43c00b73ec7c206de6431e53f580432577363f9`** checkout, not the
-documentation branch (`135eea9d0b58`). This is a baseline only.
+documentation branch (`135eea9d0b58`). The Spack revision is fixed
+throughout. The first measurement uses clingo **5.5.0 LEGACY**; the
+[clingo 6 comparison](#clingo-6-comparison) reuses those observations.
 
 Both successful repeats hit the answer cache without importing clingo.
 They still spent **3.229 s** (M4) and **6.616 s** (HPC100) in ASP setup,
@@ -101,3 +103,145 @@ and 37 costs equal to the lower bounds. Nonzero costs by zero-based index:
   attributes, streams and graph evidence privately. Excluded fixture prep,
   lock wait, post-answer verification, export and shutdown. One observation
   per condition on a shared host, no page-cache flush or variance estimate.
+
+## Clingo 6 comparison
+
+**Same concrete graphs and winning costs; different searches and
+diagnostic ordering.** Cold HPC100 API times were 44.728 / 44.636 /
+44.678 s (legacy / post93 / fixed). The conflict took 48.301 / 51.725 /
+57.360 s of API time. This is not enough evidence to rank the builds.
+
+The two additional arms use the same stock Spack code and the same
+`asp.Solver` entry point. **Post93 predates the regression; it is not
+the fixed build.** This compares complete builds, not the isolated effect
+of one clasp change. No affected wheel or revised Spack code was tested.
+
+| Arm | Distribution metadata | Native version | Identification |
+| --- | --- | --- | --- |
+| Legacy | cached extension | 5.5.0 | LEGACY, original measurements above |
+| Post93 | `6.0.0.post93` | 6.0.0 | TestPyPI pin from the measured revision's `unit_tests.yaml` |
+| Fixed | `6.0.0` | 6.0.0 | Release clingo `5f6132db24381fcda55119539709ee7d6782adf6` with clasp `6563e046f52319db57576aab4f57e00f85bf9bfd` |
+
+For each V6 miss verified the imported extension, `importlib.metadata.version("clingo")`,
+`clingo.core.version()` and both mapped objects. SHA-256 prefixes for
+`clingo.abi3.so` / `libclingo.so`: `62800ea2c577` / `1710cc9daf75`
+(post93), `0ac5678463c2` / `880cb353a8ba` (fixed). Confirmed the two
+source pins and loaded the smoke-tested build via its own RUNPATH.
+Neither V6 arm exposed the legacy binding.
+
+Kept the same limits, lock, request order and timing boundaries. Each
+arm and workload started with a separate empty home, cache and store.
+`-B` prevents bytecode **writes**, not reads: the legacy checkout began
+without Spack bytecode; by the V6 runs it had 278 ignored CPython 3.12
+cache files. Their code objects matched fresh compilation of the sources.
+Do **not** attribute the shorter startup to clingo. Compare API and
+phase times separately; these are still unreplicated shared-host samples.
+
+The V6 observer counted each callback without extracting more symbols.
+It kept the small successful lists and recovered the stock conflict
+lists from the caught traceback, rather than pinning additional losing
+models. All ordered callback lists were available for export after timing.
+All 15 measured children exited 0, including the three expected exception
+catches. None needed a retry or hit a time or memory limit. The longest
+child including export and shutdown took 68.592 s, excluding lock wait.
+
+### Fresh processes
+
+Seconds, **cold / identical repeat**. The conflict has one cold request
+per arm. Every successful cold request missed, ran native clingo and
+stored an answer. Every repeat hit its own unchanged entry, rebuilt
+specs, and ran **no** clingo import, control or search. A repeat is not
+a second measurement of native performance.
+
+| Arm | Input | Startup | API | Wall | API CPU | Process CPU | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Post93 | M4 | 0.344 / 0.368 | 18.568 / 4.333 | 18.912 / 4.701 | 18.174 / 4.295 | 18.508 / 4.653 | 1,293,140 / 188,188 |
+| Fixed | M4 | 0.352 / 0.340 | 17.974 / 4.150 | 18.326 / 4.490 | 17.661 / 4.149 | 18.001 / 4.479 | 1,284,752 / 188,864 |
+| Post93 | HPC100 | 0.335 / 0.342 | 44.636 / 10.075 | 44.971 / 10.418 | 44.035 / 10.017 | 44.359 / 10.350 | 2,195,184 / 348,708 |
+| Fixed | HPC100 | 0.343 / 0.336 | 44.678 / 10.378 | 45.022 / 10.715 | 44.184 / 10.328 | 44.517 / 10.653 | 2,190,460 / 348,872 |
+| Post93 | Conflict | 0.390 | 51.725 | 52.115 | 51.181 | 51.553 | 2,240,636 |
+| Fixed | Conflict | 0.342 | 57.360 | 57.702 | 56.144 | 56.475 | 2,241,304 |
+
+Load, ground and solve appear only on misses. Dashes mean no spec build.
+
+| Arm | Input | Compilers | Constructor | ASP setup | Order | Cache check | Load | Ground | Solve | Build |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Post93 | M4 | 5.995 / 0.349 | 0.679 / 0.416 | 2.994 / 3.410 | 0.049 / 0.053 | 0.025 / 0.035 | 0.378 | 4.000 | 4.339 | 0.001 / 0.001 |
+| Fixed | M4 | 5.643 / 0.341 | 0.646 / 0.390 | 3.003 / 3.250 | 0.050 / 0.053 | 0.027 / 0.039 | 0.381 | 3.753 | 4.363 | 0.001 / 0.002 |
+| Post93 | HPC100 | 5.970 / 0.346 | 0.684 / 0.413 | 6.340 / 6.788 | 0.120 / 0.123 | 0.066 / 0.541 | 0.836 | 7.487 | 20.758 | 0.081 / 0.076 |
+| Fixed | HPC100 | 5.700 / 0.443 | 0.767 / 0.403 | 6.289 / 6.791 | 0.124 / 0.134 | 0.062 / 0.593 | 0.912 | 7.703 | 20.583 | 0.080 / 0.084 |
+| Post93 | Conflict | 5.789 | 0.684 | 6.305 | 0.114 | 0.060 | 0.851 | 7.673 | 21.033 | — |
+| Fixed | Conflict | 6.672 | 0.914 | 8.510 | 0.132 | 0.062 | 0.982 | 8.976 | 21.180 | — |
+
+### Inputs and optimization
+
+Compared bytes, not just lengths or digests. For each workload, raw
+and sorted primary ASP, the five ordered rule files, full key input,
+effective settings and external inventory matched across **all** requests.
+Cache keys were identical across bindings, but entries were never shared.
+Models below are native enumerations on misses, in legacy / post93 /
+fixed order; each search column gives choices / conflicts.
+
+| Input | Raw / sorted ASP bytes | Models | Legacy | Post93 | Fixed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M4 | 14,128,704 / 14,081,030 | 3 / 3 / 3 | 224 / 14 | 166 / 7 | 166 / 7 |
+| HPC100 | 33,014,549 / 32,908,618 | 8 / 9 / 10 | 58,955 / 285 | 110,086 / 251 | 115,421 / 245 |
+| Conflict | 33,014,551 / 32,908,620 | 8 / 10 / 10 | 60,665 / 274 | 112,310 / 246 | 110,604 / 248 |
+
+All nine primary searches reported exhausted and one optimal model.
+Each 37-element winning cost vector matched its legacy counterpart above.
+The sequence of callback costs matched only for M4. The native
+`summary.lower` statistics were **not** equivalent: both V6 builds
+reported zero where the winning cost was positive at indices
+`30,32,33,36` on M4 and `15,30,32,33` on HPC100 and its conflict.
+This compares reported objectives, not independent proofs of optimality.
+
+### Successful answers across all three arms
+
+**No DAG or typed variant changes.** All six results per workload
+matched byte for byte on ordered roots, the complete graph including
+edge masks and virtuals, `to_node_dict()` and compiler flags. M4 had
+13 Boolean, 10 string and 3 list-valued variants; HPC100 had 1,197,
+607 and 72. Both `py-wheel` versions (`0.37.1` and `0.48.0`) matched
+individually. All 36 ordered criteria matched exactly. No stdout or
+stderr on success.
+
+The serialized `Answer` is a different comparison:
+
+* M4: the 263 attributes matched as a multiset, not in legacy order.
+  The two V6 answers matched byte for byte. Even so, the native symbol
+  lists differed in order on all three callbacks between the V6 builds.
+* HPC100: model counts were 8 / 9 / 10 (legacy / post93 / fixed).
+  Of 19,929 attributes, only the virtual `jpeg` version changed in the
+  multiset: `infinity` / `5` / `infinity`. Both `libtiff` and `py-pillow`
+  still depended on `libjpeg-turbo@3.2.1` via `jpeg`.
+* For both inputs, 12 of the 36 decoded `opt_priority` rows contained
+  two quote characters on legacy versus an empty string on V6. The
+  ordered native `opt_priority` symbols matched. This decoding difference
+  did not change the reported criteria.
+
+### Full HPC100 MPI conflict
+
+Each arm missed, ran fresh primary and secondary controls, printed and
+raised without storing an answer. No DAG. From launch, the first print
+completed at **41.108 / 43.268 / 48.181 s**. The interval from the
+return of `ErrorHandler.__init__` to the exception catch was
+8.378 / 9.006 / 9.704 s. The longer fixed run also spent more time
+in compiler checks, ASP setup and grounding, not just search.
+
+* Each winning primary list had 609,132 symbols, including the same
+  multiset of 589,163 hidden diagnostic symbols. The only multiset
+  change was again virtual `jpeg`, here `5` / `infinity` / `infinity`.
+* Each secondary solve returned one model. Spack received 101,615
+  symbols on legacy and 666,101 on each V6 build. Comparing the diagnostic
+  predicates separately, the 44,645 reasons and six errors matched in
+  order. The 56,964 cause edges matched as a multiset; V6 reordered them
+  relative to legacy. The two V6 secondary lists also differed in overall
+  order, but all three diagnostic predicates matched in order between them.
+* The V6 builds matched each other byte for byte on ordered reports,
+  cause traversals, stdout, stderr and exception. Compared to legacy,
+  one of ten traversals changed: in message five, the explicit
+  `netcdf-c+mpi` request came **before** the transitive paths instead of
+  after them. Every message retained the same lines with multiplicity.
+  Thus stdout was always empty, but stderr (1,950 bytes) and printed
+  exception text (1,861 bytes) were **not** byte-identical to legacy.
