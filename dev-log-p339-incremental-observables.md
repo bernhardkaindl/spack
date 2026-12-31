@@ -212,3 +212,99 @@ conflicts and the mpileaks conflict were expected.
 These results justify **one** small builtin MPI control, not a large
 run. Even success cannot establish raw `Answer`, cache or model count
 equivalence.
+
+## 2026-12-31 - one builtin MPI control at `9f7810eed2e4`
+
+**Yes for this successful concrete result; no for the full answer.**
+Asked for the virtual root `mpi`, requiring `mpi-serial` and pinning
+that provider to `@=2.5.3`. One serial `bin/spack python` process,
+nice 19, 95 s, 6 GiB, 15 s per search, 24 MiB input cap. Private
+settings as above, builtin recipes `9bf2c8fb3753`, empty store before
+and after. Stock `clingo.Control` 5.5.0 LEGACY, `domain,0`, `usc,oll`,
+`auto`, no native projection, enumeration assumptions on. **One** load
+and grounding, three calls on that exact control without any change of
+inputs. No retries or edits.
+
+* 14,079,673 input bytes, 847 possible packages, 32 possible virtuals.
+  The result was `mpi-serial@2.5.3`, hash `ku46pa7xek`, providing
+  `mpi`, 6 nodes, 11 edges, 23 variant entries, `hash` selections for
+  gcc and glibc. All witnesses agreed on all 37 costs. Nonzero entries
+  by zero-based index: `14:2 26:11 30:4 32:1 33:4 36:33`.
+* The successful-result proof exhausted with one witness. It excluded
+  13 versions and 13 satisfied ranges of virtual MPI and three of each
+  for virtual libgfortran from the signed block. Every other displayed
+  truth value stayed in the block.
+* The strict probe found **two** optimal raw answers. The only changes
+  were the **addition** of `attr("version",node(0,"mpi"),"infinity")`
+  and `attr("node_version_satisfies",node(0,"mpi"),"3.1:")`. Stock
+  and the first strict witness had no selected MPI version. Blocking
+  only present atoms could have missed this difference.
+* Replayed both strict witnesses from their complete ordered symbols
+  through the stock builder and postprocessing with stock `nmodels`.
+  Only the first equalled the raw stock `Answer`; **both** matched
+  `Result`, input mapping, node dictionaries, flags, provided ranges,
+  hashes, JSON/YAML, `solve` opt + solutions output and DOT graph.
+  `Result.answers` contains built specs, **not** the cached `Answer`.
+
+| Call | Purpose | Enumerated / proven | Exhausted | Block | Wall (s) |
+| --- | --- | --- | --- | ---: | ---: |
+| 0 | Stock `opt` | 1 / 1 | yes | - | 12.937 |
+| 1 | Success `optN` | 2 / 1 | yes | 134,648 | 0.991 |
+| 2 | Strict `optN` | 3 / 2 | no, cap reached | 134,680 | 0.982 |
+
+Stock wall includes setup 3.277 s, load 0.928 s, grounding 4.535 s
+and Spack's solve timer 4.039 s. Call 1 includes reconstruction and
+comparison, with 0.255 s from the first proved callback through proof
+completion. Call 2 excludes the subsequent witness replays. These are
+**additional** searches on a warm control, not a speedup estimate.
+The model counts in the table are native statistics, not values
+substituted into the stored answer.
+
+### Minimal reproduction
+
+Use the same isolated configuration and caps, without `-m` for the
+builtin repository. The QA suite above checks the strict comparison
+also on mock inputs. For the builtin case:
+
+```python
+import contextlib
+import runpy
+
+import spack.solver
+from spack.spec import Spec
+
+qa = runpy.run_path("share/spack/qa/check_clingo_optima.py")
+with contextlib.ExitStack() as stack:
+    ctx = qa["stock_settings"](stack)
+    stack.enter_context(ctx.config.override("packages:mpi:require", "mpi-serial"))
+    stack.enter_context(ctx.config.override("packages:mpi-serial:require", "@=2.5.3"))
+    solver = spack.solver.create_solver(context=ctx)
+    result, proof = qa["check_success"](solver, [Spec("mpi")])
+    print(result.specs[0], proof.block_size, len(proof.omitted), proof.tail_s)
+    strict = qa["ObservableOptimum"](solver.driver)
+    try:
+        with strict.solve(on_model=lambda model: None, async_=True) as handle:
+            if not handle.wait(15):
+                handle.cancel()
+                raise TimeoutError("strict probe")
+            handle.get()
+    except qa["Declined"]:
+        if len(strict.optima) != 2:
+            raise
+    (cost1, first), (cost2, second) = strict.optima
+    assert cost1 == cost2 == proof.optima[0][0]
+    assert first != second and (first ^ second) <= proof.omitted
+    print(sorted(map(str, first ^ second)))
+```
+
+### Decision
+
+Keep the narrower comparison **QA only**. For the present stock
+display, fixed setup, repository and unambiguous inputs, the omitted
+attributes cannot invoke a builder action. The proof does not authorize
+dropping facts from search, diagnostics, serialized answers or caches.
+It does not prove that a rewritten guarded program, another edit, a
+different repository or another ordering has the same observable
+optimum. Even this small result needed a six-figure clause. No change
+to the production `one_of` exclusion; no large solve or recovery of the
+old p332 timing. Stop here.
