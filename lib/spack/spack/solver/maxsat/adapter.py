@@ -628,6 +628,7 @@ class RecipeDomains:
         self.changed_variants = {}
         self.optional_guards = {}
         self.imposer_guards = {}
+        self.ambiguous_guard = ""
         self.matches_cache = {}
         self.rules_cache = {}
         self.cross_conflicts = {}
@@ -871,6 +872,21 @@ class RecipeDomains:
             and spec.satisfies(constraint)
         ]
 
+    def multiple_guard_repairs(self, pkg, when, required):
+        """Can either of two unpinned Booleans disable a conflicting root edge?"""
+        if not required.variants or len(when.variants) < 2:
+            return False
+        # Check every request, not just the preferred candidate of the last one.
+        if all(root.intersects(required) for root in self.by_name[required.name]):
+            return False
+        free = [
+            name
+            for name, value in when.variants.items()
+            if value.values in ((True,), (False,))
+            and all(name not in request.variants for request in self.by_name[pkg.name])
+        ]
+        return len(free) > 1
+
     def competing_variant_edge(self, domains, roots, pkg, when, required, *, partial):
         """Check for a conflicting default and a possible transfer of its repair cost."""
         target, preferred = roots[required.name]
@@ -958,6 +974,11 @@ class RecipeDomains:
                     if dep.depflag & self.deptypes(pkg.name) & NON_BUILD:
                         incoming.setdefault(dep.spec.name, []).append((pkg, when, dep.spec))
                         target = preferred_roots.get(dep.spec.name)
+                        if target and self.multiple_guard_repairs(pkg, when, dep.spec):
+                            self.ambiguous_guard = (
+                                f"ambiguous root variant guard: {pkg.name} when {when} "
+                                f"imposes {dep.spec}"
+                            )
                         if target and not target[1].versions.satisfies(dep.spec.versions):
                             alternatives.append((pkg, when))
                         elif target and dep.spec.variants and not target[1].satisfies(dep.spec):
@@ -3584,6 +3605,9 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
             finally:
                 metadata.expansion_s += time.perf_counter() - start
             if key == "root":
+                # Equal-price repairs can impose different dependency variants for free.
+                if engine != "pubgrub" and metadata.recipes and metadata.recipes.ambiguous_guard:
+                    raise Unsupported(metadata.recipes.ambiguous_guard)
                 if metadata.partial:
                     for (proxy, _), request in zip(skipped, metadata.roots):
                         target, _ = metadata.choices[proxy, 0]

@@ -39,6 +39,7 @@ from spack.solver.maxsat import adapter as live
 from spack.solver.maxsat import encoding
 from spack.spec import Spec
 
+USE_MAXSAT = "--maxsat" in sys.argv
 resolve = live.resolve
 
 
@@ -3523,11 +3524,78 @@ class BuiltinRecipes(unittest.TestCase):
                     any("depends_on(hdf5" in r and "+mpi)" in r for r in trial["reasons"])
                 )
 
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_ambiguous_root_guard_retry(self):
+        config = spack.config.CONFIG
+        pair = ["hdf5~mpi", "openpmd-api"]
+        for strategy, roots in (("minimal", pair), ("none", pair), ("none", pair + ["hdf5"])):
+            inputs = list(map(Spec, roots))
+            with self.subTest(strategy=strategy, roots=roots), config.override(
+                "concretizer:duplicates:strategy", strategy
+            ), config.override("concretizer:solver", "maxsat"), config.override(
+                "concretizer:reuse", False
+            ), patch.object(encoding, "maxsat", side_effect=AssertionError("search")):
+                solver = spack.solver.create_solver(context=spack.context.default())
+                with patch.object(asp.Solver, "solve_with_stats") as unified, patch.object(
+                    asp.Solver, "solve_in_rounds", return_value=()
+                ) as partial:
+                    self.assertIs(solver.solve_with_stats(inputs), unified.return_value)
+                    self.assertIn("ambiguous root variant guard", solver.fallback_reason)
+                    self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
+                    self.assertIn("ambiguous root variant guard", solver.fallback_reason)
+                for retry in (unified, partial):
+                    retry.assert_called_once()
+                    self.assertIs(retry.call_args.args[0], inputs)
+                self.assertEqual(inputs, list(map(Spec, roots)))
+                trial = resolve(roots, duplicates=strategy)
+                self.assertEqual(trial["status"], "unsupported")
+                self.assertEqual(trial["diagnostic"], solver.fallback_reason)
+
     def test_openpmd_can_disable_hdf5(self):
+        if USE_MAXSAT:
+            # Both repairs tie. Require the full stock DAG on the original unpinned
+            # request, via the factory retry, not a particular native tie-break.
+            roots = ["hdf5~mpi", "openpmd-api"]
+            graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+            config = spack.config.CONFIG
+            with config.override("concretizer:solver", "maxsat"), config.override(
+                "concretizer:duplicates:strategy", "none"
+            ), config.override("concretizer:reuse", False), config.override(
+                "concretizer:concretization_cache:enable", False
+            ):
+                solver = spack.solver.create_solver(context=spack.context.default())
+                actual = solver.solve(list(map(Spec, roots))).specs
+            self.assertIn("ambiguous root variant guard", solver.fallback_reason)
+            expected = reference(roots)
+            self.assertEqual([s.dag_hash() for s in actual], [s.dag_hash() for s in expected])
+            self.assertEqual(graph(actual), graph(expected))
+            self.assertTrue(actual[1].satisfies("~hdf5+mpi"))
+            self.assertFalse(actual[1].edges_to_dependencies(name="hdf5"))
+            return
         trial = self.compare_graph(["hdf5~mpi", "openpmd-api"])
         openpmd = trial["nodes"][trial["roots"][1]]
         self.assertIn("~hdf5", openpmd["spec"])
         self.assertNotIn(trial["roots"][0], {child for child, _, _ in openpmd["edges"]})
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_pinned_root_guard(self):
+        config = spack.config.CONFIG
+        for strategy, pin in (("none", "+mpi"), ("minimal", "+hdf5")):
+            roots = ["hdf5~mpi", f"openpmd-api{pin}"]
+            with self.subTest(pin=pin), config.override(
+                "concretizer:duplicates:strategy", strategy
+            ), config.override("concretizer:solver", "maxsat"), config.override(
+                "concretizer:reuse", False
+            ):
+                trial = self.compare_graph(roots, duplicates=strategy)
+                solver = spack.solver.create_solver(context=spack.context.default())
+                with patch.object(
+                    asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                ):
+                    hdf5, openpmd = solver.solve(list(map(Spec, roots))).specs
+                self.assertEqual([hdf5.dag_hash(), openpmd.dag_hash()], trial["roots"])
+                self.assertTrue(openpmd.satisfies("~hdf5+mpi" if pin == "+mpi" else "+hdf5~mpi"))
+                self.assertEqual(bool(openpmd.edges_to_dependencies(name="hdf5")), pin == "+hdf5")
 
     def test_hdf5_guard_on_netcdf_mpi_edge(self):
         # Without an explicit NetCDF MPI request, only static parallel HDF5 adds this edge.
@@ -3874,7 +3942,7 @@ class BuiltinRecipes(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if "--maxsat" in sys.argv:
+    if USE_MAXSAT:
         sys.argv.remove("--maxsat")
         resolve = functools.partial(resolve, engine="maxsat")
     mock = spack.repo.PATH.repo_for_pkg("hdf5").namespace == "builtin_mock"
