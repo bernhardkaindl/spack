@@ -230,6 +230,31 @@ bound can reject a candidate, never certify one. Count actual model
 entries, not all grounded candidates; do not omit hidden atoms or
 substitute hashes.
 
+### A successful proof can change the public model count (p345, QA only)
+
+**No-go for full stock parity.** In the [builtin SAT pair](../../../../dev-log-p345-incremental-sat-edit.md)
+without PFFT, `fftw@3.3.11+mpi` and the flagged `mpi-serial` provider
+gave identical outcomes in the worker comparison: all 37 costs, ordered
+graphs, flags, variants, hashes and all 762 sorted model symbols matched.
+The reply fit without compression. But stock returned `Result.nmodels`
+**4** and the guarded proof returned **1**. This affects
+[result equality](../../spack/solver/result.py#L246) and the count
+printed by [spack solve](../../spack/cmd/solve.py#L62).
+
+The [driver](../../spack/solver/asp.py#L849) counts models passed to
+its callback. The [proof](../../../../share/spack/qa/check_clingo_optima.py#L84)
+forwards only the first proved optimum. The QA row's `models` field
+counts native enumeration instead (4 stock, 5 guarded); the outcome
+does not carry `Result.nmodels`. Neither a unique successful graph nor
+the native count determines the stock callback count.
+
+The first request took **16.725 s** with a direct stock factory and
+**19.773 s** with the guarded worker, charging client startup once per
+alternative and including worker launch and IPC. The comparison stopped
+on that first divergence, before the edit or restore. There is **no
+measurement of amortization** here. Keep the production exclusion and
+do not infer full API parity from packet equality.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
