@@ -1335,3 +1335,14 @@ worker and retry, preserving the direct and PFFT causes. The compatible
 including release exclusions, input validation, retries and bootstrap.
 Ruff, scoped format, mypy 1.20.2, Python 3.8 grammar, compilation and
 whitespace passed.
+
+## P3.66 - Shipped repeat and conflict after cycle rechecks
+
+2026-12-31. Integrated [the new measurements](dev-log-p366-shipped.md)
+from `f8e78c0e8e1c`, base `8397de0fc6e8`. All 12 successes matched the
+stock graphs. Fresh HPC100 used the same 34 frames as P3.63. Wall
+was 23.441 vs 43.029 s stock cold, **18.310 vs 11.147 s on repeat**.
+M4 beat stock on both requests. The two incremental pairs reused no
+control. MaxSAT diagnosed the HPC100 MPI contradiction in 7.607 /
+2.408 s with the same primary cause as P3.62 but a shorter report.
+Kept the default and [cache decision](lib/spack/docs/solver/maxsat-cache.md).

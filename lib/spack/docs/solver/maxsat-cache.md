@@ -1,6 +1,6 @@
 # MaxSAT repeat solves and cache correctness
 
-## Decision after P3.60
+## Decision after P3.66
 
 Do not serve a native answer from a hash of root strings, from a previous
 deployment, or from the ASP cache. Keep native answers request-local until
@@ -34,6 +34,13 @@ This was a real second request in a new process with the same configured
 externals, **no** installed artifacts and no native answer-cache access.
 The stock and incremental hits reconstructed from separate cached answers.
 Neither reused a live control. Keep measuring cold and repeat separately.
+
+[P3.66](../../../../dev-log-p366-shipped.md) rechecked known cycle paths
+within each solve, reducing HPC100 to 34 requests. On repeat the worker
+spent 4.168 s encoding and optimizing, less than the 7.163 s gap
+(18.310 s vs 11.147 s). The remaining 12 restarts still cost Python
+expansion and snapshot assembly. Rechecking a path is not an answer
+cache and does not skip recipe discovery on the next request.
 
 ## Why a list of previously demanded variants is not enough
 

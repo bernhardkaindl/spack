@@ -1,7 +1,7 @@
 # Spack solver improvements: decision and measurements
 
 **2026-12-31 | Keep `clingo` as the default.** With the shipped settings
-MaxSAT saved 17.6 seconds on the first HPC100 solve but **lost 7.6 seconds
+MaxSAT saved 19.6 seconds on the first HPC100 solve but **lost 7.2 seconds
 on repeat**. Both graphs matched. It beat stock on both M4 requests.
 Early contradiction proofs help, but paying for both solvers on a late
 failure hurts. No measured builtin edit reused an incremental control
@@ -17,8 +17,8 @@ timing boundaries or add speedups across workloads.
 
 ## Shipped settings: time to the answer
 
-[P3.60 observations](dev-log-p360-shipped.md), `3a732b51b9ad`,
-after the Boolean repairs, OpenPMD guard and clingo setup changes.
+[P3.66 observations](dev-log-p366-shipped.md), `8397de0fc6e8`,
+after the cycle rechecks and exact release proof.
 One cold request and one identical repeat per factory, separate processes,
 empty install store, configured compilers, `reuse: true`, answer cache
 enabled. Wall starts before Python and ends at the concrete specs. It
@@ -27,10 +27,10 @@ backend warmed only its own caches. These are not CLI or install times.
 
 | Workload | Stock (s) | MaxSAT (s) | Ratio | Incremental (s) | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| M4 cold | 19.610 | 8.805 | 2.23x | 20.944 | 0.94x |
-| M4 repeat | 5.622 | 2.273 | 2.47x | 5.866 | 0.96x |
-| HPC100 cold | 44.163 | 26.602 | 1.66x | 43.425 | 1.02x |
-| HPC100 repeat | 11.859 | 19.427 | **0.61x** | 11.988 | 0.99x |
+| M4 cold | 19.410 | 8.231 | 2.36x | 20.144 | 0.96x |
+| M4 repeat | 5.636 | 2.246 | 2.51x | 5.322 | 1.06x |
+| HPC100 cold | 43.029 | 23.441 | 1.84x | 44.254 | 0.97x |
+| HPC100 repeat | 11.147 | 18.310 | **0.61x** | 11.005 | 1.01x |
 
 All six answers per workload matched, including ordered hashes, typed
 variants, edges, flags and full node dictionaries. All 12 selectors
@@ -38,15 +38,16 @@ offered the same seven externals and no installed artifacts. The two
 clingo paths matched every callback and winning answer. Both
 missed then hit **separate** answer caches. Both incremental misses used
 ordinary clingo because of `one_of`. Neither hit reused a grounded control.
-MaxSAT ran a new worker every time: 5 rounds on M4, 48 rounds and 12
-restarts on HPC100. The HPC100 repeat regression (+63.8%) is a blocker,
+MaxSAT ran a new worker every time: 5 rounds on M4, 34 rounds and 12
+restarts on HPC100. The HPC100 repeat regression (+64.3%) is a blocker,
 not cancelled by a cold win. The small differences between the clingo
 paths do not measure a gain from incremental grounding.
 
-The repeat gap was 13.072 s in [P3.49](dev-log-p349-repeat-control.md)
-vs 7.568 s here. One sample per cell on a shared host cannot attribute
-the change to a particular optimization. In P3.60, worker encoding and
-optimization still accounted for only 5.291 s on repeat. An earlier
+The repeat gap was 13.072 s in [P3.49](dev-log-p349-repeat-control.md),
+7.568 s in [P3.60](dev-log-p360-shipped.md) and 7.163 s here. One
+sample per cell on a shared host cannot attribute changes to a particular
+optimization. Worker encoding and optimization accounted for 4.168 s
+on repeat, less than the 5.757 s spent expanding recipes. An earlier
 P3.49 control replayed all 53 recorded replies only after matching
 the exact ordered worker requests and restart boundaries. Even with no
 worker process it took **16.338 s**, 4.190 s longer than that stock hit.
@@ -81,6 +82,14 @@ Stock spent 26.125 s on primary loading, grounding and solving on repeat.
 That is not a measured cache saving. The [failure reuse constraints](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request)
 exclude timeouts and incomplete solves; the success-cache key alone
 does not identify an equivalent diagnostic.
+
+[MaxSAT at P3.66](dev-log-p366-shipped.md#hpc100-conflict--maxsat-only)
+took **7.607 / 2.408 s** cold / repeat at the same exception boundary.
+Both runs proved the opposing HDF5 MPI settings from the original roots
+and the NetCDF edge, without worker startup, clingo retry or answer cache.
+Historical stock / MaxSAT ratios are 5.53x / 15.54x. These were **not**
+concurrent pairs or identical reports: native showed one decisive
+conflict; stock printed six errors with additional paths.
 
 ## Fresh MaxSAT vs stock, answer cache off
 
