@@ -103,6 +103,16 @@ CPU for all cached-rule expansions fell from 2.287 to 2.073 seconds.
 Worker requests and decisions were unchanged; end-to-end wall time
 did not improve in both pairs.
 
+Keep a reconstruction reason per rule, even when several rules share
+one child edge. These labels describe the graph before patch injection.
+In P3.59 an **experimental** per-reconstruction label cache saved 52 and
+128 ms of assembly CPU on fresh HPC100, but neither reply-to-answer nor
+total wall time improved in either order. The cache was not adopted.
+Hash assignment took 2.028 of 3.872 seconds after the final reply in
+one instrumented solve. The 393 package content hashes covered 392
+qualified package names; a name alone cannot identify the applicable
+patches, source artifacts or multimethods.
+
 P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
 from 16.45 to 21.26 seconds without local reuse. This comparison does
 not isolate pricing from other changes. Optimize the representation,
