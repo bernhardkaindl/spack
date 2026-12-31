@@ -42,3 +42,18 @@ variant assignment. No new evidence yet.
   Both edits were independent of the tied decision. Next, couple the
   edited flag to a competing choice and check whether the choice on
   restoration depends on history. Agreement so far is not a proof.
+
+## 2026-12-31 - coupling the edit to the tie
+
+* Six more isolated zlib A/B/A sequences on `9524540b6d4b`. Two kept
+  `+pic+shared` forbidden and added a conflict on just `+shared` or
+  `+pic` when `~optimize`. Each forced the *other* map on B. Each
+  restored the stock map on A. A third enabled the pair conflict only
+  when `+optimize`; both variants were true on B.
+* Reversed the last sequence and rotated the edited flag through
+  optimize, shared and pic. This put the two-way tie on the first
+  `reuse` instead of on `initial` and restore. Separate `optN` proofs
+  gave two graphs on the tied input and one on the other in all six
+  cases. All 18 complete factory comparisons matched (stock 0/0/0,
+  selected 0/1/2). These tests only had two competing Boolean defaults
+  on one leaf. Next check a choice with more alternatives or dependencies.
