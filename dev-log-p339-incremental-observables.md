@@ -155,3 +155,60 @@ answers; require exhaustion for acceptance.
 This was a private mock probe of the proposed rule. Check isolated
 negative controls, error handling and the unchanged strict oracle
 before considering a single builtin control.
+
+## 2026-12-31 - reproducible QA comparison
+
+Added `SuccessfulOptimum` and `check_success` to the
+[QA checker](share/spack/qa/check_clingo_optima.py). **Not** a solver.
+The shared `optN` loop still uses the entire signed display and hidden
+diagnostic inputs for p338; only the separate successful-result probe
+overrides which literals go into the block. It keeps the original full
+symbols in both the callback and the witnesses. No change to the
+production solver, exclusion, display rules, cache or configuration.
+
+* Use `stock_settings` and the stock 5.5.0 LEGACY factory. Abstract
+  inputs only, unified, minimal duplicates, no installed-spec reuse,
+  answer cache or splicing. Require a bounded successful stock solve
+  with no unsolved input, errors, signal or ambiguity in virtual roots.
+  Record the `Answer` and setup actually passed to the stock builder.
+* Call 1 is a separate search on that same control, **not** an edit.
+  Require the first proved model to have no errors, including
+  zero-cost errors. Match a positive `node(integer,string)` exactly.
+  Legacy `Symbol.match(name, arity)` also matched `-attr(...)` in a
+  runtime check, so require positive signs explicitly. Filter only
+  exact string-valued version attributes on verified virtual nodes,
+  using the displayed complement, not the symbolic table. Markers,
+  all other attributes and `opt_priority` stay in the block.
+* A second witness, interrupted search or missing proof declines.
+  On exhaustion with one witness, check stock costs, priorities and
+  the **ordered** remaining attribute sequence. Rebuild from the
+  **unfiltered** witness and the original setup, fixing `nmodels` to
+  the stock count solely for replay. Compare `Result`, ordered root
+  hashes by input, and every node dictionary keyed by full node ID,
+  taking a snapshot before replay. This checks a concrete witness;
+  the certificate concerns truth assignments, not output order across
+  different groundings or invocations.
+
+`bin/spack -m python share/spack/qa/check_clingo_optima.py -v`:
+**8 passed in 4.936 s** (nice 19, 95 s, 6 GiB). Both printed zlib
+conflicts and the mpileaks conflict were expected.
+
+* All four successful controls passed the new check. On each, a
+  subsequent strict p338 search (call 2) **still declined**. Its two
+  raw answers differed only within the excluded set at the stock cost.
+* Both real variant ties and the real mpich/mpich2 edge tie declined
+  with their changed retained attributes. `when_possible` declined
+  before solving; ambiguous `mpi` and the stock error declined at
+  call 0 without starting a proof.
+* Six separate tiny native controls varied **one** retained atom in
+  addition to virtual MPI versions: real version, real satisfied range,
+  unmarked duplicate ID, hash, virtual edge, compiler flag. All six
+  found the second answer. Also declined a zero-cost error, a real
+  node masquerading as virtual, repository disagreement, wrong sign,
+  hard UNSAT, cap of one, and interruption after a proved callback.
+* Ruff lint, format, Python 3.8 grammar and `git diff --check` passed.
+  The editor syntax check timed out. Only mock/native tests so far.
+
+These results justify **one** small builtin MPI control, not a large
+run. Even success cannot establish raw `Answer`, cache or model count
+equivalence.
