@@ -978,3 +978,21 @@ proof and abort, with no worker or retry. Repair returned to native
 search. These checks are separate from the branch's untraced timings.
 Ruff, scoped formatting, Python 3.8 grammar, compilation, targeted mypy
 and whitespace passed. Pylance timed out.
+
+### Replaying virtual matches
+
+Integrated [P3.47's restart profile](dev-log-p347-restart-profile.md)
+at `bb8373cc081b`. MPI candidate IDs are shared for a given constraint
+only within one domain epoch. The two measured pairs avoided 47,640
+provider checks per solve, not the 13 restarts. Treat the 0.615 to
+0.429 s median for replaying cached MPI parents as CPU time, not a
+whole-solve or stock comparison.
+
+The merged factory matched both archived P3.40 HPC100 stock records:
+100 ordered roots, 395 reachable nodes, 1,876 variants, 3,102 typed
+edges and identical inventories and reuse. Node digest `74b1e0c2a3e1c27a`,
+53 exchanges, 13 restarts, no retry. Six builtin tests passed including
+domain widening, Clang/Fortran and locked edits. The first run included
+a mock-only provider test against builtin by mistake; all five mock
+controls passed with `spack -m python` in 1.318 s. Ruff, scoped formatting,
+Python 3.8 grammar, compilation, targeted mypy and whitespace passed.

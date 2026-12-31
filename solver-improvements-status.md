@@ -70,6 +70,13 @@ all ordered roots, 1,876 variant entries and 3,102 typed edges but
 missed the 2x target. Median sampled peak tree PSS was 189.7 MiB vs
 2,049.1 MiB stock. Sampling may miss short peaks.
 
+**Restart cost.** [P3.47's separate profile](dev-log-p347-restart-profile.md)
+found 32 domain invalidations in 22 recipes. Four of the 13 restarts
+sent no frame. Sharing MPI matches within each domain epoch saved
+47,640 checks per HPC100 solve. Median CPU for replaying parents with
+MPI edges fell from 0.615 to 0.429 s. All 53 frames and ordered choices
+matched. This is not a new stock comparison or a repeat-answer cache.
+
 ### Additional controls
 
 [P3.40 samples](dev-log-maxsat.md#p340---large-factory-replay), `b33a33da41f5`:

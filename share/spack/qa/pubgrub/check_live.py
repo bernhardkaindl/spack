@@ -600,6 +600,29 @@ class BuiltinRecipes(unittest.TestCase):
                         self.assertIs(result.specs_by_input[request], root)
                         self.assertTrue(root.satisfies(request))
 
+    def test_mpi_matches_follow_the_provider_domain(self):
+        roots = ["mpi", "mpi@2.3:"]
+
+        def expand(metadata):
+            ((key, allowed),) = metadata.expand("root", 0)["requires"]
+            domain = metadata.domains[key]
+            self.assertEqual(allowed, [i for i, s in enumerate(domain) if s.satisfies(roots[1])])
+            self.assertLess(len(allowed), len(domain))
+            return allowed
+
+        first = live.Metadata(roots, ["openmpi"], None)
+        before = expand(first)
+        with self.assertRaises(live.DomainChanged):
+            first.domain(Spec("openmpi+debug"))
+        restarted = live.Metadata(roots, ["openmpi"], None, first.cache)
+        restarted.recipes = first.recipes
+        after = expand(restarted)
+        self.assertGreater(len(after), len(before))
+        with patch.object(
+            restarted.domains[live.MPI][0], "satisfies", side_effect=AssertionError("rescan")
+        ):
+            self.assertEqual(restarted.expand("root", 0)["requires"], [(live.MPI, after)])
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_virtual_roots(self):
         from spack.solver import maxsat
