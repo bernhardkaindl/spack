@@ -156,6 +156,14 @@ restarts. The frozen-reuse case went from 49 to 47 requests and 14 to
 all 64 reused hashes in the frozen case. This changes intermediate
 search, not just CPU per request. It is not a repeat-answer cache.
 
+[Rechecking known cycles after restarts](dev-log-maxsat.md#p363---rebuild-known-cycle-cuts-from-current-edges)
+cut requests again, from 48 to **34** on fresh HPC100 and 47 to **36**
+with the frozen inventory. No change in restarts, expansions, final
+selections, costs or reuse. Two fresh A/B pairs took a median 18.299 s
+before vs 16.973 s after (factory API, -7.2%). Both 101-root controls
+also saved 14 requests and matched stock. This is an optimization within
+a solve; it does not measure performance against a stock cache hit.
+
 **After search.** [P3.59](dev-log-p359-postsearch.md) measured 3.872 s
 from final reply to validated specs in one instrumented HPC100 solve,
 including 2.028 s assigning hashes. Caching duplicate labels saved some

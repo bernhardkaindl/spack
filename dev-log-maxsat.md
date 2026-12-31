@@ -1274,3 +1274,51 @@ All four reports matched including the printed exception. The
 [design](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request)
 separates exact primary identity from regenerating the current messages.
 No production cache change.
+
+## P3.63 - Rebuild known cycle cuts from current edges
+
+2026-12-31, code base `6bc2579b5470` (documentation through `45703b237960`).
+After a domain restart the worker was rediscovering cycles that Python
+had already ruled out. [Retain paths, not IDs](lib/spack/docs/solver/maxsat-design-considerations.rst),
+within one non-partial MaxSAT round. Wait for missing edges and keep
+checking every selection. A first trial forgot paths not materialized
+before another restart; it still needed 35 fresh / 37 frozen frames.
+Keeping those paths across intervening restarts saved one more in each.
+
+| Factory case | Frames before / after | SAT calls before / after | Restarts | Expansions | Nodes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HPC100, fresh | 48 / 34 | 3,376 / 2,700 | 12 | 3,542 | 395 |
+| HPC100, frozen | 47 / 36 | 6,786 / 5,812 | 13 | 3,931 | 403 |
+| JupyterLab control 101 | 48 / 34 | 3,425 / 2,741 | 12 | 3,667 | 395 |
+| PFFT control 101 | 48 / 34 | 3,376 / 2,700 | 12 | 3,551 | 396 |
+| M4 | 5 / 5 | 84 / 84 | 0 | 12 | 9 |
+| Serial HDF5 conflict 100 | 0 / 0 | 0 / 0 | 0 | 0 | - |
+
+Same offline setup and Python return observer as P3.57, with the
+P3.42 lock and a separate process per request. Minimal duplicates,
+unified, answer cache off, warm index, seed 0, Python 3.12.3, builtin
+`9bf2c8fb3753`, clingo 5.5.0 LEGACY and the same release worker.
+The 100/101-root graphs and eligible and reused hashes matched both
+archived stock results per case (P3.40 and P3.58), including **64**
+reused hashes with the frozen inventory. M4 matched a new stock run.
+The serial conflict kept its diagnostic without starting search.
+No clingo retry. The final ordered selections, variant demands and
+costs matched the pre-change adapter. Worker requests are **not**
+byte-identical: fresh HPC100 sent 9,822,707 vs 10,617,983 bytes.
+
+Two alternating fresh HPC100 pairs, A/B then B/A. Seconds before /
+after, **factory API**, excluding process startup and lock wait.
+
+| Pair | API wall | Worker encode + optimize | Expansion |
+| --- | ---: | ---: | ---: |
+| 1 | 18.716 / 18.134 | 6.034 / 5.049 | 5.779 / 6.622 |
+| 2 | 17.881 / 15.811 | 5.400 / 3.946 | 5.981 / 5.893 |
+
+Median API wait fell 18.299 to 16.973 s (7.2%). The four runs
+reproduced their respective frame digests, selections and costs. The
+34 per-frame choices and costs matched an ordered subsequence within
+each original epoch. Small sample on a shared host, **not** a new
+stock comparison or a cache hit. Six builtin and six mock checks passed
+including renumbered candidates, wheel bootstrap and cold vs live deltas.
+Ruff, changed-range formatting, mypy 1.20.2, Python 3.8 grammar,
+compilation and whitespace passed.

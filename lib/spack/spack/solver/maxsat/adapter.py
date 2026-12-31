@@ -1530,6 +1530,7 @@ class Metadata:
         self.route_costs = {}
         self.slots = {}
         self.cuts = {}
+        self.cycle_paths: List[List[str]] = []
         self.edges = {}
         self.imposed = {}
         self.root_conflicts = None
@@ -3224,17 +3225,34 @@ def cut_cycle(metadata, packages, selected):
         graph.prepare()
         return False
     except graphlib.CycleError as exc:
-        cycle = exc.args[1]
+        return add_cycle_cut(metadata, packages, exc.args[1])
+
+
+def add_cycle_cut(metadata, packages, cycle):
+    """Cut a path only if every edge is present in the current domains."""
+    sources = []
+    for parent, child in zip(cycle, cycle[1:]):
+        candidates = [
+            candidate
+            for candidate in packages.get(parent, ())
+            if any(name == child for name, _ in candidate.get("requires", ()))
+        ]
+        if not candidates:
+            return False
+        sources.append(candidates)
+
     # One edge must be absent. Each active edge rules out its own position
     # as the witness; this also works in the PubGrub explanation replay.
+    if cycle not in metadata.cycle_paths:
+        metadata.cycle_paths.append(cycle)
     cut = f"@cycle:{len(metadata.cuts)}"
     metadata.cuts[cut] = "dependency cycle: " + " -> ".join(cycle)
-    positions = range(len(cycle) - 1)
+    positions = range(len(sources))
     packages[cut] = [{"id": i, "requires": []} for i in positions]
-    for i, (parent, child) in enumerate(zip(cycle, cycle[1:])):
-        for candidate in packages[parent]:
-            if any(name == child for name, _ in candidate.get("requires", ())):
-                candidate["requires"].append((cut, [j for j in positions if j != i]))
+    for i, candidates in enumerate(sources):
+        allowed = [j for j in positions if j != i]
+        for candidate in candidates:
+            candidate["requires"].append((cut, allowed))
     return True
 
 
@@ -3690,6 +3708,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
             metadata.origins["@progress", i, proxy] = [f"solve input {i}"]
         metadata.origins["root", 0, "@progress"] = ["at least one input must be solved"]
     pending = [("root", 0)]
+    # A restart can interrupt expansion before even the first snapshot.
+    pending_cycles = metadata.cycle_paths.copy()
     rounds: List[dict] = []
     sent: Dict[str, List[int]] = {}
     recorder = trace.active.get() if worker is not None else None
@@ -3901,6 +3921,14 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
             )
         if metadata.scoped:
             propagate_scopes(metadata, packages, scope_offsets)
+        if pending and pending_cycles:
+            # A missing edge can appear later. Keep checking every selection
+            # even after rebuilding a cut: new candidates can add the same edge.
+            waiting = []
+            for cycle in pending_cycles:
+                if not add_cycle_cut(metadata, packages, cycle):
+                    waiting.append(cycle)
+            pending_cycles = waiting
         if engine == "pubgrub":
             result = encoding.solve(packages, measure=True, lazy_cycle_checks=True)
         else:
@@ -4535,6 +4563,9 @@ def solve_round(
                     metadata.worker_s = previous.worker_s
                     metadata.levels = previous.levels
                     metadata.root_conflicts = previous.root_conflicts
+                    if engine != "pubgrub" and not metadata.partial:
+                        # Only paths, never candidate IDs, prices or previous witnesses.
+                        metadata.cycle_paths = previous.cycle_paths
         result["total_rounds"] = metadata.rounds
         if result["status"] == "unsat" and (
             metadata.requires_fresh_builds

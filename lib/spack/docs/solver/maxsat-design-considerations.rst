@@ -83,6 +83,18 @@ P3.47, four of the 13 HPC100 restarts followed no worker call in that
 epoch. Earlier proposals still informed later expansion; treating all
 32 calls before the final epoch as removable would be incorrect.
 
+One kind of constraint survives a restart **by path**, not by ID. In
+non-partial MaxSAT, remember each directed cycle of package or slot
+keys seen in this round. Once all its edges exist again, create a new
+witness for an absent edge. Each candidate requiring the next key
+excludes that edge's position from the witness. Selecting every edge
+would leave no witness, regardless of how the candidates were numbered.
+If an edge is missing, wait for later expansion, even across another
+restart. Never reuse the old witness, candidate list or price. A newly
+expanded candidate may supply an edge not covered by the cut, so still
+check every selection for cycles. In P3.63 this avoided 14 of 48 worker
+requests on fresh HPC100 without changing any of the 12 restarts.
+
 One rejected candidate can expose several repairs. First try changing
 the recipe's ``when`` guard: one change can avoid the entire group.
 If a conflicting predicate instead invalidates the domain, collect

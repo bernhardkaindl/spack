@@ -66,6 +66,35 @@ class MockRecipes(unittest.TestCase):
         with self.assertRaisesRegex(subprocess.SubprocessError, "incompatible MaxSAT protocol"):
             encoding.maxsat({"root": [{"id": 0}]}, [{}], worker=worker)
 
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_cycle_cut_rechecks_current_edges(self):
+        previous = live.Metadata([], None, None)
+        first = {
+            "a": [{"id": 0, "requires": [("b", [0])]}],
+            "b": [{"id": 0, "requires": [("a", [0])]}],
+        }
+        self.assertTrue(live.cut_cycle(previous, first, {"a": 0, "b": 0}))
+        (cycle,) = previous.cycle_paths
+
+        metadata = live.Metadata([], None, None)
+        packages = {
+            "root": [{"id": 0, "requires": [("a", [0, 1]), ("b", [0])]}],
+            "a": [{"id": 0, "requires": []}, {"id": 1, "requires": [("b", [0])]}],
+            "b": [{"id": 0}],
+        }
+        prices = [{("a", 0): 1}]
+        # The return edge has not been revealed in this domain yet.
+        self.assertFalse(live.add_cycle_cut(metadata, packages, cycle))
+        self.assertFalse(metadata.cuts)
+        result = encoding.maxsat(packages, prices, lazy_cycle_checks=True)
+        self.assertEqual(result["selected"]["a"], 1)
+
+        # The new domain puts the cyclic choice at ID 1, not ID 0.
+        packages["b"][0]["requires"] = [("a", [0, 1])]
+        self.assertTrue(live.add_cycle_cut(metadata, packages, cycle))
+        result = encoding.maxsat(packages, prices, lazy_cycle_checks=True)
+        self.assertEqual(result["selected"]["a"], 0)
+
     def test_transitive_discounts(self):
         def recipe(name, child, when="", flags=dt.LINK):
             dep = SimpleNamespace(spec=Spec(child), depflag=flags)
@@ -4044,6 +4073,22 @@ class BuiltinRecipes(unittest.TestCase):
                 # The Fortran rule also needs static NetCDF-C, not just static parallel HDF5.
                 edges = trial["nodes"][trial["roots"][2]]["edges"]
                 self.assertFalse(any("mpi" in v for _, _, v in edges))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_wheel_cycle_after_restart(self):
+        initial_cuts = []
+        optimize = encoding.maxsat
+
+        def observe(packages, *args, **kwargs):
+            if not kwargs["sent"]:
+                initial_cuts.append(any(k.startswith("@cycle:") for k in packages))
+            return optimize(packages, *args, **kwargs)
+
+        with patch.object(encoding, "maxsat", observe):
+            result = resolve(["py-wheel@0.48.0"], duplicates="minimal")
+        self.assertEqual(result["status"], "sat", result.get("diagnostic"))
+        self.assertFalse(initial_cuts[0])
+        self.assertTrue(any(initial_cuts[1:]))
 
     def test_wheel_bootstrap(self):
         roots = ["py-wheel@0.48.0"]
