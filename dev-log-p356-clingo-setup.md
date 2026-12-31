@@ -108,3 +108,114 @@ entire setup and checking both byte streams. Look for at least 0.1 s
 median paired CPU reduction with at least five pairs improving. Otherwise
 stop at evidence. A positive result still needs actual solve and edit
 parity before a production change.
+
+## 2026-12-31 - fixed paired gate and stock references
+
+**Passed the predeclared setup gate.** Three separately locked groups,
+each starting a single-threaded Python process through the same fixture.
+After the compiler check, before creating a solver or expanding the
+recipes, collect garbage, then `os.fork()` one child at a time and wait
+for its successful exit before the next. Each child made a fresh solver
+and ran through the real cache lookup as above. The parent did no setups.
+Order in each group: stock, prototype, prototype, stock. Added a process
+CPU timer around `pkg_rules` in both arms. No profiler.
+
+| Pair | Setup CPU s | Setup wall s | `pkg_rules` CPU s (included) |
+| --- | ---: | ---: | ---: |
+| 1 | 6.092 / 5.807 | 6.139 / 5.851 | 3.046 / 2.958 |
+| 2 | 6.234 / 5.620 | 6.309 / 5.647 | 3.247 / 2.936 |
+| 3 | 5.942 / 5.758 | 6.011 / 5.791 | 3.130 / 2.963 |
+| 4 | 5.949 / 5.713 | 5.974 / 5.794 | 3.002 / 2.880 |
+| 5 | 6.089 / 5.844 | 6.205 / 5.883 | 3.041 / 3.128 |
+| 6 | 5.910 / 5.850 | 5.926 / 5.949 | 2.930 / 3.002 |
+
+Stock / prototype. Same exact reference in all 12 children. Median of
+paired setup savings: **0.240 CPU s (3.99%, 6/6)** and **0.253 wall s
+(4.17%, 5/6)**. Peak RSS through setup (`ru_maxrss`) grew 640-1,116 KiB,
+median 1,092 KiB. Do not assign the whole saving to the lookup:
+`pkg_rules` itself saved a median 0.105 CPU s, improving in 4/6 pairs.
+There is noise outside the affected work even with matching starts.
+
+Stock smaller case: `hdf5+mpi cflags="-O2 -fPIC"` and `netcdf-c+mpi`,
+flip just HDF5 to `~mpi`, then restore. Two real searches (eight models
+each) and an observed hit, no search on the restore. Additionally froze
+the 51 non-external, non-`gcc-runtime` specs from the successful DAG
+without installing anything. Via `baseline.FrozenInventory` the normal
+selector passed **50** of those plus the seven externals into HPC100
+setup. Stock and prototype matched 33,149,589 raw and 33,043,607 sorted
+bytes, rule files, inventory and key `zi6ma4h2gr...`. This additional
+setup is a correctness check, not a timing pair or proof that an
+installed artifact was selected in a solution.
+
+## 2026-12-31 - applied change and correctness checks
+
+**Keep the setup-local lookup cache.** `SpecClauseGenerator` owns the
+dictionary and passes it to `prevalidate_variant_value` only when recording
+possible values. It holds the recipe's ordered `(when, definition)` lists
+by package class and variant name. Reserved names still bypass the lookup;
+an unknown name still raises. The validator never caches the applicable
+subset, the verdict or the input spec. `SpackSolverSetup.setup` creates a
+new generator on every call. No change to solver selection, guards,
+control lifetime, policy, cache keys or result storage.
+
+### Applied HPC100 setup versus stock
+
+Rechecked the actual modules, without the prototype patch, from separate
+processes against the saved `e36a5f6f887f` references. All three matched
+**every byte** of both streams, the five rule files in order, input and
+reuse identities and key IDs. All had 1,266 possible packages and 3,510
+lookup entries (22 with multiple definitions). All stopped at the real
+cache miss before grounding.
+
+| Input | Reuse passed to setup | Raw bytes | Sorted bytes | Setup CPU / wall s |
+| --- | --- | ---: | ---: | ---: |
+| A | 7 externals | 33,014,549 | 32,908,618 | 6.308 / 6.618 |
+| B (`hdf5~mpi`) | 7 externals | 33,014,551 | 32,908,620 | 5.716 / 5.720 |
+| A with frozen inventory | 7 externals + 50 specs | 33,149,589 | 33,043,607 | 5.822 / 5.919 |
+
+These are individual correctness runs, not additional timing pairs.
+
+### Real clingo 5.5.0 LEGACY results
+
+Ran the two-root sequence above with the ordinary factory and driver,
+one process per request, separate initially empty answer caches for stock
+and applied. Exact comparisons included raw and sorted ASP, rules, cache
+identity, non-timing search statistics, costs, trace phases and counts,
+warnings, stdout and stderr (trace progress redirected separately).
+
+* **SAT:** 14,276,304 raw / 14,228,157 sorted bytes. Eight models, 2,311
+  choices, 39 conflicts, 37 cost entries, 2,333 ordered winning symbols.
+  The serialized answer, 36 criteria, root order and mapping, all specs
+  and hashes, 54 nodes, 374 typed edges with virtuals, 227 variant entries
+  and ordered flag details including `-O2 -fPIC` matched.
+* **Conflict:** 14,276,306 raw / 14,228,159 sorted bytes. Eight models,
+  2,264 choices, 39 conflicts, 37 cost entries. Matched all 249,471
+  ordered winning symbols including hidden diagnostics, the single
+  secondary model (20,941 symbols), both ordered message lists (one and
+  two messages), full exception (435 bytes of text), stderr (524 bytes)
+  and empty stdout. No answer constructed.
+* **Restore:** an observed cache hit in each arm. Same program, saved
+  eight-model count, answer, graph and statistics as the first request.
+  No clingo control, grounding or search. All three setups built their
+  own 1,783-entry lookup table.
+
+### Focused checks and limits
+
+* `bin/spack python -m pytest`: **72 passed in 29.28 s** across variant
+  definitions, strict and conditional validation, propagation, reuse,
+  cache round trip, incremental edits/conflicts, rollback, reused
+  dependencies, injected MaxSAT failures with clingo fallback, and
+  diagnostic messages. The new `test_variant_definition_lookup_per_setup`
+  checks same-name variants in different classes, value validity across
+  versions and fresh lookup in a second generator.
+* Ruff 0.17.5 initially flagged a long exception line. After formatting,
+  lint and format checks passed on all three modules; the new test plus
+  both inconsistent-recipe variant errors passed again (3 in 1.82 s).
+* mypy 1.20.2 with `--follow-imports=silent` passed on all three files.
+  With imported errors reported, both the applied code and the three
+  original modules supplied via `--shadow-file` gave the same single
+  assignment error in `lib/spack/spack/environment/list.py:142`.
+
+The measured gain is limited to setup under matched starts, not a claim
+about total request time, native MaxSAT, or fresh CLI processes. No
+HPC100 search, other clingo versions or full test suite in this step.

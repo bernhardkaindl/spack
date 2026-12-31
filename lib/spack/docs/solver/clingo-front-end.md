@@ -1,7 +1,7 @@
 # Reducing repeated work in Spack's clingo front end
 
 The inputs to clingo, their order and the optimization policy are unchanged.
-The changes affect three different kinds of repeated work:
+The initial changes addressed three kinds of repeated work:
 
 * In a `trilinos petsc dealii hdf5 mpich lammps` setup, 1,138 possible packages
   generated 258,938 version/constraint pairs. The candidates are already sorted
@@ -47,6 +47,30 @@ message. Additional `hdf5+mpi zlib` setup checks matched the raw and sorted
 programs under `none` (no reuse or tests), `minimal` (reuse, HDF5 tests) and
 `full` (no reuse, all tests) duplicate strategies. Package data and local
 configuration affect the problem size.
+
+## Variant definitions during setup
+
+Even an answer-cache hit needs the ASP program. When generating clauses,
+many different specs refer to the same recipe variant. Keep the ordered
+`(when, definition)` list by **package class and variant name** in the
+`SpecClauseGenerator` created by each `SpackSolverSetup.setup`. This saves
+rescanning the recipe and resolving overrides. A new setup starts empty,
+even for an edit that reuses a clingo control.
+
+Do not cache which definitions apply or which values passed. For example,
+`v=bar` may be valid at `@2.0` and invalid at `@1.0`. Every prevalidation
+still intersects the current spec with each condition and runs the
+applicable validators. Callers outside clause generation do not use this
+cache.
+
+On [HPC100 with reuse enabled](../../../../dev-log-p356-clingo-setup.md),
+41,926 prevalidations needed just 3,510 recipe lookups. Six alternating
+pairs from matching process snapshots saved a median **0.240 process CPU
+seconds (3.99%)** in setup, at about 1 MiB more peak RSS. Raw and sorted
+ASP matched stock for the original roots, an MPI edit and a frozen reuse
+inventory. A smaller real solve, conflict and cached restore matched on
+results, model counts and diagnostics. This measures setup, not a speedup
+in search or a demonstrated reduction in independent CLI launch times.
 
 ## Memory at the model callback
 
