@@ -74,3 +74,9 @@ and adds `libemos` as root 101. For the latter, require the excluded
 `float` on both sides and the imposing edge in the native proof; stock
 reports the extra value without its path. Both failure checks reject a
 clingo retry or an unrelated contradiction.
+
+In [two pairs per case](../../../../dev-log-p347-fftw-pairs.md) the two
+failures avoided worker startup (17.60x and 16.09x stock / native process
+wall). The compatible control did require search: 53 exchanges and 13
+domain restarts for the same 395-node DAG, at 1.87x. The failure ratios
+do not measure the speed of MaxSAT search.

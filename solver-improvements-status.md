@@ -40,8 +40,9 @@ not cancelled by a cold win. See the [cache decision](lib/spack/docs/solver/maxs
 
 ## Fresh MaxSAT vs stock, answer cache off
 
-[P3.42](dev-log-p342-maxsat-perf.md) at `4b06b02c8c30` and
-[P3.44](dev-log-p344-search-pairs.md) at `b32e3e5b508c`: median process
+[P3.42](dev-log-p342-maxsat-perf.md) at `4b06b02c8c30`,
+[P3.44](dev-log-p344-search-pairs.md) at `b32e3e5b508c` and
+[P3.47](dev-log-p347-fftw-pairs.md) at `09480b68368a`: median process
 wall, two alternating fresh-process pairs per case, including startup and
 reporting. Unified, minimal duplicates, reuse off, warm provider index.
 Shared Linux/Zen 2, Python 3.12.3, clingo 5.5.0 LEGACY, builtin `9bf2c8fb3753`,
@@ -54,15 +55,20 @@ hash seed 0, 120 s search limit. Exploratory, not release estimates.
 | HPC100 | 40.777 | 24.038 | 1.70x | -41.0% | Native, 395 nodes |
 | Serial HDF5 conflict, 2 roots | 16.428 | 1.548 | 10.61x | -90.6% | Mandatory edge, no worker |
 | Serial HDF5 conflict, 100 roots | 47.901 | 2.163 | 22.15x | -95.5% | Mandatory edge, no worker |
-| FFTW MPI/quad conflict, 100 roots | 38.587 | 44.250 | **0.87x** | +14.7% | Rust then clingo, not native UNSAT |
+| FFTW MPI/quad conflict, 100 roots | 41.847 | 2.378 | **17.60x** | -94.3% | Explicit recipe conflict, no worker |
+| FFTW MPI/double,float control, 100 roots | 37.444 | 20.059 | 1.87x | -46.4% | Native, 395 nodes |
+| FFTW exact set vs libemos, 101 roots | 41.523 | 2.581 | **16.09x** | -93.8% | Excluded `float`, no worker |
 
 On JupyterLab, sampled peak process-tree PSS fell from 1,106.7 to 92.4 MiB.
-On FFTW the complete error matched, but both attempts retried all 100
-roots, including 60,879 clingo choices. Do not count the HDF5 proofs as
-native UNSAT search. A [subsequent pricing change](dev-log-p344-expansion.md)
-reduced MaxSAT-only HPC100 median process wall from 19.291 to 18.533 s
-in separate pairs with byte-identical worker requests. No new stock ratio
-can be calculated from those samples.
+The same MPI/quad case [previously](dev-log-p344-search-pairs.md)
+took **44.250 s vs 38.587 s stock** because MaxSAT retried all 100 roots
+with clingo. The [new proofs](lib/spack/docs/solver/maxsat-exact-conflicts.md)
+identify the actual causes, not every branch of the stock explanation.
+Neither FFTW nor HDF5 proves faster general UNSAT search. The compatible
+FFTW case needed 53 worker requests and 13 domain restarts. It matched
+all ordered roots, 1,876 variant entries and 3,102 typed edges but
+missed the 2x target. Median sampled peak tree PSS was 189.7 MiB vs
+2,049.1 MiB stock. Sampling may miss short peaks.
 
 ### Additional controls
 
@@ -87,9 +93,7 @@ standalone adapter.
 `unify: when_possible`, the factory took 69.172 s vs 67.975 s stock in
 one process pair (0.98x, +1.8%). It retried all inputs for an ambiguous
 Axom/Umpire/Chai variant choice. Both returned the same two rounds.
-`fftw+mpi precision:=quad` needed a real search: 13.017 s vs 13.220 s
-median **API** wall in two pairs, but both MaxSAT attempts retried clingo.
-Neither is a native win. No large search-intensive native UNSAT win is
+This is not a native win. No large search-intensive native UNSAT win is
 established.
 
 ## Incremental clingo 5.5.0 vs stock
@@ -123,6 +127,14 @@ correctly used fresh clingo for **every** request. The historical 52.47 to
   [Lossless opt-in](dev-log-p343-incremental-packet.md) passed small
   positive, corruption, deadline and retirement controls. It retains
   the 128 KiB wire cap and allows 256 KiB decoded, not unlimited replies.
+- [Builtin conflict](dev-log-p344-incremental-builtin-packet.md): the
+  first answer fit, but the fresh diagnosis needed **15,176,962 decoded
+  bytes**. No complete edit sequence.
+- [Builtin SAT control](dev-log-p345-incremental-sat-edit.md): first
+  request 16.725 s stock vs 19.773 s guarded. The graph and all 762
+  winning symbols matched, but `Result.nmodels` was **4 vs 1**. This
+  changes public API equality and CLI output. Stopped before the edit;
+  do not use this QA proof to bypass the production guard.
 
 ## Investigating a slow or stuck solve
 
@@ -132,7 +144,12 @@ request, fallback or diagnosis, even before a result. Add `--dump-inputs`
 only for a **private** reproducer: it can contain paths, flags and model
 facts. [Replay instructions and limits](lib/spack/docs/developer_guide.rst#tracing-and-replaying-slow-solves)
 cover the clingo control, separate explanation and ordered MaxSAT frames.
-Capture is opt-in and not included in timings.
+For a [locked environment](dev-log-p346-env-trace.md), use
+`spack -e myenv concretize --trace-dir NEW-DIR` on the actual edit.
+It requires one unified group and **can write the environment**. A
+`complete` event covers solving, not writing the lock. An unchanged
+environment may skip the solver entirely. Capture is opt-in and not
+included in timings.
 
 ## Default decision and next checks
 

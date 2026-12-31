@@ -921,12 +921,20 @@ Added [paired factory cases](lib/spack/docs/solver/maxsat-exact-conflicts.md#lar
 for the 100-root MPI/quad contradiction, its compatible control and a
 101-root exact-set mismatch through `libemos`. Checked the two failing
 native input lists against the ordered HPC prefix and the key causes
-against the earlier small stock diagnostics. Both returned a proof; this
-was not a paired timing or an assertion of full diagnostic text equality.
+against the earlier small stock diagnostics.
 Four agreement and coverage tests passed, including rejection of unrelated
 errors and incomplete proofs. Three invalid comparison modes were refused.
 Ruff, scoped format, compilation, Python 3.8 grammar, targeted mypy and
 whitespace passed.
+
+Verified [six large pairs](dev-log-p347-fftw-pairs.md) at `09480b68368a`
+against the committed checks at `ce88a6cea211`. Both failing cases
+preserved the cause without a worker or clingo retry. Median process
+wall was 41.847 s stock vs 2.378 s native for MPI/quad and 41.523 vs
+2.581 s for the exact-set failure. Wording and path detail differ.
+The compatible control matched all 100 ordered root hashes, 395 nodes,
+1,876 variant entries and 3,102 typed edges at 37.444 vs 20.059 s
+(1.87x). These timings measure the factory with caching and reuse off.
 
 Merged [P345](dev-log-p345-incremental-sat-edit.md) as `79e664db5165`.
 The QA witness matched the stock graph and all 762 model symbols, but
