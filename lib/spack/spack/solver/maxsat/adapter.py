@@ -22,6 +22,7 @@ import spack.compilers.libraries as libraries
 import spack.context
 import spack.deprecation
 import spack.deptypes as dt
+import spack.error
 import spack.externals
 import spack.package_base
 import spack.package_prefs
@@ -2563,15 +2564,37 @@ class Metadata:
             self.partial
             or self.requires_fresh_builds
             or self.root_pins
+            or self.compiler_requests
             or self.dependency_requests
             or any(self.scopes)
             or len(self.roots) < 2
+            or self.cache.context.config.get("concretizer:splice:explicit")
         ):
             return None
         # Historical recipes need not have today's edges or variant cardinality.
         historical: Dict[str, List[Spec]] = {}
         for spec in spack.traverse.traverse_nodes(reusable):
             historical.setdefault(spec.name, []).append(spec)
+        conflict = self._mandatory_conflict(historical)
+        if not conflict:
+            return None
+
+        # A proof can precede ordinary validation of *other* requests. Let ASP
+        # report input errors on the original specs before claiming UNSAT.
+        try:
+            for root in self.roots:
+                if not root.variants:
+                    continue
+                Spec.ensure_valid_variants(root, repo=self.repo)
+                pkg = self.repo.get_pkg_class(root.fullname)
+                for value in root.variants.values():
+                    if value.values:
+                        spack.variant.prevalidate_variant_value(pkg, value, root, strict=True)
+        except spack.error.SpecError as exc:
+            raise Unsupported(f"root variant validation: {exc}") from exc
+        return conflict
+
+    def _mandatory_conflict(self, historical):
         special = {"gcc", "llvm", "gcc-runtime", "glibc"}
         pending = deque((root, ()) for root in self.roots)
         incoming: Dict[str, list] = {}
@@ -2590,7 +2613,7 @@ class Metadata:
             if parent.variants or parent.versions != spack.version.any_version:
                 requirements = incoming.setdefault(parent.name, [])
                 for other, previous in requirements:
-                    reason = self.root_mismatch(other, parent)
+                    reason = self.root_mismatch(other, parent, fresh=parent.name not in historical)
                     if not reason or any(
                         s.satisfies(other) and s.satisfies(parent)
                         for s in historical.get(parent.name, ())
@@ -2618,16 +2641,61 @@ class Metadata:
                         pending.append((required, (*path, (parent, when, required))))
         return None
 
-    def root_mismatch(self, child, required):
+    @staticmethod
+    def _plain_variant(pkg, value):
+        """A nonempty literal with one unconditional, enumerable definition."""
+        name = value.name
+        if not value.values or name in spack.variant.RESERVED_NAMES or not pkg.has_variant(name):
+            return False
+        definitions = pkg.variant_definitions(name)
+        if len(definitions) != 1:
+            return False
+        guard, variant = definitions[0]
+        if (
+            guard != spack.spec.EMPTY_SPEC
+            or variant.sticky
+            or value.type != variant.variant_type
+            or not variant.values
+            or not all(isinstance(v, (bool, str)) for v in variant.values)
+            or (
+                variant.group_validator
+                and not (
+                    isinstance(variant.values, spack.variant.DisjointSetsOfValues)
+                    and len(variant.values.sets) == 1
+                )
+            )
+        ):
+            return False
+        try:
+            variant.validate_or_raise(value, pkg.name)
+        except spack.error.SpecError:
+            return False  # Invalid values belong to normal input validation, not a proof.
+        return True
+
+    def root_mismatch(self, child, required, *, fresh):
         if not child.versions.intersects(required.versions):
             return f"disjoint version constraints for '{child.name}'"
         for name, value in required.variants.items():
             other = child.variants.get(name)
-            if other is None or len(other.values) != 1 or len(value.values) != 1:
-                continue
-            if other.values == value.values:
+            if other is None or other.values == value.values:
                 continue
             pkg = self.repo.get_pkg_class(child.fullname)
+            if (
+                fresh
+                and value.type == spack.variant.VariantType.MULTI
+                and not other.intersects(value)
+                and self._plain_variant(pkg, other)
+                and self._plain_variant(pkg, value)
+            ):
+                return "; ".join(
+                    f"'{exact}' excludes the extra value {extra}"
+                    for exact, imposed in ((other, value), (value, other))
+                    if exact.concrete
+                    for extra in imposed.values
+                    if extra not in exact
+                )
+            if len(other.values) != 1 or len(value.values) != 1:
+                continue
             if not pkg.has_variant(name):
                 continue
             definitions = pkg.variant_definitions(name)

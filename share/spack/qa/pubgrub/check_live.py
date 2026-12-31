@@ -1765,6 +1765,87 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([historical]))
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_exact_set_conflicts(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
+            asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+        ), patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            exact = "fftw precision:=double"
+            for other in (
+                "fftw precision:=float",
+                "fftw precision:=double,float",
+                "fftw precision=float",
+                "fftw precision=double,float",
+                "libemos",
+            ):
+                for roots in ([exact, other], [other, exact]):
+                    with self.subTest(roots=roots), self.assertRaises(
+                        asp.UnsatisfiableSpecError
+                    ) as raised:
+                        solver.solve([Spec("m4"), *map(Spec, roots)])
+                    message = str(raised.exception)
+                    self.assertIn("extra value float", message)
+                    self.assertEqual(
+                        "extra value double" in message, other == "fftw precision:=float"
+                    )
+                    for root in roots:
+                        self.assertIn(f"'{root}' was requested explicitly", message)
+                    if other == "libemos":
+                        self.assertIn("'libemos' requires 'fftw precision=double,float'", message)
+                    self.assertNotIn("m4", message)
+
+    def test_exact_set_proof_boundaries(self):
+        for left, right in (
+            (":=double,float", ":=float,double"),
+            (":=double,float", "=double"),
+            (":=double", "=*"),
+            ("=double", "=float"),
+            (":=double", ":=invalid"),
+            (":=double", "=float,invalid"),
+        ):
+            pair = [f"fftw precision{suffix}" for suffix in (left, right)]
+            for roots in (pair, pair[::-1]):
+                with self.subTest(roots=roots):
+                    self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+        for roots in (
+            ["petsc amdgpu_target:=gfx701", "petsc amdgpu_target:=gfx801"],
+            ["amrex dimensions:=2", "amrex dimensions:=3"],
+            ["axom components:=none", "axom components:=all"],
+        ):
+            with self.subTest(roots=roots):
+                self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+        roots = ["fftw precision:=double", "libemos"]
+        self.assertIsNone(live.Metadata(roots, None, None, partial=True).proven_root_conflict([]))
+        for name in ("libemos", "fftw"):
+            old = spack.externals.external_spec(
+                {"spec": f"{name}@1", "prefix": "/opt/old"}, repo=spack.repo.PATH
+            )
+            self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([old]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_proof_preserves_input_validation(self):
+        with spack.config.CONFIG.override(
+            "concretizer:solver", "maxsat"
+        ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("search")
+        ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for roots, error in (
+                (["hdf5~mpi", "netcdf-c+mpi", "m4+unknown"], spack.variant.UnknownVariantError),
+                (
+                    ["fftw precision:=double", "libemos", "fftw precision=invalid"],
+                    spack.variant.InvalidVariantValueError,
+                ),
+            ):
+                with self.subTest(roots=roots), self.assertRaises(error):
+                    solver.solve(list(map(Spec, roots)))
+                self.assertIn("validation", solver.fallback_reason)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_transitive_conflicts(self):
         lab = Spec("py-jupyterlab@4.6")
         schema = Spec("py-jsonschema~format-nongpl")
@@ -1855,8 +1936,8 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_conflict_uses_clingo_diagnostic(self):
-        # Exact sets on a multi-valued variant are outside the mandatory-edge proof.
-        inputs = [Spec("fftw precision:=float"), Spec("fftw precision:=double")]
+        # Neither root alone forces the recipe conflict; no sets disagree.
+        inputs = [Spec("fftw+mpi"), Spec("fftw precision:=quad")]
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"
         ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(

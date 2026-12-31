@@ -848,3 +848,37 @@ change, then 33 in 34.937 s after [the bounded codec](dev-log-p343-incremental-p
 through `fb6bdae4a40c`. Expected negative-test diagnostics were printed.
 Ruff, worker formatting, Python 3.8 grammar, compilation and whitespace
 passed. The transport is QA only. No production guard or default changed.
+
+## P3.45 - Pricing and real environment edits
+
+Integrated [immutable default tuples](dev-log-p345-restart-cost.md)
+through `2c86f0b0b6dc`. The merged mock suite passed 17 checks in 4.650 s;
+Ruff and whitespace passed. The 53 HPC100 worker requests matched exactly
+across 13 restarts; the 0.576 s post-restart pricing CPU reduction does
+not account for the full wall change. The [real environment CLI
+sequence](dev-log-p345-cli-edits.md) through `c3416bfcfb30` matched full
+locks and exits on all three settings; the unchanged command skipped solving
+and the failed edit with a retained root retried stock.
+
+## P3.46 - Exact-set conflicts
+
+2026-12-31. Before the change two incompatible FFTW `precision:=` sets
+started the worker, and `hdf5~mpi netcdf-c+mpi m4+unknown` masked the
+unknown variant with an MPI contradiction. Check all explicit variant
+inputs before publishing a proof. The [exact-set rule](lib/spack/docs/solver/maxsat-exact-conflicts.md)
+uses Spack intersection semantics, not string equality.
+
+On builtin `9bf2c8fb3753` and clingo 5.5.0 LEGACY, compared
+`fftw precision:=double` with `fftw precision:=float`, with
+`fftw precision:=double,float`, and with `libemos`. All three now
+agree on UNSAT and every extra value without search. Native wording
+includes the explicit endpoints and mandatory path, not the ASP node ID.
+Two compatible controls (`fftw precision:=double,float` with `libemos`
+or `fftw precision=double`) matched all 53 and 46 nodes respectively,
+including ordered roots, variants, edges and reuse. No timing claim.
+
+Eight focused live tests passed in 7.911 s, including both orders,
+historical packages, conditional definitions, input validation, and
+the separate `fftw+mpi` and `fftw precision:=quad` requests still
+retrying the original inputs. Ruff, scoped format, Python 3.8 grammar,
+compilation, targeted mypy and whitespace passed. Pylance timed out.

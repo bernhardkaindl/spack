@@ -1,39 +1,40 @@
-# Deferred: exact multi-valued conflict proofs
+# MaxSAT proofs for exact multi-valued requests
 
 ## Decision
 
-Keep exact multi-valued conflicts on clingo. This is a failure-path
-optimization, not a prerequisite for the opt-in solver: the restricted
-MaxSAT search retries the original request when it cannot prove UNSAT.
-Do not treat a restricted-domain failure as a global contradiction.
+The unified MaxSAT factory can reject incompatible exact values **before**
+starting the worker. Use only explicit roots and mandatory link/run paths
+to the same package in the same unification set. A failure of the restricted
+search is still not a proof: retry the original request with clingo.
 
-On clingo 5.5.0 with builtin recipes `9bf2c8fb3753`, both
-`fftw precision:=double` with `fftw precision:=double,float`, and
-`fftw precision:=double` with `libemos`, retried clingo and reported
-the extra `float`. The latter recipe has an unconditional link/run
-dependency on `fftw precision=float,double`. These were single,
-concurrent observations, not performance baselines.
+For example, `fftw precision:=double` excludes the `float` required by
+`libemos` through its unconditional build/link dependency on
+`fftw precision=double,float`. The diagnostic names both inputs, the
+edge, the exact set and the excluded value. With
+`fftw precision:=double,float` instead, the edge is compatible.
 
-## Possible extension
+## Scope
 
 Spack's `VariantValue.intersects` distinguishes exact `:=` sets from
 additive `=` sets. Two unequal exact sets cannot both hold on the same
 node; an exact set also conflicts with an additive request requiring
 a value outside it. Two different additive requests alone need not
-conflict. A wildcard imposes no particular value.
+conflict. A wildcard imposes no particular value. Report extra values
+in **both** directions if both requests are exact.
 
-Any future mandatory-path proof must establish that both constraints
-apply to the same unification slot, check the active variant definition
-and preserve validation errors. It must not infer restrictions on
-historical artifacts from today's recipe, or treat partial rounds as a
-unified solve. An invalid value, inactive or conditional definition,
-custom validator, external artifact or interrupted proof must not be
-silently turned into an unrelated UNSAT result.
+* Require nonempty, valid literals on a single unconditional multi-valued
+  definition. Skip sticky, reserved, conditional or validator-only values.
+  Accept ordinary enumerations and `DisjointSetsOfValues` with **one**
+  group (as in FFTW), not arbitrary group validators or cross-group cases.
+* Do not follow a historical parent's current recipe or infer today's
+  variant semantics for a historical endpoint. Check the selector's full
+  closure, including externals. No proof for partial rounds, retained
+  roots, propagation, compiler or dependency requests, or explicit splices.
+  A depth or node limit only stops discovery.
+* Before reporting a proof, check variant names and prevalidate the
+  explicit values on **all** roots. An unrelated malformed request must
+  still get stock validation, not be masked by a faster contradiction.
 
-Test exact sets that are equal, disjoint and overlapping; exact versus
-additive subsets and supersets in both orders; two additive sets; and
-wildcards. Include mandatory dependency paths, historical candidates,
-invalid values and multi-round requests. Compare clingo's verdict and
-causes, assert the original request reaches fallback when the proof is
-inapplicable, and forbid both worker startup and fallback only for
-proved conflicts. Measure a large conflict only after these checks pass.
+See the [P3.46 controls](../../../../dev-log-maxsat.md#p346---exact-set-conflicts)
+and [live tests](../../../../share/spack/qa/pubgrub/check_live.py).
+This is not evidence of a faster native UNSAT search.
