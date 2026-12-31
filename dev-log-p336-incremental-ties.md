@@ -86,3 +86,51 @@ Forgetting a control **only after** the first request cannot fix this.
 Next verify with separate processes and look for a pre-solve boundary.
 The inline `-c` parser rejected the nested YAML before solving; use a
 temporary `-C` scope instead.
+
+## 2026-12-31 - independent failures before initial and on reuse
+
+At `025861ac996b`, separate `bin/spack -m python` processes with the
+existing factory QA reproduced the conditional debug example above
+(`--reference` exit 3, `reference case 0, round 0: different nodes`).
+Both used the same mock compiler config (GCC 13.3.0), `PYTHONHASHSEED=0`,
+5.5.0 LEGACY, `clingo.Control` and no answer cache or installed reuse.
+On each shot the inputs, ASP ID, statuses, all costs, all 33 edges, and
+all nodes except the root matched. Of the 18 variant entries on 10
+nodes, just `shared` and `static` differed on A.
+
+The reverse sequence passed, as did the unconditional debug case,
+the inline three-flag conflict and the two `mvdefaults@0.9` ties with
+mpileaks debug or fortran edits (`foo=b`). An equivalent conditional
+`require: [{one_of: ["+shared+static", "@:"], when: "+debug"}]` failed
+like `conflict`. Conditional `+opt` also failed on the first request,
+but unconditional opt and conditional fortran agreed.
+
+An **unconditional** conflict plus a fortran edit failed on actual
+**reuse**, also in separate processes. Minimal reproduction on this
+revision (use private `$work`, mock repo, same compiler, cache and
+empty store settings):
+
+```bash
+qa=share/spack/qa/clingo_incremental.py
+policy='packages:mpileaks:conflict:[+shared+static]'
+bin/spack -m -c "$policy" python "$qa" --expect 5.5.0 --factory clingo \
+  'mpileaks+fortran' --edit 'mpileaks~fortran' > "$work/stock.json"
+bin/spack -m -c "$policy" python "$qa" --expect 5.5.0 --factory clingo-incremental \
+  --reference "$work/stock.json" 'mpileaks+fortran' --edit 'mpileaks~fortran' \
+  > "$work/selected.json"
+```
+
+* `--reference` exit 3, **case 1**, despite the same 37 costs. A and
+  restore agreed (`ie7pion`); on B stock chose `+shared~static`
+  (`d3qnwd7`), reuse call 1 chose `~shared+static` (`5dt3ymd`). No
+  re-ground or retry. Both A and B had 16 proven models and two graphs.
+* Ordinary `opt` on stock B reported **one** optimal model, not a
+  uniqueness certificate. A QA-only re-solve on the already grounded
+  stock control using `optN` exhausted 18 callbacks, 16 proven at the
+  stock cost, with two different complete `variant_selected` maps.
+* The common generated ASP shape is a `one_of` policy with two group
+  members. `conflict` compiles to just such a choice against `@:`.
+  Checking only the YAML key, conditionality, or the edited flag is
+  insufficient. Plan: exclude multi-member `one_of` groups from the
+  guarded program before the first solve, including equivalent policies.
+  Avoid reusing pre-fix cache entries. This is **not** a general tie test.
