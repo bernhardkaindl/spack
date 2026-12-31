@@ -13,14 +13,18 @@ import io
 import json
 import os
 import pathlib
+import random
 import resource
 import runpy
 import signal
 import socket
+import string
+import struct
 import subprocess
 import sys
 import time
 import unittest
+import zlib
 from unittest.mock import patch
 
 import spack.deptypes as dt
@@ -32,6 +36,9 @@ guarded = runpy.run_path(str(SCRIPT.with_name("check_clingo_guarded.py")))
 MAX_REQUEST_S = guarded["MAX_REQUEST_S"]
 MAX_SHOTS = guarded["MAX_SHOTS"]
 MAX_PACKET = 128 * 1024
+MAX_DECODED_REPLY = 256 * 1024
+REPLY_HEADER = struct.Struct("!4sI")
+REPLY_MAGIC = b"SPZ1"
 MAX_AS = 2 * 1024**3
 
 
@@ -39,12 +46,45 @@ class PacketTooLarge(ValueError):
     """The complete packet was refused before sending any bytes."""
 
 
+def _encoder():
+    return json.JSONEncoder(allow_nan=False, separators=(",", ":"))
+
+
 def encode(message):
-    return json.dumps(message, allow_nan=False, separators=(",", ":")).encode()
+    return _encoder().encode(message).encode("ascii")
 
 
-def send(channel, message):
-    data = encode(message)
+def _is_result(message):
+    return (
+        isinstance(message, dict)
+        and type(message.get("step")) is int
+        and isinstance(message.get("row"), dict)
+        and "phase" not in message
+        and "declined" not in message
+    )
+
+
+def _stage_reply(message, limit):
+    # The encoder escapes non-ASCII, so character counts are exact wire byte counts.
+    # Keep counting an oversized result for the refusal, but stop buffering it.
+    data = bytearray()
+    size = 0
+    for chunk in _encoder().iterencode(message):
+        size += len(chunk)
+        if size <= limit:
+            data.extend(chunk.encode("ascii"))
+    if size > limit:
+        raise PacketTooLarge(f"worker reply needs {size} decoded bytes, limit {limit}")
+    return data
+
+
+def send(channel, message, *, compress_replies=False):
+    if _is_result(message):
+        data = _stage_reply(message, MAX_DECODED_REPLY if compress_replies else MAX_PACKET)
+        if len(data) > MAX_PACKET:
+            data = REPLY_HEADER.pack(REPLY_MAGIC, len(data)) + zlib.compress(data, 1)
+    else:
+        data = encode(message)
     if len(data) > MAX_PACKET:
         raise PacketTooLarge(f"worker packet needs {len(data)} bytes, limit {MAX_PACKET}")
     if channel.send(data) != len(data):
@@ -53,22 +93,51 @@ def send(channel, message):
 
 def size_refusal(row, error):
     """Report byte counts, not a truncated model, graph or diagnosis."""
+
+    def size(value):
+        return sum(map(len, _encoder().iterencode(value)))
+
     outcome = row["outcome"]
-    sizes = [f"model={len(encode(row['model']))}", f"outcome={len(encode(outcome))}"]
+    sizes = [f"model={size(row['model'])}", f"outcome={size(outcome)}"]
     for key in ("by_input", "nodes", "ordered_edges", "diagnostic", "stdout", "stderr"):
         if key in outcome:
-            sizes.append(f"{key}={len(encode(outcome[key]))}")
+            sizes.append(f"{key}={size(outcome[key])}")
     return {"reason": f"{error} ({', '.join(sizes)})", "diagnose": False}
 
 
-def receive(channel):
+def _inflate_reply(data):
+    if len(data) < REPLY_HEADER.size:
+        raise ValueError("truncated worker reply header")
+    magic, size = REPLY_HEADER.unpack_from(data)
+    if magic != REPLY_MAGIC or not MAX_PACKET < size <= MAX_DECODED_REPLY:
+        raise ValueError("invalid worker reply header")
+    stream = zlib.decompressobj()
+    try:
+        # One sentinel byte detects excess output. Never flush an unbounded remainder.
+        raw = stream.decompress(data[REPLY_HEADER.size :], size + 1)
+    except zlib.error as exc:
+        raise ValueError("invalid compressed worker reply") from exc
+    if len(raw) != size or not stream.eof or stream.unused_data or stream.unconsumed_tail:
+        raise ValueError("wrong length, incomplete or trailing worker reply")
+    return raw
+
+
+def receive(channel, *, compress_replies=False):
     # SOCK_SEQPACKET preserves message boundaries. Never parse a truncated result.
     data = channel.recv(MAX_PACKET + 1)
     if not data:
         raise EOFError("worker channel closed")
     if len(data) > MAX_PACKET:
         raise ValueError("oversized worker packet")
-    return json.loads(data)
+    if data.startswith(REPLY_MAGIC) and not compress_replies:
+        raise ValueError("compressed worker reply not enabled")
+    if not compress_replies or data.startswith(b"{"):
+        return json.loads(data)
+    raw = _inflate_reply(data)
+    result = json.loads(raw)
+    if not _is_result(result) or _stage_reply(result, MAX_DECODED_REPLY) != raw:
+        raise ValueError("expected an exact compact JSON result")
+    return result
 
 
 def attempt(session, roots):
@@ -307,6 +376,96 @@ class WorkerSession(contextlib.AbstractContextManager):
 SAT = ["mpi@2:", "fftw+mpi", "quantum-espresso+invino", 'mpich cflags="-g -O1"']
 EDIT = [*SAT[:2], "quantum-espresso~invino", SAT[3]]
 CONFLICT = [SAT[0], "fftw~mpi", *SAT[2:]]
+
+
+class TestReplyPacket(unittest.TestCase):
+    def setUp(self):
+        self.sender, self.reader = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for channel in (self.sender, self.reader):
+            self.addCleanup(channel.close)
+            channel.settimeout(2)
+
+    @staticmethod
+    def result(size):
+        message = {"step": 0, "row": {"model": ['\n"\u2603', ""], "cost": [0, 1.5]}}
+        message["row"]["model"][1] = "x" * (size - len(encode(message)))
+        return message
+
+    def test_exact_json_boundaries(self):
+        for size in (MAX_PACKET - 1, MAX_PACKET, MAX_PACKET + 1, MAX_DECODED_REPLY):
+            with self.subTest(size=size):
+                message = self.result(size)
+                expected = json.dumps(message, allow_nan=False, separators=(",", ":")).encode()
+                self.assertEqual(len(expected), size)
+                send(self.sender, message, compress_replies=True)
+                wire = self.reader.recv(MAX_PACKET + 1)
+                self.assertLessEqual(len(wire), MAX_PACKET)
+                if size <= MAX_PACKET:
+                    self.assertEqual(wire, expected)
+                else:
+                    self.assertEqual(_inflate_reply(wire), expected)
+                self.sender.send(wire)
+                self.assertEqual(receive(self.reader, compress_replies=True), message)
+
+    def test_sender_refuses_before_writing(self):
+        with patch.object(zlib, "compress", side_effect=AssertionError("must not compress")):
+            with self.assertRaises(PacketTooLarge):
+                send(self.sender, self.result(MAX_PACKET + 1))
+            with self.assertRaises(PacketTooLarge):
+                send(self.sender, self.result(MAX_DECODED_REPLY + 1), compress_replies=True)
+            for other in (["x" * MAX_PACKET], {"step": 0, "declined": "x" * MAX_PACKET}):
+                with self.assertRaises(PacketTooLarge):
+                    send(self.sender, other, compress_replies=True)
+        noise = "".join(random.Random(0).choices(string.ascii_letters, k=220_000))
+        with self.assertRaisesRegex(PacketTooLarge, "worker packet"):
+            send(self.sender, {"step": 0, "row": {"model": [noise]}}, compress_replies=True)
+        self.sender.shutdown(socket.SHUT_WR)
+        with self.assertRaises(EOFError):
+            receive(self.reader)
+
+    def test_disabled_and_invalid_headers_never_inflate(self):
+        size = MAX_PACKET + 1
+        header = REPLY_HEADER.pack(REPLY_MAGIC, size)
+        send(self.sender, self.result(size), compress_replies=True)
+        with patch.object(zlib, "decompressobj", side_effect=AssertionError("must not inflate")):
+            with self.assertRaisesRegex(ValueError, "not enabled"):
+                receive(self.reader)
+            for data in (
+                header[:-1],
+                REPLY_HEADER.pack(b"SPZ2", size),
+                REPLY_HEADER.pack(REPLY_MAGIC, MAX_PACKET),
+                REPLY_HEADER.pack(REPLY_MAGIC, MAX_DECODED_REPLY + 1),
+                header.ljust(MAX_PACKET + 1, b"x"),
+            ):
+                self.sender.send(data)
+                with self.assertRaises(ValueError):
+                    receive(self.reader, compress_replies=True)
+
+    def test_invalid_streams_never_reach_json(self):
+        raw = encode(self.result(MAX_PACKET + 100))
+        header = REPLY_HEADER.pack(REPLY_MAGIC, len(raw))
+        data = header + zlib.compress(raw, 1)
+        with patch.object(json, "loads", side_effect=AssertionError("must not parse")):
+            for bad in (
+                header + b"invalid",
+                data[:-1],
+                data[:-1] + bytes([data[-1] ^ 1]),
+                data + b"!",
+                data + zlib.compress(b""),
+                header + zlib.compress(raw[:-1]),
+                header + zlib.compress(raw * 2),
+            ):
+                self.sender.send(bad)
+                with self.assertRaises(ValueError):
+                    receive(self.reader, compress_replies=True)
+
+    def test_only_exact_final_result_json_may_be_compressed(self):
+        message = self.result(MAX_PACKET + 1)
+        raw = encode(message)
+        for bad in (raw[:-1] + b"!", raw + b" ", encode(dict(message, phase="solve"))):
+            self.sender.send(REPLY_HEADER.pack(REPLY_MAGIC, len(bad)) + zlib.compress(bad))
+            with self.assertRaises(ValueError):
+                receive(self.reader, compress_replies=True)
 
 
 class TestWorker(unittest.TestCase):

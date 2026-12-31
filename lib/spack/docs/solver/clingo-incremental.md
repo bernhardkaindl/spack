@@ -143,7 +143,7 @@ partition eight of ten guards change, but the fixed program, rules and
 guard domain stay identical. The 14,245,015-byte guarded program fits
 the 24 MiB text limit.
 
-**The first result does not fit the worker protocol.** The guarded
+**The first result does not fit the default worker protocol.** The guarded
 worker proved A on call 0 within the display (135,124 atoms), address
 space (1,441,300 KiB peak virtual) and time limits. Its exact compact
 JSON reply needed **225,258 bytes** for a 131,072-byte packet. The
@@ -156,28 +156,34 @@ parity or speed claim. The [QA worker](../../../../share/spack/qa/check_clingo_w
 now reports size refusals as counts only and retires the worker. Such
 a refusal is not an error model and must not trigger stock diagnosis.
 
-**Next QA transport proposal, not enabled:** keep one 128 KiB sequenced
-packet and the existing JSON for replies that fit. Test a lossless
-encoding for larger replies instead of omitting fields, changing graph
-representation or adding multipart state. After the refusal, a private
-level-1 zlib round trip of the exact bytes produced 26,549 bytes and
-restored the original byte for byte. Nothing compressed went on the wire.
+After the refusal, a private level-1 zlib round trip of the exact bytes
+produced 26,549 bytes and restored the original byte for byte. Nothing
+compressed went on the wire. The conflict's size is unknown.
 
-* Require a separate, explicit decoded-byte budget before trying this
-  (proposed 256 KiB for this QA gate). If the current 128 KiB limit must
-  also apply to decoded JSON, A remains ineligible. Bound the encoder's
-  staging buffer, and count an eight-byte header (four-byte magic/version
-  and a network-order decoded length) against the unchanged wire cap.
-* Reject oversized packets or declared lengths **before** inflation.
-  Limit output to the declared length plus one sentinel byte. Require
-  exactly that declared length, one complete zlib stream and no unconsumed
-  or trailing input. Reject malformed, truncated or over-limit data
-  before JSON parsing or publication. Retain step, route, native call,
-  deadline, memory and discard checks, including during encoding and decoding.
-* Test exact round trips and failure cleanup on small controls first.
-  Neither the conflict's raw size nor its compressed size is known. Only
-  after all three replies fit should a paired run compare complete results
-  and charge all attempts, including fallback and re-grounding.
+### Single-packet reply format (p343, Linux QA only)
+
+The [packet checks](../../../../dev-log-p343-incremental-packet.md)
+keep the **128 KiB wire limit** for every message. Requests, progress,
+refusals and all results that fit remain ordinary compact JSON. The
+default still refuses larger results. Only an explicit opt-in on both
+ends permits a final result with **131,073 to 262,144 decoded bytes**:
+
+* Stage at most the selected JSON budget. Count escaped bytes, not
+  Python characters or nodes. For larger-than-wire results, send `SPZ1`,
+  a four-byte unsigned big-endian decoded length and one level-1 zlib
+  stream. All eight header bytes count against the one packet. Never send
+  parts of a result, drop fields or fall back to an unbounded encoding.
+* Reject excess wire size, bad header or out-of-range declaration before
+  inflating. Allow only the declared length plus one detection byte;
+  require exact length, end of stream, no unused bytes and no unconsumed
+  tail. Never flush more output. Only then parse JSON. Require a final
+  row, not a phase or refusal, and byte-exact compact re-encoding.
+* These are serialized byte limits, not bounds on the Python object
+  graph or an individual escaped token allocated by the JSON library.
+  The worker's 2 GiB address limit and original deadlines still matter.
+
+Direct socket checks included an exact 131,072-byte compressed packet
+and rejection of a 131,073-byte packet. This is not a builtin retry.
 
 ### Comparing the actual factory paths
 
