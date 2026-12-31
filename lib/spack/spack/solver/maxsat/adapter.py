@@ -11,7 +11,7 @@ import json
 import subprocess
 import time
 from collections import deque
-from typing import Dict, List, NamedTuple, Tuple
+from typing import Dict, List, NamedTuple, Set, Tuple
 
 import graphlib
 
@@ -548,6 +548,12 @@ class RecipeCache:
                     return None
                 cost += matches[0]
         return cost
+
+
+class _RecipeMatches:
+    def __init__(self):
+        self.requests: Dict[Spec, Set[int]] = {}
+        self.guards: Dict[tuple, Dict[int, bool]] = {}
 
 
 class RecipeDomains:
@@ -1253,6 +1259,7 @@ class RecipeDomains:
                     costs.append((rank, sum(defaults.get(k) != v for k, v in signature)))
         self.costs[key] = costs
         self.cached[key] = domain
+        self.matches_cache[key] = _RecipeMatches()
         return domain
 
     @staticmethod
@@ -1341,6 +1348,30 @@ class RecipeDomains:
             if holds != truth:
                 return False
         return True
+
+    def filter_guards(self, key, domain, ids, guards):
+        # Only direct tests of this exact fresh recipe domain. Proxies and
+        # inventory have different IDs; provided virtuals may be frozen later.
+        if (
+            not ids
+            or domain is not self.cached.get(key)
+            or any(
+                edge.spec.name != domain[0].name or edge.spec.edges_to_dependencies()
+                for when, _ in guards
+                for edge in when.edges_to_dependencies()
+            )
+        ):
+            return {i for i in ids if self.matches(domain[i], i, guards)}
+
+        # Target and sibling restrictions can leave a different subset on each edge.
+        checks = self.matches_cache[key].guards.setdefault(guards, {})
+        allowed = set()
+        for i in ids:
+            if i not in checks:
+                checks[i] = self.matches(domain[i], i, guards)
+            if checks[i]:
+                allowed.add(i)
+        return allowed
 
     def validate(self, pkg, node):
         # Recheck non-local assumptions on the complete graph, not on an abstract parent.
@@ -2389,7 +2420,7 @@ class Metadata:
                 domain = self.domains[child]
                 matching = {}
                 if self.recipes and child in self.recipes.cached:
-                    matching = self.recipes.matches_cache.setdefault(child, {})
+                    matching = self.recipes.matches_cache[child].requests
                 elif self.recipes and child in self.proxies:
                     # A provider can gain candidates on restart, renumbering the proxy.
                     # Share its matches only within this Metadata instance.
@@ -2453,11 +2484,9 @@ class Metadata:
                 )
                 if rule.guards:
                     assert self.recipes is not None
-                    requires[child] = {
-                        i
-                        for i in requires[child]
-                        if self.recipes.matches(domain[i], i, rule.guards)
-                    }
+                    requires[child] = self.recipes.filter_guards(
+                        child, domain, requires[child], rule.guards
+                    )
                 if compiler_requests and rule.spec.name in (*LANGUAGES, "fortran"):
                     for edge in compiler_requests:
                         if edge.spec.name != domain[0].name:

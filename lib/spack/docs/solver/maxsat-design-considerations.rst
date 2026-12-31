@@ -91,6 +91,18 @@ Apply target, guard and sibling restrictions per edge as before. In two
 fresh HPC100 pairs this avoided 47,640 MPI candidate checks per solve
 without changing any of the 53 worker requests or ordered selections.
 
+For a fresh recipe child, a direct guard tests a candidate, not the
+whole edge. Cache the Boolean for each candidate ID and ordered tuple
+of conditions and required truth values alongside the recipe's request
+matches. Invalidate both when that domain changes. Always apply the
+current edge's target and sibling restrictions first; two edges need
+not reach the same IDs. Do not reuse guard results for a proxy, an
+inventory-extended domain, a virtual that may be frozen later, or a
+transitive predicate. In two fresh HPC100 pairs (P3.52), median Python
+CPU for all cached-rule expansions fell from 2.287 to 2.073 seconds.
+Worker requests and decisions were unchanged; end-to-end wall time
+did not improve in both pairs.
+
 P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
 from 16.45 to 21.26 seconds without local reuse. This comparison does
 not isolate pricing from other changes. Optimize the representation,

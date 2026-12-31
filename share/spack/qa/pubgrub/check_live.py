@@ -623,6 +623,40 @@ class BuiltinRecipes(unittest.TestCase):
         ):
             self.assertEqual(restarted.expand("root", 0)["requires"], [(live.MPI, after)])
 
+    def test_guard_matches_follow_the_child_domain(self):
+        roots = ["netcdf-c~mpi"]
+        when = Spec("^hdf5+mpi~shared")
+        first = live.Metadata(roots, ["openmpi"], None)
+
+        def restart():
+            metadata = live.Metadata(roots, ["openmpi"], None, first.cache)
+            metadata.recipes = first.recipes
+            return metadata
+
+        def expand(metadata, truth):
+            key = metadata.domain(Spec(roots[0]))
+            index = next(
+                i
+                for i, spec in enumerate(metadata.domains[key])
+                if spec.satisfies(roots[0]) and metadata.recipes.guards[key, i].get(when) is truth
+            )
+            ids = dict(metadata.expand(key, index)["requires"])["builtin.hdf5"]
+            domain = metadata.domains["builtin.hdf5"]
+            self.assertTrue(ids)
+            for i in ids:
+                self.assertEqual(domain[i].satisfies("hdf5+mpi~shared"), truth)
+            return ids
+
+        before = expand(first, False)
+        with self.assertRaises(live.DomainChanged):
+            first.domain(Spec("hdf5~shared"))
+        widened = restart()
+        after = expand(widened, False)
+        # Some of the old IDs now refer to static parallel HDF5 instead.
+        self.assertTrue(set(before).intersection(expand(widened, True)))
+        with patch.object(first.recipes, "matches", side_effect=AssertionError("guard rescan")):
+            self.assertEqual(expand(restart(), False), after)
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_virtual_roots(self):
         from spack.solver import maxsat
