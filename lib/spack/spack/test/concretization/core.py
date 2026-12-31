@@ -10,6 +10,7 @@ import platform
 import re
 import sys
 from typing import Any, Dict
+from unittest.mock import Mock
 
 import pytest
 
@@ -4618,6 +4619,76 @@ def test_concretization_cache_roundtrip_result(use_concretization_cache):
     result2 = solver.solve(specs)
 
     assert result1 == result2
+
+
+def test_concretization_cache_skips_timeout(use_concretization_cache, mutable_config, monkeypatch):
+    """A best-effort timeout must not change the result of a later unrestricted solve."""
+    ctx = spack.context.default()
+    specs = [Spec("mpileaks+debug")]
+    native = spack.solver.compat.default_clingo_control()
+    limited = Mock(wraps=native)
+    clock = Mock()
+    clock.monotonic.return_value = 0
+
+    @contextlib.contextmanager
+    def solve(*, on_model, async_):
+        def stop_after_first_model(model):
+            on_model(model)
+            return False
+
+        # Expire the deadline after a real model, without racing the solver or sleeping.
+        with native.solve(on_model=stop_after_first_model, async_=async_) as handle:
+            handle.wait()
+            clock.monotonic.return_value = 1
+            yield handle
+        limited.statistics = native.statistics
+
+    limited.solve = solve
+    with mutable_config.override("concretizer:timeout", 1), mutable_config.override(
+        "concretizer:error_on_timeout", False
+    ), monkeypatch.context() as patch:
+        patch.setattr(spack.solver.asp, "default_clingo_control", lambda: limited)
+        patch.setattr(spack.solver.asp, "time", clock)
+        with pytest.warns(UserWarning, match="using the best configuration found so far"):
+            partial, _, stats = spack.solver.asp.Solver(context=ctx).solve_with_stats(specs)
+
+    assert partial.specs[0].satisfies(specs[0])
+    assert not stats["summary"]["exhausted"]
+
+    entries_after_timeout = list(use_concretization_cache.glob("*/*"))
+    retry, _, stats = spack.solver.asp.Solver(context=ctx).solve_with_stats(specs)
+    with mutable_config.override("concretizer:concretization_cache:enable", False):
+        expected = spack.solver.asp.Solver(context=ctx).solve(specs)
+    assert retry.specs[0].dag_hash() == expected.specs[0].dag_hash()
+    assert stats["summary"]["exhausted"]
+    assert not entries_after_timeout
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        pytest.param({"exhausted": 0, "signal": 9}, id="timeout"),
+        pytest.param({"exhausted": 1, "signal": 9}, id="interrupted"),
+        pytest.param({}, id="missing-status"),
+    ],
+)
+def test_concretization_cache_replaces_old_timeout(use_concretization_cache, summary):
+    """Replace an unverified answer from an older Spack, then reuse the complete answer."""
+    ctx = spack.context.default()
+    specs = [Spec("mpileaks+debug")]
+    expected = spack.solver.asp.Solver(context=ctx).solve(specs)
+    (entry,) = use_concretization_cache.glob("*/*")
+    with gzip.open(entry, "rb") as f:
+        data = json.load(f)
+    data["statistics"]["summary"] = summary
+    entry.write_bytes(_gzip_json(data))
+
+    retry = spack.solver.asp.Solver(context=ctx)
+    assert retry.solve(specs) == expected
+    assert retry.driver.control is not None
+    repeat = spack.solver.asp.Solver(context=ctx)
+    assert repeat.solve(specs) == expected
+    assert repeat.driver.control is None
 
 
 def test_concretization_cache_reapplies_patches_on_hit(

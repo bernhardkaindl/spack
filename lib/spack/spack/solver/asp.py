@@ -723,6 +723,14 @@ def _make_cache_key(asp_problem: str, control_file_paths: List[str]) -> str:
     return "\n".join(components)
 
 
+def _search_completed(statistics: object) -> bool:
+    """Check that clingo finished the search without interruption."""
+    summary = statistics.get("summary") if isinstance(statistics, dict) else None
+    return (
+        isinstance(summary, dict) and summary.get("exhausted") == 1 and summary.get("signal") == 0
+    )
+
+
 class PyclingoDriver:
     def __init__(self, conc_cache: Optional[ConcretizationCache] = None) -> None:
         """Driver for the Python clingo interface.
@@ -945,6 +953,10 @@ class PyclingoDriver:
         if cache:
             cache_key = _make_cache_key(problem_str, control_file_paths)
             answer, concretization_stats = cache.fetch(cache_key)
+            # Older Spack versions could cache a best-effort answer after a timeout.
+            if answer is not None and not _search_completed(concretization_stats):
+                tty.debug("Ignoring cached clingo answer without a completed search")
+                answer = None
         timer.stop("cache-check")
 
         # run the solver, delay import of clingo until after cache miss
@@ -953,7 +965,7 @@ class PyclingoDriver:
             tty.debug("Starting concretizer")
             answer = self._run_clingo(specs, setup, problem_str, control_file_paths, timer)
             concretization_stats = self.control.statistics
-            if cache and cache_key is not None:
+            if cache and cache_key is not None and _search_completed(concretization_stats):
                 cache.store(cache_key, answer, concretization_stats)
 
         # specs are built from the answer on every solve, so a cache hit runs the current code
