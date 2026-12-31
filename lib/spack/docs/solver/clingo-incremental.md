@@ -88,6 +88,21 @@ virtual version can cause rejection and the two-witness limit does not
 bound the work needed to prove uniqueness. This experiment **does not
 change production eligibility** or establish a win on the 100-root case.
 
+### Virtual versions and successful results (p339, QA only)
+
+The [success-only probe](../../../../dev-log-p339-incremental-observables.md)
+found two raw MPI optima that reconstructed to the same six-node
+`mpi-serial` graph. They differed only in a virtual MPI version and its
+satisfied range. For a verified active virtual node, the probe can omit
+exactly those attributes from the blocking clause. It still replays the
+complete witness through Spack and checks the input mapping, nodes, hashes
+and cost against a successful stock solve on the same grounding.
+
+Changes to real versions, providers, flags or variants remain visible.
+Errors, interruptions, ambiguous virtual roots and incomplete searches do
+not qualify. This does not permit changing cached answers or reusing a
+proof after an edit. The production `one_of` guard is unchanged.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and

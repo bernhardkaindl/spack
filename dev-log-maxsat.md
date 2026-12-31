@@ -660,3 +660,14 @@ including the shared-family regression. Ruff, changed-range formatting,
 Python compilation, targeted mypy and whitespace checks passed. This
 closes the observed wrong answers by delegation, not by implementing
 native installed compiler closures.
+
+### Virtual versions in clingo's successful results
+
+Integrated [the 5.5.0 success probe](dev-log-p339-incremental-observables.md)
+through `35a7b069066e`. Two raw MPI witnesses on one grounded control
+gave identical concrete output. Ignoring just the verified virtual version
+and satisfied range in the QA blocking clause still rejected actual
+provider and variant ties. Eight integrated mock checks passed in 7.177 s
+with expected zlib and mpileaks diagnostics. Ruff, formatting and
+whitespace passed. This is a second search after stock, not a performance
+comparison or a change to incremental solver eligibility.
