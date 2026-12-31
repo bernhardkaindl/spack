@@ -134,7 +134,9 @@ rounds. If a conditional dependency between roots can force a conflicting
 variant on another root, Spack may use clingo to resolve the choice.
 
 For fresh unified builds, separate roots can request GCC and Clang when
-the duplicate limits allow both. Two C/C++ clients can also require
+the duplicate limits allow both. Unpinned clients, including build tools,
+can share a requested compiler to avoid extra language providers or
+separate build environments. Two C/C++ clients can also require
 different releases of one family, for example ``m4 %gcc@12`` and
 ``zlib-ng %gcc@14``, if each pin identifies a single installation.
 Ambiguous equal-cost compiler installations use clingo.

@@ -1020,6 +1020,35 @@ class BuiltinRecipes(unittest.TestCase):
                         self.assertEqual(m4["libsigsegv"]["c"].dag_hash(), m4["c"].dag_hash())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_shared_compiler_families(self):
+        externals = live.host_toolchain(spack.context.default())
+        clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
+        if not clang or not any(s.satisfies("cxx") for s in externals.get("builtin.gcc", ())):
+            self.skipTest("requires GCC and Clang")
+        pin = f"llvm@={min(clang)}"
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "concretizer:duplicates:strategy", "minimal"
+        ):
+            for strategy in ("minimal", "none"):
+                with self.subTest(strategy=strategy), config.override(
+                    "concretizer:duplicates:strategy", strategy
+                ):
+                    m4, zlib = self.assert_compiler_parity([f"m4 %{pin}", "zlib-ng"])
+                    self.assertIs(m4["c"], zlib["c"])
+            with self.subTest(mode="partial"):
+                (result,) = self.assert_compiler_round_parity([f"zlib-ng %{pin}", "m4"])
+                self.assertIs(result.specs[0]["c"], result.specs[1]["gmake"]["c"])
+            with self.subTest(mode="both required"):
+                m4, zlib, lib = self.assert_compiler_parity(
+                    ["m4 %gcc", f"zlib-ng %{pin}", f"libsigsegv %{pin}"]
+                )
+                self.assertIs(m4["gmake"]["c"], zlib["c"])
+                self.assertIs(m4["libsigsegv"], lib)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_mixed_compiler_guards(self):
         externals = live.host_toolchain(spack.context.default())
         if not externals.get(live.CLANG) or not externals.get("builtin.gcc"):
@@ -1042,13 +1071,6 @@ class BuiltinRecipes(unittest.TestCase):
                     solver.solve_with_stats(requests)
                     fallback.assert_called_once()
                     self.assertEqual(fallback.call_args.args[0], requests)
-            with spack.config.CONFIG.override(
-                "concretizer:duplicates:strategy", "none"
-            ), patch.object(asp.Solver, "solve_with_stats") as fallback:
-                solver = spack.solver.create_solver(context=spack.context.default())
-                solver.solve_with_stats([Spec("m4 %llvm"), Spec("zlib-ng")])
-                fallback.assert_called_once()
-
         gcc = sorted({s.version for s in externals["builtin.gcc"] if s.satisfies("cxx")})
         if len(gcc) > 1:
             # A single compiler slot per family cannot prove a conflict between two pins.
@@ -3183,26 +3205,17 @@ class BuiltinRecipes(unittest.TestCase):
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_distinct_llvm_compiler_and_library(self):
         externals = live.host_toolchain(spack.context.default())
-        if not any(s.satisfies("@18") for s in externals.get(live.CLANG, ())):
-            self.skipTest("requires configured Clang 18")
+        if not any(s.satisfies("@18") for s in externals.get(live.CLANG, ())) or not any(
+            s.satisfies("cxx") for s in externals.get("builtin.gcc", ())
+        ):
+            self.skipTest("requires configured Clang 18 and GCC")
         roots = ["zlib-ng %llvm@18", "py-llvmlite"]
-        trial = resolve(roots, duplicates="minimal")
-        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
-        llvm = [n for n in trial["nodes"].values() if n["package"] == "llvm"]
-        self.assertCountEqual([n["external"] for n in llvm], [True, False])
-        # Unpinned dependencies may choose a different compiler. Compare the
-        # release inventory and the two LLVM roles independently of DAG hashes.
-        expected = list(spack.traverse.traverse_nodes(reference(roots, duplicates="minimal")))
-        nodes = trial["nodes"]
-        self.assertEqual(
-            {(nodes[h]["external"], virtuals) for node in nodes.values()
-             for h, _, virtuals in node["edges"] if nodes[h]["package"] == "llvm"},
-            {(True, ("c", "cxx")), (False, ("libllvm",))},
-        )
-        self.assertCountEqual(
-            [(n["package"], n["version"], n["external"]) for n in nodes.values()],
-            [(s.name, str(s.version), s.external) for s in expected],
-        )
+        with spack.config.CONFIG.override("concretizer:duplicates:strategy", "minimal"):
+            zlib, binding = self.assert_compiler_parity(roots)
+            self.assertTrue(zlib["c"].external)
+            self.assertEqual(binding["c"].name, "gcc")
+            self.assertFalse(binding["libllvm"].external)
+            self.assertIs(binding["libllvm"]["c"], zlib["c"])
         with spack.config.CONFIG.override("concretizer:duplicates:max_dupes:llvm", 1):
             limited = resolve(roots, duplicates="minimal")
             self.assertEqual(limited["status"], "unsupported")

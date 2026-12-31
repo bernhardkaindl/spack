@@ -612,3 +612,35 @@ unique required exhausting the remaining search, not just observing
 two matching models. The isolated M4 edit stream matched in 38.219 s
 stock vs 18.037 s with QA instrumentation, one sequence only. No
 production eligibility change or HPC100 replay measurement.
+
+## P3.39 - Unpinned C/C++ clients and LLVM roles
+
+Five assertions failed on `24f406215469`. Minimal duplicates, reversed
+partial inputs and a three-pin majority produced different graphs;
+`duplicates: none` retried unnecessarily. The 61-node LLVM library
+case even changed `binutils` variants (`%gcc+binutils` on LLVM). The
+old release-inventory comparison missed that regression.
+
+Let fresh candidates choose the active C/C++ family when GCC and Clang
+compete. Share each language slot, charge a build set once per parent
+and reject incompatible tools within it. A single parent cannot have
+two different direct LLVM dependencies. As in ASP, Clang building LLVM
+itself does not pay an extra duplicate penalty. A global Clang default
+did not solve the library case; allowing two providers without pricing
+build sets and the LLVM self-build still picked the wrong graph.
+
+`m4 %llvm@18` and `zlib-ng` now match `wy6dqur` and `2rektku`. The
+`zlib-ng %llvm@18`, `py-llvmlite` pair matches `2rektku`, `fzml2cv`
+with 46 Clang clients and only the binding on GCC. Adding
+`libsigsegv %llvm@18` to the competing `m4 %gcc`, `zlib-ng %llvm@18`
+pair correctly switches the common build tools to Clang.
+
+Clingo 5.5.0 LEGACY, `PYTHONHASHSEED=0`, installed reuse and answer
+cache off. Three live checks passed in 77.732 s, seven adjacent checks
+in 434.683 s (including partial reuse, two releases, mixing exceptions
+and late guards), eight focused pytest cases in 4.52 s. The two new
+graph comparisons passed again in 69.796 s. Native comparisons forbid
+fallback and check ordered DAG hashes and typed variants. Ruff, scoped
+format, Python compilation, whitespace and targeted mypy 1.20.2 passed.
+Optional `--check-untyped-defs` has 55 diagnostics versus 56 on the
+committed baseline. Pylance timed out. No general compiler parity claim.

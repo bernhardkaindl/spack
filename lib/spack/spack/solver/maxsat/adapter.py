@@ -2447,6 +2447,8 @@ class Metadata:
                         self.origins[key, index, child].append(f"input ^{request}")
                     self.rejected[key, index] = "; ".join(self.origins[key, index, child])
                     break
+            if CLANG in flags and "builtin.llvm" in flags:
+                self.rejected[key, index] = f"{key}: cannot split direct LLVM dependencies"
             if (
                 key == "root"
                 and self.recipes
@@ -3023,10 +3025,13 @@ def unification_problem(metadata, selected, nodes=None):
                         key: [j for j, s in enumerate(metadata.domains[key]) if not s.concrete],
                         compiler: [j for j, s in enumerate(domain) if not s.satisfies(edge.spec)],
                     }
+    build_sets: Dict[int, Dict[str, Tuple[str, Tuple[str, ...]]]] = {}
     for parent, value in selected.items():
         edges = metadata.edges.get((parent, value), {})
+        group = f"@build-set:{parent}:{value}"
+        prefix = (group,) if group in selected else ()
         pending: List[Tuple[str, str, Tuple[str, ...]]] = [
-            (parent, child, ())
+            (parent, child, prefix)
             for child, flags in edges.items()
             if parent == "root" or flags & dt.BUILD
         ]
@@ -3036,7 +3041,9 @@ def unification_problem(metadata, selected, nodes=None):
                 for key, choice in selected.items()
                 if key.startswith("@input:") and choice == 0
             ]
-        seen: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
+        if not pending:
+            continue
+        seen = build_sets.setdefault(selected[group], {}) if group in selected else {}
         while pending:
             source, child, path = pending.pop()
             index = selected[source]
@@ -3050,6 +3057,8 @@ def unification_problem(metadata, selected, nodes=None):
                 slot, _ = metadata.choices[route, selected[route]]
             else:
                 slot = child
+            if child == CLANG:
+                child = "builtin.llvm"
             if child in seen:
                 other, previous = seen[child]
                 if other == slot:
@@ -3273,9 +3282,12 @@ def hidden_imposers(
     return pending
 
 
-def share_compiler_slots(metadata, packages, key, index, requires, duplicates, preferences):
-    """One shared choice per active language: either family, or both if permitted."""
+def share_compiler_slots(
+    metadata, packages, key, index, requires, objectives, preferences, edge_costs
+):
+    """Price active providers once per language, then group compatible build clients."""
     families = metadata.recipes.shared_families
+    active = {}
     for rule in metadata.rules.get((key, index), ()):
         language = rule.spec.name
         if language not in LANGUAGES:
@@ -3288,14 +3300,52 @@ def share_compiler_slots(metadata, packages, key, index, requires, duplicates, p
                     preferences[slot, i] = 1
             if metadata.max_dupes(language) > 1:
                 choices.append({"id": len(families), "requires": []})
-                duplicates[slot, len(families)] = 1
+                objectives[-3][slot, len(families)] = 1
                 preferences[slot, len(families)] = 1
         family = metadata.compiler_for(key, language, index)
+        active[language] = family
         allowed = [families.index(family)]
         if metadata.max_dupes(language) > 1:
             allowed.append(len(families))
         requires.append((slot, allowed))
         metadata.origins[key, index, slot] = [f"{rule.origin} via {family}"]
+
+    if not metadata.limits:
+        return
+    children = metadata.edges.get((key, index), {})
+    if key == CLANG or (key == "builtin.llvm" and CLANG not in children):
+        # An external Clang building LLVM itself is a self-build requirement,
+        # not an extra package in concretize.lp's duplicate objective.
+        roles = "@llvm-roles"
+        if roles not in packages:
+            packages[roles] = [{"id": i, "requires": []} for i in range(3)]
+            objectives[-3][roles, 2] = 1
+        requires.append((roles, [int(key == CLANG), 2]))
+        metadata.origins[key, index, roles] = [f"{key}: LLVM compiler and library roles"]
+
+    if not any(flags & dt.BUILD for flags in children.values()):
+        return
+    # Like build_set_id in concretize.lp, charge once per parent, not per
+    # language or duplicated tool. Other collisions are cut in unification_problem.
+    group = f"@build-set:{key}:{index}"
+    sets: List[dict] = []
+    nondefault = any(family != metadata.virtuals[lang] for lang, family in active.items())
+    for number in range(4):
+        members = []
+        for language, family in active.items():
+            slot = f"@language:{number}:{language}"
+            if slot not in packages:
+                packages[slot] = [{"id": i, "requires": []} for i in range(len(families))]
+            members.append((slot, [families.index(family)]))
+            metadata.origins[group, number, slot] = [f"{key}: {language} via {family}"]
+        sets.append({"id": number, "requires": members})
+        if number:
+            objectives[-2][group, number] = number
+        if nondefault:
+            edge_costs[group, number] = 1
+    packages[group] = sets
+    requires.append((group, list(range(len(sets)))))
+    metadata.origins[key, index, group] = [f"{key}: shared build environment"]
 
 
 def guard_compiler_ties(metadata, packages, selected, variant_prices):
@@ -3356,6 +3406,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
         or metadata.cache.default_rules
     )
     family_costs: Dict[Tuple[str, int], int] = {}
+    compiler_edges: Dict[Tuple[str, int], int] = {}
     shared = metadata.recipes and metadata.recipes.shared_families
     if metadata.inventory:
         packages["@building"] = [{"id": i, "requires": []} for i in (0, 1)]
@@ -3441,7 +3492,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                         entry["requires"] = [(slot, sorted(allowed))]
                         penalty, number = metadata.route_costs[child, entry["id"]]
                         # Prefer grouping build clients before breaking ties by release.
-                        if number:
+                        if number and not shared:
                             objectives[-2][child, entry["id"]] = number
                         if penalty:
                             objectives[-1][child, entry["id"]] = penalty
@@ -3559,7 +3610,14 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                     requires[position] = (proxy, list(range(len(entries))))
             if shared and key != "root" and reply["unavailable"] is None:
                 share_compiler_slots(
-                    metadata, packages, key, index, requires, objectives[-3], family_costs
+                    metadata,
+                    packages,
+                    key,
+                    index,
+                    requires,
+                    objectives,
+                    family_costs,
+                    compiler_edges,
                 )
             if key == "root" and metadata.partial:
                 requires.append(("@progress", list(range(len(metadata.roots)))))
@@ -3615,6 +3673,8 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 prices = [*prices, *order, reused_mismatches, runtime_costs]
             if has_externals:
                 prices = [*prices, external_ties]
+            if shared:
+                prices = [*prices, compiler_edges]
             if metadata.recipes:
                 # Keep levels stable across frames, including empty missing-default levels.
                 expanded = []
@@ -3975,18 +4035,22 @@ def solve_round(
         elif duplicates != "none":
             raise Unsupported(f"duplicate strategy: {duplicates}")
         if (
-            metadata.partial
+            metadata.recipes
             and metadata.compiler_requests
-            and any(metadata.max_dupes(lang) == 1 for lang in LANGUAGES)
+            and metadata.compiler_exceptions is None
+            and engine != "pubgrub"
         ):
-            # Unpinned clients (including build tools) must be free to follow
-            # whichever explicit family survives maximum-coverage selection.
+            # An unpinned client may avoid a second virtual slot or build set
+            # by using a requested compiler instead of the site default.
             families = {metadata.virtuals[lang] for lang in LANGUAGES}
             for edges in metadata.compiler_requests.values():
                 families.update(compiler_families(edges))
             if len(families) > 1:
-                if families != {"gcc", "llvm"}:
-                    raise Unsupported("unsupported compiler families in partial rounds")
+                if (
+                    families != {"gcc", "llvm"}
+                    or metadata.virtuals["c"] != metadata.virtuals["cxx"]
+                ):
+                    raise Unsupported("unsupported C/C++ compiler family preferences")
                 metadata.recipes.shared_families = tuple(sorted(families))
         inventory_start = time.perf_counter()
         if native and not cache.externals:

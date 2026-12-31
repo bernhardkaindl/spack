@@ -69,14 +69,23 @@ The default `minimal` duplicate policy provides two of each; `none`
 provides one. An allow-list
 does not override a duplicate limit.
 
-For `when_possible` with a one-slot C or C++ limit, an unpinned client
-must be able to follow the family of the selected requests. The search
-therefore represents either family on fresh C/C++ clients, including build
-tools, when GCC and Clang compete. One shared choice per active language
-admits either family or, only when the limit permits, both. Using both
-costs an extra virtual slot. This constraint belongs in the coverage
-optimization: rejecting a complete plan after the fact cannot identify
-which requests to defer.
+With mixing enabled, if the requested families and site defaults differ,
+represent either family on fresh C/C++ clients, including build tools.
+One shared choice per active language admits either family or, only
+when the limit permits, both. Using both costs an extra virtual slot.
+This constraint belongs in the coverage optimization: rejecting a
+complete plan after the fact cannot identify which requests to defer
+in `when_possible`.
+
+Even with two slots, `m4 %llvm@18` and unpinned `zlib-ng` can avoid a
+duplicate by sharing Clang. When both families are required, group
+compatible clients using the four build-set IDs in `concretize.lp`.
+Minimize the sum of IDs, once per parent, before preferring the site's
+compiler on otherwise free edges. A set has a single provider for each
+language. Check all of its selected tools and non-build closures for
+slot collisions. For example, with `m4 %gcc`, `zlib-ng %llvm@18` and
+`libsigsegv %llvm@18`, the shared `gmake` uses Clang. Without the third
+pin, the two groups can tie on size and GCC wins the edge preference.
 
 The next round can reuse a Clang-built `gmake` while selecting GCC for
 all fresh clients. Historical build-only edges stay in the deployed DAG
@@ -120,6 +129,8 @@ on the native parity cases:
 bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_compiler_unmixing \
   BuiltinRecipes.test_native_unified_mixed_compilers \
+  BuiltinRecipes.test_native_shared_compiler_families \
+  BuiltinRecipes.test_distinct_llvm_compiler_and_library \
   BuiltinRecipes.test_native_partial_compilers \
   BuiltinRecipes.test_native_separate_compiler_versions \
   BuiltinRecipes.test_native_same_version_compiler_variants \
@@ -180,28 +191,29 @@ per-round activation must constrain selection rather than modifying
 an already selected graph. Keep these requests on clingo until tests
 compare group provenance, ordering, build-only exclusions and hashes.
 
-## Observed difference
+## Clang as a compiler and LLVM as a library
 
 With minimal duplicates, `zlib-ng %llvm@18` plus `py-llvmlite` yielded 61
 nodes in both solvers, matching package versions and external/build status.
-Clingo used Clang for most unpinned C/C++ clients, while MaxSAT retained
-the site default GCC. This changes hashes, reuse opportunities and potentially
-build behavior. Matching release inventories do not establish equivalent
-performance or ABI compatibility.
+Before P3.39 MaxSAT used GCC on 46 client edges instead of one. That
+also changed the `binutils` variants selected by LLVM's `%gcc+binutils`
+condition. Matching release inventories did not establish parity.
 
-With mixing enabled, the adapter shares a common explicit family with
-dependencies when all clients request it. Otherwise unpinned clients keep
-site defaults. This is not a general model of clingo's compiler preferences.
-Any resulting variant mismatch is a release blocker, even on a build dependency.
+Keep the external compiler separate from the built library, but never
+give a single client two direct dependencies named `llvm`. In this
+case `py-llvmlite` requires `libllvm` and must use GCC. When Clang
+builds LLVM itself, stock excludes the compiler from its duplicate
+penalty as a self-build requirement. The package limit still applies.
+The resulting 46 Clang clients and one GCC client now match the
+reference on complete hashes, variants and compiler edges.
 
 ## Follow-up experiment
 
-Represent each active client's C/C++ group and Fortran provider explicitly.
-Condition wrapper, runtime and conflict rules on those selections. Keep the
-external compiler identity independent of the ordinary LLVM package domain.
-Compare minimizing distinct compiler installations with minimizing compiler
-changes along dependency edges, below hard requirements. Do not impose a
-global compiler pin to improve hash agreement.
+The shared model handles two C/C++ families with one common site
+preference, not arbitrary per-language rankings, Flang or independently
+selected compiler builds. Do not impose a global compiler pin to improve
+hash agreement. Compare choices with site overrides and compiler-specific
+runtime and variant rules before widening that scope.
 
 Measure paired fresh and reuse solves for the two-root case above, mixed
 HDF5, and HPC 100 with and without the Clang pin. Record versions, flags,
