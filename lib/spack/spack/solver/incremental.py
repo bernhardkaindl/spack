@@ -9,6 +9,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Dict,
+    FrozenSet,
     Iterator,
     List,
     NamedTuple,
@@ -18,6 +19,7 @@ from typing import (
     Tuple,
 )
 
+import spack.version as vn
 from spack.solver import asp, compat
 from spack.solver.core import fn
 from spack.solver.result import Answer, Result
@@ -36,17 +38,25 @@ MAX_FACTS = 80
 _GUARD = "spack_incremental_guard"
 
 
-def _edit_facts(setup: asp.SpackSolverSetup) -> Set[str]:
-    """Predeclare both polarities of simple ``pkg+flag`` / ``pkg~flag`` literals."""
+def _edit_facts(setup: asp.SpackSolverSetup) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Return guardable facts and the facts required and forbidden by this request."""
     facts: Set[str] = set()
+    required: Set[str] = set()
+    forbidden: Set[str] = set()
     for spec, condition, effect in setup.literal_ids:
-        if spec.concrete or len(spec.variants) != 1:
+        if spec.concrete or not spec.name or len(spec.variants) != 1:
             continue
         variant = next(iter(spec.variants.values()))
         pkg, name = spec.name, variant.name
+        versioned = spec.versions != vn.any_version
+        if versioned:
+            version = spec.versions.concrete_range_as_version
+            if not isinstance(version, vn.StandardVersion) or version.isdevelop():
+                continue
+        prefix = spec.format("{name}{@versions}")
         if (
             variant.type != VariantType.BOOL
-            or str(spec) != f"{pkg}{variant}"
+            or str(spec) != f"{prefix}{variant}"
             or setup.clauses.is_virtual(pkg)
         ):
             continue
@@ -56,17 +66,29 @@ def _edit_facts(setup: asp.SpackSolverSetup) -> Set[str]:
             for _, d in definitions
         ):
             continue
+        if versioned:
+            # Keep the actual constraint fixed, including the distinction between @x and @=x.
+            constraint = fn.imposed_constraint(
+                effect, "node_version_satisfies", pkg, spec.versions
+            )
+            required.add(f"{constraint}.")
         for value in (True, False):
-            literal = f"{pkg}{'+' if value else '~'}{name}"
+            literal = f"{prefix}{'+' if value else '~'}{name}"
             reason = f"{literal} requested explicitly"
-            facts.add(f"{fn.condition_reason(condition, reason)}.")
-            facts.add(f"{fn.pkg_fact(pkg, fn.effect_msg(literal))}.")
+            branch = {f"{fn.condition_reason(condition, reason)}."}
             for attr in ("variant_set", "variant_default_value_from_cli"):
-                facts.add(f"{fn.imposed_constraint(effect, attr, pkg, name, value)}.")
+                branch.add(f"{fn.imposed_constraint(effect, attr, pkg, name, value)}.")
+            if value != variant.value:
+                forbidden.update(branch)
+            # A recipe can independently supply either effect message or possible value.
+            branch.add(f"{fn.pkg_fact(pkg, fn.effect_msg(literal))}.")
             for _, definition in definitions:
                 vid = setup.variant_ids_by_def_id[id(definition)]
-                facts.add(f"{fn.pkg_fact(pkg, fn.variant_possible_value(vid, value))}.")
-    return facts
+                branch.add(f"{fn.pkg_fact(pkg, fn.variant_possible_value(vid, value))}.")
+            facts.update(branch)
+            if value == variant.value:
+                required.update(branch)
+    return facts, required, forbidden
 
 
 class _Program(NamedTuple):
@@ -88,6 +110,7 @@ class _Session(NamedTuple):
     program: _Program
     control: Any
     calls: int
+    requested: FrozenSet[str]
 
 
 class _Cache(asp.ConcretizationCache):
@@ -147,14 +170,12 @@ class _Driver(asp.PyclingoDriver):
             return "partial optimization allowed"
 
         with timer.measure("incremental"):
-            facts = _edit_facts(setup)
+            facts, required, forbidden = _edit_facts(setup)
             if not facts or len(facts) > MAX_FACTS:
                 return "no bounded Boolean edit domain"
             rules = asp._make_cache_key("", control_file_paths)
             if any(t in text for text in (problem_str, rules) for t in (_GUARD, "#include")):
                 return "reserved predicate or included rules"
-            # A recipe may also emit a literal's effect_msg. Presence, not the
-            # difference in multiplicity, determines whether to enable the fact.
             enabled: Set[str] = set()
             fixed = []
             for line in problem_str.split("\n"):
@@ -162,6 +183,8 @@ class _Driver(asp.PyclingoDriver):
                     enabled.add(line)
                 elif not line.startswith("% Spec: "):
                     fixed.append(line)
+            if required.difference(enabled, fixed) or forbidden.intersection(enabled):
+                return "missing or conflicting Boolean literal facts"
             program = _Program("\n".join(fixed), rules, tuple(sorted(facts)))
 
         if self.previous is None:
@@ -171,6 +194,8 @@ class _Driver(asp.PyclingoDriver):
         else:
             if self.previous.program != program:
                 return "fixed ASP, edit domain or rules changed"
+            if self.previous.requested == required:
+                return "unchanged Boolean request"
             self.route = "reuse"
             self.control, calls = self.previous.control, self.previous.calls
 
@@ -183,7 +208,7 @@ class _Driver(asp.PyclingoDriver):
                 if atom is None or not atom.is_external:
                     return "missing external guard"
                 self.control.assign_external(symbol, fact in enabled)
-        self.session = _Session(program, self.control, calls + 1)
+        self.session = _Session(program, self.control, calls + 1, frozenset(required))
         return None
 
     def completed(self) -> Optional[_Session]:

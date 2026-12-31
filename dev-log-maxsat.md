@@ -284,3 +284,20 @@ unrelated error in `environment/list.py` with 1.20.2 or four in
 `requirements.py` and `environment.py` with 2.5.0. The live driver has
 pre-existing formatting differences outside the edits. Pylance timed out;
 the checks above used the Spack runtime and locally cached tools.
+
+### P3.34 - Fixed-version Boolean edits
+
+Integrated `solver/p334-incremental-edits` through `3d3fb12f83a2`. The
+[5.5.0 chat log](dev-log-p334-incremental-edits.md) reports all five real
+m4 outcomes equal to stock, including ordered graphs, variants and all 37
+costs. Two edits used the retained control; a version change did not.
+Identical uncached requests no longer count as Boolean edits.
+
+On the combined branch four independent QA checks passed in 4.981 s and
+24 focused incremental, MaxSAT, result-contract and error tests passed
+in 20.52 s. The system Python lacked pytest and an isolated run initially
+found the local clingo source directory instead of the extension. The
+passing run used cached pytest 8.4.2 and xdist 3.9.0 via offline uv with
+the existing bootstrap clingo 5.5.0 site-packages on `PYTHONPATH`. Ruff,
+formatting, targeted mypy and whitespace checks passed. No change to the
+default solver or incremental eligibility for partial rounds.

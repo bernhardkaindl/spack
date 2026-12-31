@@ -1,6 +1,6 @@
 # Clingo 5 and 6: replaying Spack variant edits
 
-## Opt-in edit sessions on legacy 5.5.0 (p332)
+## Opt-in edit sessions on legacy 5.5.0 (p332, p334)
 
 `clingo` remains the default. Select `concretizer:solver:clingo-incremental`
 and retain **one** [factory](../../spack/solver/__init__.py) instance for
@@ -10,10 +10,17 @@ implementation of `when_possible`.
 
 Unlike the historical replay below, the [opt-in solver](../../spack/solver/incremental.py)
 does **not** need an oracle or a second program before solving A. Production
-setup records the literal's condition and effect IDs. For plain `pkg+flag`
-or `pkg~flag` roots with Boolean definitions, the driver enumerates both
-polarities of the reason, effect message, imposed constraint, CLI default
-and possible-value facts. It replaces each such fact `f` by
+setup records the literal's condition and effect IDs. An editable root can
+have one Boolean, optionally with a single standard version constraint:
+`pkg+flag`, `pkg@1.2~flag` or `pkg@=1.2+flag`. The version stays in the
+literal text and the imposed version constraint must be present in the
+**fixed** program. A prefix is not rewritten to an exact version. Version
+lists, wider ranges, Git refs, development versions and additional root
+constraints are not editable. Other roots can stay fixed.
+
+The driver enumerates both polarities of the reason, effect message,
+imposed Boolean constraint, CLI default and possible-value facts. It
+replaces each such fact `f` by
 `f :- spack_incremental_guard(i).` and declares that guard external. Every
 guard is assigned from actual membership in the current input, including
 recipe copies of a literal's facts. No guard appears in the objective. With
@@ -22,11 +29,17 @@ facts, rules and costs. This does not prove identical choices among tied
 optima.
 
 Each request gets a new selector, setup, callback, spec reconstruction and
-post-processing. Only the grounded control and its immutable program description
-can carry over. The driver compares the fixed sorted ASP (except `% Spec:`
-comments), the full set of guardable facts and the exact rule text. Changed
-inputs outside the domain, missing guards, randomized ordering and timeouts
-that allow partial optimization use a fresh control. There is a limit of 80
+post-processing. The session retains the grounded control, its program
+description, the native call count and the previous request's required
+facts. The driver compares the fixed sorted ASP (except `% Spec:`
+comments), the full set of guardable facts and the exact rule text. It
+checks that the requested facts are present, and that the opposite reason
+and imposed constraints are absent. Recipes may supply either effect message
+or possible value. A `reuse` requires a change in the requested Boolean
+facts, not just a repeat or a different input order. On a cache miss,
+unchanged requests, edits outside the domain, missing facts or guards,
+randomized ordering and timeouts that allow partial optimization use a
+fresh control. There is a limit of 80
 guarded facts and eight native calls per control. An interrupted solve is
 discarded; a fully diagnosed conflict with an exhausted optimum can be
 followed by another edit. Successful cache entries are published separately
@@ -60,6 +73,22 @@ a `reuse` must increment the actual native call counter without another
 ground. The comparison includes the chosen `hash` attributes, not just DAG
 hashes that could also be obtained by rebuilding. It visits dependencies of
 reused nodes even when clingo assigns them no separate node ID.
+
+### Versioned root check (p334)
+
+Use both factory commands above with these roots and edits instead:
+
+```bash
+'m4@1.4.20+sigsegv' --edit 'm4@1.4.20~sigsegv' \
+  --edit 'm4@1.4.20+sigsegv' --edit 'm4@1.4.19~sigsegv'
+```
+
+With the automatic final restore, the selected routes were `initial`,
+`reuse`, `reuse`, `fresh`, `initial` (native calls 0/1/2/0/0). Only the
+two Boolean changes at the same version avoided grounding. All five
+outcomes matched stock, including the absence and return of libsigsegv.
+See the [p334 log](../../../../dev-log-p334-incremental-edits.md) for the
+paired timings, version invalidation and versioned conflict checks.
 
 ### 5.5.0 factory results
 

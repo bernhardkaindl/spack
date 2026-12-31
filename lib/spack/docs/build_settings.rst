@@ -56,9 +56,13 @@ not contradictory constraints on a single DAG:
 
    $ spack -c concretizer:solver:clingo-incremental -c concretizer:unify:false \
        -c concretizer:concretization_cache:enable:false solve --timers --show solutions \
-       'm4+sigsegv' 'm4~sigsegv' 'm4+sigsegv'
+       'm4@1.4.20+sigsegv' 'm4@1.4.20~sigsegv' 'm4@1.4.20+sigsegv'
 
-Only simple Boolean root edits are eligible. The solver still runs Spack's
+An editable root has one Boolean variant and optionally a single standard
+version constraint, e.g. ``pkg@1.2+flag`` or ``pkg@=1.2~flag``. Only the
+Boolean can change; the version constraint keeps its usual Spack meaning.
+Unchanged requests without a cache hit use a fresh control rather than count
+as edits. The solver still runs Spack's
 input generation, optimization, diagnostics and reconstruction. It checks the
 remaining ASP and control rules before each reuse and retains at most one
 grounded program for eight native calls. Other changes, unsupported bindings
