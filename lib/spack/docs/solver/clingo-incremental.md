@@ -162,6 +162,11 @@ processes. This does not select or modify a production backend.
 
 ### Comparing the actual factory paths
 
+See the [rolling results and adoption decision](../../../../solver-improvements-status.md).
+The paired factory comparison and the guarded proof experiments answer
+different questions. Only a production `reuse` call avoids a new ground
+on an uncached request.
+
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
 store configuration in both processes. The [QA driver](../../../../share/spack/qa/clingo_incremental.py)
 disables the answer cache and ordinary installed-artifact reuse. It runs

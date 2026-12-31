@@ -7,7 +7,8 @@ a configuration value. Python evaluates package metadata on demand; the
 [Rust MaxSAT worker](../solver/maxsat-design.rst) optimizes finite domains,
 not the full Spack search space. See [solver selection](#selecting-a-solver),
 the [current settings matrix](../solver/maxsat-settings.md) and the
-[large factory replay](#p340-large-factory-replay). Earlier stages record
+[rolling comparison with stock clingo](../../../../solver-improvements-status.md).
+The [large factory replay](#p340-large-factory-replay) and earlier stages record
 the behavior at the time, not the current support boundary.
 
 **Release gate:** any variant difference from stock clingo is a regression,
