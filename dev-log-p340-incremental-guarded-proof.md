@@ -141,3 +141,27 @@ Each native call 1 reported **three callbacks, one proved optimum**.
   the difference between a bounded acceptance policy and a hard
   execution bound. Use an externally supervised worker for the latter;
   do not opt in to this inside a production solver process.
+
+## 2026-12-31 - independent process check
+
+Rehearsed the paired measurement on the three-root mock stream in two
+private processes (guarded first, stock second, 35 s cap each). Counted
+native constructors and parsed the actual generated groups. Compared
+the original sorted ASP plus all rules **byte for byte** in addition
+to the QA result check. The only multi-member `one_of` was mpileaks
+group 0 with two members, on every input.
+
+* One guarded control, native 0/1/2. Three stock controls, 0/0/0.
+  **3/3 exact**, even the 302 raw symbols each time. Each complete
+  37-entry cost vector agreed; B added 1 at index 1. Guarded two
+  callbacks and one proved model vs stock one and one on each shot.
+* The middle root `shokmnvsid` / `zyycgafhwk` / `shokmnvsid`
+  changed between two `4s7zlqvkpx` roots. Ten nodes, 18 variant
+  entries, 33 edges including MPI mask 5 (build + link), both flags
+  present, gcc and glibc hashes selected. Six of ten guards changed
+  each way. Output ceiling 1,359; signed blocks 1,332 / 1,151 / 1,151
+  after excluding 27 literals per shot.
+
+The same recorder is ready for **one** two-shot builtin sequence.
+Use an actual MPI consumer with a Boolean edit and a direct MPI edge;
+keep a flagged provider and the virtual root fixed.
