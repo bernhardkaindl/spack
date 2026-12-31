@@ -209,9 +209,13 @@ Before a unified search, follow mandatory link/run edges breadth-first
 from explicit roots. Each incoming constraint must imply the next recipe
 guard, not merely intersect it or match the preferred release. Compare
 constraints on the same real package in this unification set. Disjoint
-version ranges or opposite values of a Boolean variant with a single
-active definition prove a conflict. Report both explicit requests and
-each mandatory edge leading to that package. Either path can be empty
+version ranges or different values of an exclusive variant with a single
+active definition prove a conflict. Each side must specify exactly one
+listed value. Do not infer exclusivity from abstract variant intersection,
+or from a current recipe if a historical candidate satisfies both requests.
+Skip wildcard, multi-valued and validator-defined choices. Report both
+explicit requests and each mandatory edge leading to that package.
+Either path can be empty
 when the user requested the conflicting package directly.
 
 Stop after three edges per path or 512 distinct constraints. These bounds

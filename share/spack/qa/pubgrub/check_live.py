@@ -1465,6 +1465,9 @@ class BuiltinRecipes(unittest.TestCase):
                 ["netcdf-c+mpi", "libsplash~mpi"],
                 ["m4~sigsegv", "m4+sigsegv"],
                 ["m4@1.4.17", "m4@1.4.19"],
+                ["ncurses abi=5", "ncurses abi=6"],
+                ["hdf5+cxx cxxstd=11", "hdf5+cxx cxxstd=17"],
+                ["cuda@11.3", "ncurses abi=6"],
             ):
                 with self.subTest(roots=roots):
                     with self.assertRaises(asp.UnsatisfiableSpecError) as raised:
@@ -1478,6 +1481,8 @@ class BuiltinRecipes(unittest.TestCase):
                             "'libsplash~mpi' requires 'hdf5@1.8.6:~mpi' when ~mpi", message
                         )
                         self.assertIn("'netcdf-c+mpi' requires 'hdf5+mpi' when +mpi", message)
+                    if "cuda@11.3" in roots:
+                        self.assertIn("'cuda@11.3' requires 'ncurses abi=5' when @:11.3", message)
 
         # An unpinned guard can be turned off. A reused parent can lack the edge.
         roots = ["libsplash~mpi", "netcdf-c+mpi"]
@@ -1488,6 +1493,32 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertIsNone(live.Metadata(roots, None, None, partial=True).proven_root_conflict([]))
         roots[0] = "libsplash"
         self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+    def test_scalar_proof_boundaries(self):
+        for roots in (
+            ["ncurses abi=5", "ncurses abi:=5"],
+            ["ncurses abi=5", "ncurses abi=*"],
+            ["ncurses abi=5", "ncurses abi=4"],
+            ["ncurses abi=5", "ncurses abi=5,6"],
+            ["cuda", "ncurses abi=6"],
+            ["hdf5 cxxstd=11", "hdf5 cxxstd=17"],
+            ["icu4c cxxstd=11", "icu4c cxxstd=14"],
+            ["openblas symbol_suffix=s", "openblas symbol_suffix=t"],
+            ["fftw precision=float", "fftw precision=double"],
+        ):
+            with self.subTest(roots=roots):
+                self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+        roots = ["ncurses abi=5", "ncurses abi=6"]
+        self.assertIsNone(live.Metadata(roots, None, None, partial=True).proven_root_conflict([]))
+        # A previous recipe could have allowed both values at once.
+        historical = spack.externals.external_spec(
+            {"spec": "ncurses@6.4", "prefix": "/opt/ncurses"}, repo=spack.repo.PATH
+        )
+        historical.variants.set(
+            spack.variant.VariantValue(spack.variant.VariantType.MULTI, "abi", ("5", "6"))
+        )
+        self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([historical]))
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_transitive_conflicts(self):

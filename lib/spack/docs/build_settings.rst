@@ -183,7 +183,9 @@ for a best-effort answer on timeout use clingo from the outset.
 A missing worker, unsupported metadata or a negative result from the
 restricted search causes a retry
 with clingo. For unified solves, MaxSAT can diagnose disjoint versions or
-opposite Boolean requirements along mandatory link/run dependencies. For example,
+conflicting Boolean or single-valued variants along mandatory link/run
+dependencies. For example, ``cuda@11.3`` requires ``ncurses abi=5`` and
+cannot share a fresh ncurses build with ``ncurses abi=6``. Similarly,
 ``libsplash~mpi netcdf-c+mpi`` requires both serial and parallel HDF5
 when both consumers must be built from source. The diagnostic shows how
 each request constrains HDF5, even without an explicit HDF5 root.

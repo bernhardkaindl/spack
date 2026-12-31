@@ -2462,8 +2462,10 @@ class Metadata:
             or len(self.roots) < 2
         ):
             return None
-        # Historical parents may not have the current recipe's edges.
-        historical = {s.name for s in spack.traverse.traverse_nodes(reusable)}
+        # Historical recipes need not have today's edges or variant cardinality.
+        historical: Dict[str, List[Spec]] = {}
+        for spec in spack.traverse.traverse_nodes(reusable):
+            historical.setdefault(spec.name, []).append(spec)
         special = {"gcc", "llvm", "gcc-runtime", "glibc"}
         pending = deque((root, ()) for root in self.roots)
         incoming: Dict[str, list] = {}
@@ -2483,7 +2485,10 @@ class Metadata:
                 requirements = incoming.setdefault(parent.name, [])
                 for other, previous in requirements:
                     reason = self.root_mismatch(other, parent)
-                    if not reason:
+                    if not reason or any(
+                        s.satisfies(other) and s.satisfies(parent)
+                        for s in historical.get(parent.name, ())
+                    ):
                         continue
                     lines = [f"Cannot unify '{other}' and '{parent}': {reason}."]
                     for endpoint, chain in ((other, previous), (parent, path)):
@@ -2511,9 +2516,10 @@ class Metadata:
         if not child.versions.intersects(required.versions):
             return f"disjoint version constraints for '{child.name}'"
         for name, value in required.variants.items():
-            if name not in child.variants or value.values not in ((True,), (False,)):
+            other = child.variants.get(name)
+            if other is None or len(other.values) != 1 or len(value.values) != 1:
                 continue
-            if child.variants[name].values != (not value.values[0],):
+            if other.values == value.values:
                 continue
             pkg = self.repo.get_pkg_class(child.fullname)
             if not pkg.has_variant(name):
@@ -2522,8 +2528,14 @@ class Metadata:
             if len(definitions) != 1:
                 continue
             guard, variant = definitions[0]
-            if variant.variant_type == spack.variant.VariantType.BOOL and required.satisfies(
-                guard
+            # Abstract variant values can intersect even for an exclusive recipe variant.
+            if (
+                not variant.multi
+                and not variant.group_validator
+                and not guard.edges_to_dependencies()
+                and (required.satisfies(guard) or child.satisfies(guard))
+                and other.values[0] in (variant.possible_values(when=child) or ())
+                and value.values[0] in (variant.possible_values(when=required) or ())
             ):
                 return f"conflicting values for '{child.name}' variant '{name}'"
         return None

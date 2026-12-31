@@ -375,3 +375,23 @@ retained process, not three independent fresh solves. On the merged tree,
 72 focused incremental, MaxSAT, error and contract tests passed in 38.04 s;
 four factory QA checks passed in 4.976 s. Ruff, formatting, targeted mypy
 and whitespace checks passed.
+
+### Mandatory single-valued conflicts
+
+Stock 5.5.0 rejected `ncurses abi=5` vs `abi=6`, `hdf5+cxx cxxstd=11`
+vs `cxxstd=17`, and `cuda@11.3` vs `ncurses abi=6`. All three new live
+checks entered search before this change. The unified factory now proves
+these conflicts without the worker or a clingo retry. Check both requested
+values against one applicable exclusive recipe definition and rule out
+historical candidates that can satisfy both. An abstract spec intersection
+alone does not know the variant's arity.
+
+Five live tests passed in 5.508 s. Negative controls cover unpinned guards,
+unlisted or multiple values, wildcards, ambiguous definitions, custom
+validators, partial rounds and a formerly multi-valued ABI. Stock combined
+FFTW `precision=float` and `precision=double` into one node (`ibodm2e`).
+One uncached CUDA comparison with minimal duplicates and no reuse gave the
+same ABI cause: 16.641 s stock and 1.063 s native API wall. These two
+processes overlapped; this is a functional sample, not a speed estimate.
+Ruff, scoped formatting, Python compilation, targeted mypy and whitespace
+checks passed. Pylance requests timed out.
