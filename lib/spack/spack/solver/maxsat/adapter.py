@@ -2119,6 +2119,62 @@ class Metadata:
                 if not candidate.concrete and candidate.satisfies(when):
                     self.rejected[key, i] = f"{label(candidate)} deprecated when {when}"
 
+    def _reject_impossible_guards(self, key: str, index: int, child: str) -> None:
+        """Reject sibling guesses that no version of a required child can satisfy."""
+        assert self.recipes is not None
+        if self.partial or key not in self.recipes.cached or child not in self.recipes.cached:
+            return
+        pkg = self.packages[child]
+        if pkg.provided or pkg.name in self.recipes.providers.values():
+            return
+        name = pkg.name
+        tests = {}
+        for when in self.recipes.guards[key, index]:
+            edges = when.edges_to_dependencies()
+            if len(edges) != 1:
+                continue
+            edge = edges[0]
+            if (
+                edge.spec.name == name
+                and not edge.virtuals
+                and not edge.depflag
+                and edge.when == spack.spec.EMPTY_SPEC
+                and edge.propagation == PropagationPolicy.NONE
+                and not edge.spec.propagated_variants
+                and spack.spec.constrains_only_name_and_versions(edge.spec)
+            ):
+                tests[when] = edge.spec.versions
+        if len(tests) < 2:
+            return
+
+        node = self.domains[key][index]
+        # Transitive tests alone need not have a common witness. Only intersect
+        # requirements independent of these guesses, never a selected child's version.
+        bounds = None
+        for when, deps in self.packages[key].dependencies.items():
+            dep = deps.get(name)
+            if not dep or not dep.depflag & (dt.LINK | dt.RUN) or when.edges_to_dependencies():
+                continue
+            if node.satisfies(when):
+                versions = dep.spec.versions
+                bounds = versions if bounds is None else bounds.intersection(versions)
+        if bounds is None:
+            return
+        reason = f"{label(node)}: incompatible version guards on {name}"
+        # Only guard and compiler choices for the same fresh node share its identity.
+        for i, sibling in enumerate(self.recipes.cached[key]):
+            if sibling is not node or (key, i) in self.rejected:
+                continue
+            guesses = self.recipes.guards[key, i]
+            possible = bounds
+            for when, versions in tests.items():
+                if guesses[when]:
+                    possible = possible.intersection(versions)
+            if not possible or any(
+                not guesses[w] and possible.satisfies(v) for w, v in tests.items()
+            ):
+                self.rejected[key, i] = reason
+
     def _collect_conflict_repairs(self, pkg, spec, when):
         """Collect independent Boolean conflicts under the same active guard."""
         for other, _ in pkg.conflicts[when]:
@@ -2585,6 +2641,8 @@ class Metadata:
                     for request in self.dependency_requests.get(child, ()):
                         self.origins[key, index, child].append(f"input ^{request}")
                     self.rejected[key, index] = "; ".join(self.origins[key, index, child])
+                    if rule.guards:
+                        self._reject_impossible_guards(key, index, child)
                     break
             if CLANG in flags and "builtin.llvm" in flags:
                 self.rejected[key, index] = f"{key}: cannot split direct LLVM dependencies"

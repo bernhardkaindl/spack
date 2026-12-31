@@ -254,6 +254,14 @@ before vs 16.973 s after (factory API, -7.2%). Both 101-root controls
 also saved 14 requests and matched stock. This is an optimization within
 a solve; it does not measure performance against a stock cache hit.
 
+[Rejecting impossible version guesses](dev-log-maxsat.md#p367---reject-impossible-child-version-guesses)
+cut another five worker requests on each large control: **34 to 29**
+on fresh HPC100 and both 101-root graphs, **36 to 31** with frozen
+reuse. Intermediate choices changed, but final costs, typed graphs
+and reuse matched, including all 64 reused hashes. Two alternating
+fresh HPC100 pairs reduced median factory API wall from 16.000 to
+14.642 s (-8.5%). No reduction in restarts or cross-request reuse.
+
 **After search.** [P3.59](dev-log-p359-postsearch.md) measured 3.872 s
 from final reply to validated specs in one instrumented HPC100 solve,
 including 2.028 s assigning hashes. Caching duplicate labels saved some

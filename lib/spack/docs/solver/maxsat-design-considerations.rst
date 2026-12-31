@@ -128,6 +128,24 @@ CPU for all cached-rule expansions fell from 2.287 to 2.073 seconds.
 Worker requests and decisions were unchanged; end-to-end wall time
 did not improve in both pairs.
 
+A failed guard check can also rule out other guesses for the **same
+fresh parent node**. For example, ``py-libcst`` independently requires
+Python on a link/run edge. Its tests for Python through 3.12 and Python
+3.14 or later cannot both hold. Intersect the active, node-local link/run
+requirements with the ranges guessed true. Reject an empty intersection,
+or one wholly contained in a range guessed false. Use Spack version
+lists, not the currently selected version or a list of releases observed
+so far. Never use one failed child match as proof against another guess.
+
+Apply this only in a non-partial round, to plain version predicates
+on one real, non-provider child. A build-only or conditional dependency
+does not establish a shared link/run child. A run edge at the right
+version does not imply a build edge. Ignore tests with edge attributes,
+virtuals, additional constraints or multiple dependencies. Do not reject
+an installed parent, a different node, or an ID in a later domain.
+P3.67 reduced fresh HPC100 from 34 to 29 worker requests. Intermediate
+choices changed; final choices, costs, typed graph and reuse matched.
+
 Keep a reconstruction reason per rule, even when several rules share
 one child edge. These labels describe the graph before patch injection.
 In P3.59 an **experimental** per-reconstruction label cache saved 52 and

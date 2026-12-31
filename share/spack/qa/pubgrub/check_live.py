@@ -690,6 +690,86 @@ class BuiltinRecipes(unittest.TestCase):
         with patch.object(first.recipes, "matches", side_effect=AssertionError("guard rescan")):
             self.assertEqual(expand(restart(), False), after)
 
+    def test_impossible_version_guards_share_one_required_child(self):
+        metadata = live.Metadata(["py-libcst@=1.8.6"], None, None)
+        key = metadata.domain(metadata.roots[0])
+        index, node = next(
+            (i, s) for i, s in enumerate(metadata.domains[key]) if s.satisfies(metadata.roots[0])
+        )
+        self.assertTrue(metadata.expand(key, index)["unavailable"])
+        # Every surviving combination has a witness, including the two overlapping ranges.
+        witnesses = [Spec(f"python@={v}") for v in ("3.9.1", "3.12.1", "3.13.1", "3.14.1")]
+        for i, candidate in enumerate(metadata.domains[key]):
+            if candidate is not node:
+                self.assertNotIn((key, i), metadata.rejected)
+                continue
+            guesses = metadata.recipes.guards[key, i].items()
+            self.assertEqual(
+                (key, i) not in metadata.rejected,
+                any(metadata.recipes.matches(child, 0, guesses) for child in witnesses),
+            )
+
+    def test_version_guards_need_an_independent_link_or_run_edge(self):
+        metadata = live.Metadata(["py-libcst"], None, None)
+        key = metadata.domain(metadata.roots[0])
+        child = metadata.domain(Spec("python"))
+        pkg = metadata.packages[key]
+        # Neither a build tool nor a conditional edge establishes the required child.
+        deps = {
+            Spec(): {"python": SimpleNamespace(spec=Spec("python"), depflag=dt.BUILD)},
+            Spec("^python@3.13"): {
+                "python": SimpleNamespace(spec=Spec("python@3.13"), depflag=dt.RUN)
+            },
+        }
+        with patch.dict(pkg.dependencies, deps, clear=True):
+            metadata._reject_impossible_guards(key, 0, child)
+            self.assertFalse(metadata.rejected)
+            deps[Spec()]["python"].depflag = dt.RUN
+            with patch.dict(metadata.recipes.providers, {"python-api": "python"}):
+                metadata._reject_impossible_guards(key, 0, child)
+                self.assertFalse(metadata.rejected)
+            metadata._reject_impossible_guards(key, 0, child)
+            self.assertTrue(metadata.rejected)
+
+    def test_version_guards_intersect_only_active_mandatory_bounds(self):
+        metadata = live.Metadata(["py-libcst@=1.8.6"], None, None)
+        key = metadata.domain(metadata.roots[0])
+        child = metadata.domain(Spec("python"))
+        index, node = next(
+            (i, s) for i, s in enumerate(metadata.domains[key]) if s.satisfies(metadata.roots[0])
+        )
+        deps = {
+            Spec(): {"python": SimpleNamespace(spec=Spec("python@3.9,3.12,3.14"), depflag=dt.RUN)},
+            Spec("@1.8:"): {
+                "python": SimpleNamespace(spec=Spec("python@3.11:3.13"), depflag=dt.LINK)
+            },
+            Spec("@:1.7"): {"python": SimpleNamespace(spec=Spec("python@:3.9"), depflag=dt.RUN)},
+        }
+        with patch.dict(metadata.packages[key].dependencies, deps, clear=True):
+            metadata._reject_impossible_guards(key, index, child)
+        # The two active directives admit exactly the 3.12 series.
+        witness = Spec("python@=3.12.1")
+        for i, candidate in enumerate(metadata.domains[key]):
+            if candidate is node:
+                guesses = metadata.recipes.guards[key, i].items()
+                self.assertEqual(
+                    (key, i) not in metadata.rejected,
+                    metadata.recipes.matches(witness, 0, guesses),
+                )
+
+    def test_version_guards_do_not_imply_edge_attributes(self):
+        metadata = live.Metadata(["py-libcst"], None, None)
+        pkg = metadata.repo.get_pkg_class("py-libcst")
+        run = {"python": SimpleNamespace(spec=Spec("python"), depflag=dt.RUN)}
+        version = Spec("^python@3.12")
+        build = Spec("^[deptypes=build] python@3.11:")
+        with patch.dict(pkg.dependencies, {Spec(): run, version: run, build: run}, clear=True):
+            key = metadata.domain(metadata.roots[0])
+            child = metadata.domain(Spec("python"))
+            metadata._reject_impossible_guards(key, 0, child)
+        # A run-only Python 3.12 satisfies the version, not the build-edge test.
+        self.assertFalse(metadata.rejected)
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_virtual_roots(self):
         from spack.solver import maxsat

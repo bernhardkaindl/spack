@@ -1392,3 +1392,51 @@ and clingo 5.5.0 LEGACY, the two error test files, multi-conflict and
 incremental edit tests had 55 passes and two existing expected failures.
 The offline diagnostic checker (six forced-projection comparisons),
 two replay/cause checks, Ruff and targeted mypy also passed.
+
+## P3.67 - Reject impossible child-version guesses
+
+2026-12-31. [Guard pruning](lib/spack/docs/solver/maxsat-design-considerations.rst)
+on the P3.63 search, reference `62799b65e829`. On `py-libcst@=1.8.6`
+four of the sixteen guard combinations have a version witness. Prune
+only siblings of the identical fresh parent and only with an independent
+link/run obligation. A new negative check caught the initial prototype
+treating a build-edge predicate as a plain version test: run-only
+Python 3.12 is not evidence of a build edge. Excluded edge attributes,
+providers and partial rounds. Eleven focused builtin tests passed,
+including disjoint and overlapping ranges, provider/domain changes,
+cycles and wheel bootstrap. Ruff and targeted mypy passed.
+
+| Factory case | Frames before / after | SAT calls before / after | Expansions before / after | Restarts | Nodes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HPC100, fresh | 34 / 29 | 2,700 / 2,368 | 3,542 / 3,496 | 12 | 395 |
+| HPC100, frozen | 36 / 31 | 5,812 / 5,503 | 3,931 / 3,885 | 13 | 403 |
+| JupyterLab control 101 | 34 / 29 | 2,741 / 2,410 | 3,667 / 3,619 | 12 | 395 |
+| PFFT control 101 | 34 / 29 | 2,700 / 2,368 | 3,551 / 3,505 | 12 | 396 |
+| M4 | 5 / 5 | 84 / 84 | 12 / 12 | 0 | 9 |
+| Serial HDF5 conflict 100 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | - |
+
+Same locked, offline, answer-cache-off [factory protocol](#p363---rebuild-known-cycle-cuts-from-current-edges)
+and stock references as P3.63. All 100/101-root cases matched both
+archived stock graphs or the expected conflict. M4 matched a new stock
+solve. No fallback, 64 reused hashes on frozen HPC100. Every final
+state matched the P3.63 records, including ordered selections, costs,
+variant demands, typed nodes and reuse. M4 and the conflict also matched
+the complete worker history. On fresh HPC100 the **second** worker
+choice already changed (`py-distributed` ID 1 to 2). The final epoch
+used 13 frames instead of 18. Total request bytes fell from 9,822,707
+to 9,554,029. This is not a replay of an earlier search.
+
+Fresh HPC100, **factory API** seconds before / after (excludes launch,
+lock wait and QA). Initial screening pairs were 24.026 / 15.813 and
+17.248 / 16.179. After tightening the proof, reran in both orders on
+the integration tree with P3.70 (diagnostic-only, not exercised here).
+
+| Order | API wall | Worker encode + optimize | Expansion |
+| --- | ---: | ---: | ---: |
+| Before then after | 15.932 / 14.800 | 4.223 / 3.458 | 5.791 / 5.680 |
+| After then before | 16.068 / 14.484 | 4.567 / 3.457 | 5.696 / 5.565 |
+
+The last two pairs reproduced the respective frame digests, choices
+and costs from screening. Median API wall **16.000 to 14.642 s**
+(-8.5%). Small sample on a shared host; neither a shipped-cache
+comparison nor a claim of fewer restarts.
