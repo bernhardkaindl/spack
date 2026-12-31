@@ -390,6 +390,57 @@ class BuiltinRecipes(unittest.TestCase):
                 solver.solve_with_stats(inputs)
             self.assertEqual(fallback.call_count, 5)
 
+    def test_native_settings_retry(self):
+        config = spack.config.CONFIG
+        for path, value in (
+            ("concretizer:splice:automatic", True),
+            ("concretizer:duplicates:strategy", "full"),
+        ):
+            with self.subTest(path=path), config.override(path, value), config.override(
+                "concretizer:solver", "maxsat"
+            ):
+                solver = spack.solver.create_solver(context=spack.context.default())
+                inputs = [Spec("zlib~shared"), Spec("zlib+shared")]
+                with patch.object(
+                    solver, "_cache", side_effect=AssertionError("native setup")
+                ), patch.object(asp.Solver, "solve_with_stats") as unified, patch.object(
+                    asp.Solver, "solve_in_rounds", return_value=()
+                ) as partial:
+                    solver.solve_with_stats(inputs, tests=iter(["zlib"]))
+                    self.assertEqual(solver.fallback_reason, f"unsupported {path}")
+                    with config.override("concretizer:unify", "when_possible"):
+                        list(solver.solve_in_rounds(inputs, tests=iter(["zlib"])))
+                    self.assertEqual(solver.fallback_reason, f"unsupported {path}")
+                for retry in (unified, partial):
+                    retry.assert_called_once()
+                    self.assertIs(retry.call_args.args[0], inputs)
+                    self.assertEqual(retry.call_args.kwargs["tests"], ("zlib",))
+                self.assertEqual(inputs, [Spec("zlib~shared"), Spec("zlib+shared")])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_static_analysis(self):
+        measure = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["measure"]
+        config = spack.config.CONFIG
+        with config.override("packages:zlib-api:require", ["zlib"]), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False):
+            expected = None
+            for enabled in (False, True):
+                for backend in ("clingo", "maxsat"):
+                    with self.subTest(enabled=enabled, backend=backend), config.override(
+                        "concretizer:static_analysis", enabled
+                    ), config.override("concretizer:solver", backend):
+                        trial = measure(["libpng"])
+                        self.assertEqual(trial["backend"], backend, trial.get("fallback_reason"))
+                        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                        if expected is None:
+                            expected = trial
+                            self.assertIn("zlib", {n["package"] for n in trial["nodes"].values()})
+                        else:
+                            self.assertEqual(trial["root_hashes"], expected["root_hashes"])
+                            self.assertEqual(trial["nodes"], expected["nodes"])
+                            self.assertEqual(trial["reused_hashes"], expected["reused_hashes"])
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_injected_context(self):
         config = spack.config.create()

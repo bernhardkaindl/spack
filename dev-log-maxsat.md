@@ -762,3 +762,21 @@ The reported builtin pair is one observation, not a speedup estimate.
 Python acceptance deadlines cannot interrupt native work. The separate
 P341 investigation will test a killable worker and fresh-stock recovery.
 Production eligibility and the default solver remain unchanged.
+
+## P3.41 - Factory policy checks
+
+The P340 settings worktree had an uncommitted test and no published tip.
+Ran that probe against the integration factory: one test passed in
+75.657 s, exercising real clingo retries for automatic splicing and
+`duplicates: full` in both unified and partial mode. Kept the worktree
+intact. The integrated regression intercepts the retry instead of paying
+for four ASP runs. It checks the reason, preflight before native setup,
+original inputs and a one-shot test dependency selector.
+
+With `packages:zlib-api:require: [zlib]`, `libpng` gave identical hashes,
+full node payloads and reuse choices through both factories with static
+analysis on and off. No native retry. This checks the result, not that
+MaxSAT implements ASP's graph pruning. Together with the existing guard
+test, three checks passed in 32.644 s (clingo 5.5.0 LEGACY, hash seed 0).
+Ruff, scoped formatting, compilation and whitespace passed. The Pylance
+syntax request timed out. No solver behavior changed.
