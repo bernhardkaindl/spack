@@ -49,10 +49,19 @@ timing boundaries or add speedups across workloads.
 1. [Capture and replay](dev-log-stock-trace.md), `solver/stock-trace`
    (`5c38de481d1f`): reproduce the actual native input before changing
    solvers. No new default, solver selection or upload.
-2. `solver/stock-setup`: bisect simple version ranges and share one
-   configured compiler inventory inside each ASP setup. Keep the
-   [setup and driver results](#shared-clingo-setup-and-driver-memory)
-   distinct from full command performance.
+2. [Setup](dev-log-stock-setup.md), `solver/stock-setup` (`aa105f6a69ba`):
+   bisect simple version ranges and share compiler and variant definition
+   lookups within one setup. Validation still runs on each request.
+3. [Driver memory](dev-log-stock-models.md), `solver/stock-models`
+   (`7350e16f4285`): retain one incumbent, preserve the ordered tie-break
+   and count every callback, including on a partial timeout.
+4. [Explanations](dev-log-stock-diagnosis.md), `solver/stock-diagnosis`
+   (`aeaa4854de88`): index reasons and parent links in one pass without
+   changing the rules or tree order. This is the combined stock branch.
+
+These are separate review branches on the fork, not upstream defaults.
+The [component results](#shared-clingo-setup-and-driver-memory) are not
+full-command speedups.
 
 [Clean upstream reference](dev-log-stock-measurements.md), clingo 5.5.0,
 launch to answer or fully reported exception: M4 **19.532 / 5.036 s**
@@ -61,16 +70,27 @@ and HPC100 **45.722 / 10.901 s** cold / repeat; HPC100 MPI conflict
 without a store. These are fresh reference samples, not a comparison
 against the experimental branch's older numbers.
 
-**Try another clingo build, not an unqualified “latest”.** The CI pin
+### Can a different clingo build help a stuck solve?
+
+**Yes, as a controlled comparison, not an unqualified upgrade.** The CI pin
 [spack/spack#53554](https://github.com/spack/spack/pull/53554) is
 `6.0.0.post93`, which *predates* the regression in `.post94` and `.post95`.
-The [potassco/clingo#738 fix](https://github.com/potassco/clasp/commit/6563e046f52319db57576aab4f57e00f85bf9bfd)
-is in clasp, independent of Spack's diagnostic backend fix. Test a
-known build in a separate process against the original saved program.
-Disable the answer cache for both full solves: the cache key does
-**not** distinguish clingo builds. Compare the entire graph and
-diagnostics, not just costs. This is ordinary stock solving, **not**
-the incremental backend.
+The [potassco/clingo#738](https://github.com/potassco/clingo/issues/738)
+correction is in clasp, independent of
+[spack/spack#53553](https://github.com/spack/spack/pull/53553).
+On 2026-12-31 the newest TestPyPI wheel was still `.post95`, and clingo
+`wip-20` still pinned the older clasp. Our [fixed source build](dev-log-stock-fixed6.md)
+uses clingo `5f6132db2438` with clasp `6563e046f523`. Both plain and
+Spack-configured controls returned the expected **UNSAT** on the reduced
+case. This verifies that case, not the cause of every stall.
+
+[Capture first](dev-log-stock-trace.md). If the wait is in grounding or
+search, replay the same input with another known build in a fresh process.
+Disable the answer cache for both full solves: its key does **not**
+distinguish clingo builds. Compare the entire graph and diagnostics,
+not just costs. A hit, Python setup or an unchanged lock cannot benefit
+from a different native solver. This is stock solving, **not** the
+incremental backend.
 
 ### When does the MaxSAT repeat penalty matter?
 

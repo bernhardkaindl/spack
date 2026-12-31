@@ -12,6 +12,16 @@ Replay does not substitute for a full Spack comparison: it intentionally
 omits recipe expansion, Python model callbacks, reconstruction and
 message formatting. Cache hits have no native program to replay.
 
+The upstream-based series now includes [setup](../../../../dev-log-stock-setup.md),
+[bounded callback retention](../../../../dev-log-stock-models.md) and
+[one-pass explanation indexing](../../../../dev-log-stock-diagnosis.md),
+in that order. The combined branch `solver/stock-diagnosis` retains
+stock's full diagnostic facts. It does **not** include the research
+branch's legacy-only fact projection, incremental guards or MaxSAT
+fallback machinery. Separate the effect of these Python changes at fixed
+clingo from the effect of a [different binary](../../../../dev-log-stock-fixed6.md)
+on unmodified Spack.
+
 ## Invariants
 
 The inputs to clingo, their order and the optimization policy are unchanged.

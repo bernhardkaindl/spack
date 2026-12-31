@@ -465,6 +465,14 @@ is required for explanations on newer builds. Neither change establishes
 that every slow request is a crash, or that the original `.post95`
 HPC100 crash had the same cause.
 
+On 2026-12-31 the newest TestPyPI wheel was still `.post95` and `wip-20`
+still pinned clasp `2f50c8433713`. For the [fixed comparison](../../../../dev-log-stock-fixed6.md)
+we built clingo `5f6132db2438` with clasp `6563e046f523` instead. Native
+and Python both report `6.0.0`, so those strings alone cannot identify
+the fix. The 56-statement issue case returned UNSAT with both controls.
+The [stock stack checks](../../../../dev-log-stock-diagnosis.md) also
+exercise this build, without changing which versions can use edit sessions.
+
 Use the [stock trace and replay workflow](../../../../dev-log-stock-trace.md)
 before changing binaries. Compare one-shot native work in new processes,
 then run stock Spack with isolated caches, identical recipes, configuration
@@ -632,14 +640,14 @@ packages:
         compilers: {c: /usr/bin/gcc, cxx: /usr/bin/g++, fortran: /usr/bin/gfortran}
 EOF
 uv pip install --python "$py" --target "$work/v58" --only-binary :all: clingo==5.8.3
-for n in 93 95; do
-  uv pip install --python "$py" --target "$work/v$n" --only-binary :all: --no-deps \
-    --index-url https://test.pypi.org/simple "clingo==6.0.0.post$n"
-  PYTHONPATH="$work/v$n" "$work/v$n/bin/pyclingo" --version
-done
+uv pip install --python "$py" --target "$work/v93" --only-binary :all: --no-deps \
+  --index-url https://test.pypi.org/simple clingo==6.0.0.post93
+PYTHONPATH="$work/v93" "$work/v93/bin/pyclingo" --version
 ```
 
-Use one binding per process. For the fast checks below, the mock conflict
+Use one binding per process. The examples use the earlier CI pin instead
+of reinstalling the affected `.post95` from the historical MPI table.
+For the fast checks below, the mock conflict
 printed on stderr is intentional. JSON stays local and includes module paths.
 
 ```bash
@@ -654,9 +662,9 @@ PYTHONPATH="$work/v93" bin/spack python "$qa" --expect 6.0.0.post93 --hpc 100 \
 PYTHONPATH="$legacy" bin/spack python "$qa" --expect 5.5.0 \
   'hdf5+mpi' 'netcdf-c+mpi' --edit 'hdf5~mpi' 'netcdf-c~mpi' --edit 'hdf5~mpi' \
   > "$work/mpi55.json"
-PYTHONPATH="$work/v95" bin/spack python "$qa" --expect 6.0.0.post95 \
+PYTHONPATH="$work/v93" bin/spack python "$qa" --expect 6.0.0.post93 \
   --reference "$work/mpi55.json" 'hdf5+mpi' 'netcdf-c+mpi' \
-  --edit 'hdf5~mpi' 'netcdf-c~mpi' --edit 'hdf5~mpi' > "$work/mpi95.json"
+  --edit 'hdf5~mpi' 'netcdf-c~mpi' --edit 'hdf5~mpi' > "$work/mpi93.json"
 PYTHONPATH="$legacy" bin/spack python "$qa" --expect 5.5.0 --rounds \
   'hdf5~mpi' 'netcdf-c+mpi' axom chai umpire > "$work/rounds55.json"
 ```
