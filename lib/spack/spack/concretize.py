@@ -39,6 +39,7 @@ from spack.concretize_ui import (
     concretization_span,
     group_span,
 )
+from spack.solver import trace
 from spack.spec import Spec
 from spack.util import tty
 
@@ -65,6 +66,7 @@ def ensure_compilers_in_configuration() -> None:
     before it, and in the parent process of a parallel concretization: the workers would
     otherwise write the configuration file at the same time.
     """
+    trace.event("compilers")
     _ = spack.compilers.config.all_compilers(spack.config.CONFIG, repo=spack.repo.PATH)
 
 

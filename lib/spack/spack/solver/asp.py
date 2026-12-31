@@ -72,6 +72,7 @@ from spack.spec import EMPTY_SPEC
 from spack.util import tty
 from spack.util.lang import elide_list
 
+from . import trace
 from .clauses import SpecClauseGenerator
 from .compat import default_clingo_control, make_error_control, symbol_name, symbol_string
 from .core import (
@@ -626,6 +627,7 @@ class ErrorHandler:
         if not initial_error_args:
             return
 
+        trace.event("clingo.diagnose", errors=len(initial_error_args))
         # Print initial error message before starting secondary solve for causal trees
         input_specs = ", ".join(elide_list([f"`{s}`" for s in self.input_specs], 5))
         header = f"failed to concretize {input_specs} for the following reasons:"
@@ -644,14 +646,21 @@ class ErrorHandler:
         def on_model(model):
             self.full_model = model.symbols(shown=True, terms=True)
 
+        recorder = trace.current()
+        if recorder is not None:
+            recorder.diagnostic_input(errors_lp, self.model)
+        trace.event("clingo.diagnostic-facts", facts=len(self.model))
         with error_causation.backend() as backend:
             for atom in self.model:
                 atom_id = backend.add_atom(atom)
                 backend.add_rule([atom_id], [], choice=False)
 
         error_causation.load(str(errors_lp))
+        trace.event("clingo.diagnostic-ground")
         error_causation.ground([("base", []), ("error_messages", [])])
+        trace.event("clingo.diagnostic-solve")
         _ = error_causation.solve(on_model=on_model)
+        trace.event("clingo.diagnostic-format")
 
         # No choices so there will be only one model
         error_args = extract_args(self.full_model, "error")
@@ -767,9 +776,13 @@ class PyclingoDriver:
             SolverError: if the problem is unsatisfiable
             UnsatisfiableSpecError: if the best model has errors
         """
+        recorder = trace.current()
+        if recorder is not None:
+            recorder.clingo_input(problem_str, control_file_paths)
         # We could just take the cache_key and add it to clingo (since it is the
         # full problem representation), but we load control files separately as it
         # makes clingo give us better, file-aware error messages.
+        trace.event("clingo.load")
         with timer.measure("load"):
             # Add the problem instance
             self.control.add("base", [], problem_str)
@@ -779,6 +792,7 @@ class PyclingoDriver:
 
         # Grounding is the first step in the solve -- it turns our facts
         # and first-order logic rules into propositional logic.
+        trace.event("clingo.ground")
         with timer.measure("ground"):
             self.control.ground([("base", [])])
 
@@ -797,6 +811,7 @@ class PyclingoDriver:
                 symbols = [*symbols, *(sym for lit, sym in diagnostics if model.is_true(lit))]
             models.append((model.cost, symbols))
 
+        trace.event("clingo.solve")
         timer.start("solve")
         # A timeout of 0 means no timeout
         time_limit = setup.context.config.get("concretizer:timeout", 0)
@@ -810,10 +825,16 @@ class PyclingoDriver:
             # the main thread, so any `KeyboardInterrupt` is postponed until after the
             # `.wait()` call exits the control of pyclingo.
             finished = False
+            waits = 0
             while not finished and time.monotonic() < timeout_end:
                 finished = handle.wait(1.0)
+                if recorder is not None and not finished:
+                    waits += 1
+                    if waits % 5 == 0:
+                        recorder.event("clingo.wait", models=len(models))
 
             if not finished:
+                trace.event("clingo.timeout", models=len(models))
                 specs_str = ", ".join(spack.util.lang.elide_list([str(s) for s in specs], 4))
                 header = f"Spack is taking more than {time_limit} seconds to solve for {specs_str}"
                 if error_on_timeout:
@@ -823,6 +844,7 @@ class PyclingoDriver:
 
             solve_result = handle.get()
         timer.stop("solve")
+        trace.event("clingo.search-end", models=len(models), finished=finished)
 
         best = min(models) if solve_result.satisfiable else None
         if best is None or extract_args(best[1], "error"):
@@ -907,12 +929,14 @@ class PyclingoDriver:
         if setup.enable_splicing:
             control_files.append("splices.lp")
 
+        trace.event("clingo.setup", roots=len(specs), reusable=len(reuse or ()))
         timer.start("setup")
         problem_builder = setup.setup(
             specs, reuse=reuse, packages_with_externals=packages_with_externals
         )
         timer.stop("setup")
 
+        trace.event("clingo.ordering")
         timer.start("ordering")
         # print the original ASP program if requested
         problem = problem_builder.asp_problem
@@ -920,6 +944,7 @@ class PyclingoDriver:
             output.out.write("\n".join(problem))
 
         if output.setup_only:
+            trace.event("clingo.setup-only")
             return Result(specs, repo=setup.context.repo), None, None
 
         # strip and order the ASP problem for caching and deterministic solves
@@ -943,20 +968,25 @@ class PyclingoDriver:
         answer = None
         cache_key = None
         if cache:
+            trace.event("clingo.cache")
             cache_key = _make_cache_key(problem_str, control_file_paths)
             answer, concretization_stats = cache.fetch(cache_key)
+            trace.event("clingo.cache-hit" if answer is not None else "clingo.cache-miss")
         timer.stop("cache-check")
 
         # run the solver, delay import of clingo until after cache miss
         if answer is None:
+            trace.event("clingo.control")
             self.control = control or default_clingo_control()
             tty.debug("Starting concretizer")
             answer = self._run_clingo(specs, setup, problem_str, control_file_paths, timer)
             concretization_stats = self.control.statistics
             if cache and cache_key is not None:
+                trace.event("clingo.cache-store")
                 cache.store(cache_key, answer, concretization_stats)
 
         # specs are built from the answer on every solve, so a cache hit runs the current code
+        trace.event("clingo.reconstruct")
         result = self._result_from_answer(answer, specs, setup, timer)
         timer.stop()
 
@@ -3596,6 +3626,7 @@ class Solver:
         context: "spack.context.SpackContext",
         specs_factory: Optional[SpecFiltersFactory] = None,
     ):
+        trace.event("solver.setup")
         self.context = context
 
         cache_root = self.context.config.get("concretizer:concretization_cache:url", None)
@@ -3647,12 +3678,14 @@ class Solver:
             packages (defaults to False: do not concretize test dependencies).
           setup_only: if True, stop after setup and don't solve (default False).
         """
+        trace.event("clingo.inputs", roots=len(specs))
         specs = _resolve_input_specs(specs, context=self.context)
         # One policy per solve, shared by the reuse filter and the setup, so both read the
         # 'packages' configuration exactly once and cannot disagree
         policy = spack.deprecation.Policy.from_config(
             self.context.config, repo=self.context.repo, warn_on_legacy=True
         )
+        trace.event("clingo.reuse")
         reusable_specs = self._extract_concrete_specs(specs)
         reusable_specs.extend(self.selector.reusable_specs(specs, policy=policy))
         setup = SpackSolverSetup(tests=tests, context=self.context, deprecation_policy=policy)
@@ -3703,10 +3736,12 @@ class Solver:
         if not specs:
             return
 
+        trace.event("clingo.inputs", roots=len(specs))
         specs = _resolve_input_specs(specs, context=self.context)
         policy = spack.deprecation.Policy.from_config(
             self.context.config, repo=self.context.repo, warn_on_legacy=True
         )
+        trace.event("clingo.reuse")
         reusable_specs = self._extract_concrete_specs(specs)
         reusable_specs.extend(self.selector.reusable_specs(specs, policy=policy))
         setup = SpackSolverSetup(tests=tests, context=self.context, deprecation_policy=policy)

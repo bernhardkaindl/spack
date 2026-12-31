@@ -768,6 +768,88 @@ Debugging concretization
 
 When working on the ASP-based solver in ``lib/spack/spack/solver/``, it is often useful to inspect the raw facts and rules that clingo sees, and to run clingo directly outside of Spack.
 
+.. _solver-trace:
+
+Investigating a slow or stuck solve
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``--trace-dir`` with a **new** directory to see where a solve spends time, even if it never returns.
+For an environment, trace the original ``spack concretize`` command rather than solving the abstract roots again: the lockfile can affect the problem.
+
+.. code-block:: console
+
+   $ spack solve --trace-dir slow-run hdf5+mpi
+   $ spack concretize --trace-dir slow-env
+
+Progress goes to standard error and to ``events.jsonl`` in the directory.
+Each line is flushed as it is written and includes elapsed seconds, a phase label and, where applicable, versions, settings or counts.
+It does not include package names, paths, the process environment or exception text.
+This applies to the event file, **not** to the normal command output.
+Start a report with the reviewed event file, how long you waited and the command with private details removed.
+
+* ``clingo.setup`` is Python fact generation; ``clingo.ground`` and ``clingo.solve`` are native clingo work.
+  During search, ``clingo.wait`` reports the model count every five unfinished one-second waits.
+  The absence of these events during grounding does not indicate a timeout.
+* A ``clingo.cache-hit`` skips the native solve, not setup or reconstruction.
+  An environment with no new specs may skip solving altogether (``environment.no-new-specs``).
+  Environment tracing supports ``concretizer:unify: true`` and ``when_possible`` without spec groups, not parallel, independent solves.
+* ``clingo.diagnose`` starts Spack's error reporting, which can require a second clingo program.
+  Interrupts and errors still propagate; a hard kill can leave just the last phase, with no final event.
+
+Capturing and replaying a native problem
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If the native phases are slow, rerun with ``--dump-inputs`` as well (POSIX only).
+The following example bypasses the :ref:`concretization cache <concretization-cache>` for this command only.
+
+.. code-block:: console
+
+   $ spack -c concretizer:concretization_cache:enable:false solve --trace-dir private-run --dump-inputs hdf5+mpi
+
+.. warning::
+
+   Inputs can contain private package metadata, paths, compiler flags, diagnostic facts and other sensitive values.
+   Use a trusted parent directory. Spack creates a private directory and does not upload anything.
+   Inspect the files before sharing them privately with a developer; do not attach an unreviewed dump to a public report.
+   Replay only trusted programs. Treat a supplied clingo program as code, not just a log.
+
+``roots.json`` lists the requested specs, not a complete Spack configuration.
+Each actual clingo invocation gets a numbered directory, including successive ``when_possible`` rounds.
+The ordered rules and the exact problem passed to clingo are saved **before** loading and grounding.
+``control.json`` is written last; a directory without this file is incomplete.
+A cache hit or a stop during setup produces no native program.
+If the explanation phase runs, ``diagnosis.jsonl`` and ``diagnosis.lp`` contain its input facts and rules.
+The whole run is limited to 128 MiB of inputs and 10,000 events.
+At a limit Spack stops the corresponding recording, not the solve. Only complete files are published.
+
+Use the recorded Spack and clingo versions where possible. Run the second command only if the diagnostic input exists:
+
+.. code-block:: console
+
+   $ spack python -m spack.solver.replay private-run/clingo-0001
+   $ spack python -m spack.solver.replay private-run/clingo-0001/diagnosis.jsonl
+
+Replay uses Spack's default clingo controls, without a Spack timeout, and reports phase timings and search statistics or a diagnostic symbol count.
+It reproduces the native workload, not compiler discovery, recipe evaluation, cache behavior, Python callbacks, graph reconstruction or error formatting.
+An optimal clingo model can contain errors: a satisfiable native result does not by itself mean Spack could concretize the specs.
+
+Comparing clingo builds
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Capture the original problem first. If the delay is in grounding or search, try the **same** input in a fresh process with a different, compatible clingo build.
+Use a separate Python environment rather than replacing Spack's bootstrapped solver.
+For example, with a second build already installed in a virtual environment:
+
+.. code-block:: console
+
+   $ SPACK_PYTHON=/path/to/venv/bin/python spack python -m spack.solver.replay private-run/clingo-0001
+
+Check the versions printed by replay. For a source build also record the clingo and clasp revisions.
+For a full Spack comparison, disable the answer cache for **both** commands as above: the cache key includes the ASP and rules, not the clingo version.
+Use a copy of any environment so you do not change its lockfile.
+Compare the concrete specs, including variants and dependencies, or the complete error report, not just the elapsed times or costs.
+Changing clingo will not speed up a step that never calls clingo.
+
 Generating ASP facts
 ^^^^^^^^^^^^^^^^^^^^
 

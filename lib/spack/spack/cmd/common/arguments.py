@@ -600,6 +600,24 @@ class AllowDeprecatedAction(argparse.Action):
         setattr(namespace, self.dest, True)
 
 
+def add_solver_trace_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--trace-dir",
+        metavar="DIR",
+        help="report live solver progress on stderr and in a new directory",
+    )
+    subparser.add_argument(
+        "--dump-inputs",
+        action="store_true",
+        help="also save potentially sensitive solver inputs in --trace-dir for replay",
+    )
+
+
+def validate_solver_trace_args(args: argparse.Namespace) -> None:
+    if args.dump_inputs and args.trace_dir is None:
+        args.subparser.error("--dump-inputs requires --trace-dir DIR")
+
+
 def add_concretizer_args(subparser):
     """Add a subgroup of arguments for controlling concretization.
 

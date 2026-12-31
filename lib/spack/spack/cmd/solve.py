@@ -16,7 +16,8 @@ import spack.context
 import spack.package_base
 import spack.spec
 from spack.active_environment import active_environment
-from spack.solver import asp
+from spack.cmd.common import arguments
+from spack.solver import asp, trace
 from spack.solver.error import format_unsolved
 from spack.solver.result import OptimizationKind
 from spack.util import tty
@@ -53,6 +54,7 @@ def setup_parser(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--stats", action="store_true", default=False, help="print out statistics from clingo"
     )
+    arguments.add_solver_trace_args(subparser)
 
     spack.cmd.spec.setup_parser(subparser)
 
@@ -125,6 +127,8 @@ def _process_result(result, show, required_format, kwargs):
 
 
 def solve(parser, args):
+    arguments.validate_solver_trace_args(args)
+
     # these are the same options as `spack spec`
     fmt = spack.spec.DISPLAY_FORMAT
     if args.namespaces:
@@ -179,6 +183,13 @@ def solve(parser, args):
     if not specs:
         return
 
+    with trace.capture(
+        args.trace_dir, dump_inputs=args.dump_inputs, config=spack.config.CONFIG, specs=specs
+    ):
+        _solve(args, specs, show, required_format, kwargs)
+
+
+def _solve(args, specs, show, required_format, kwargs):
     spack.concretize.ensure_compilers_in_configuration()
     solver = asp.Solver(context=spack.context.default())
     output = sys.stdout if "asp" in show else None

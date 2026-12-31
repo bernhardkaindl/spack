@@ -375,6 +375,8 @@ Forcing a re-concretization of all of the specs can be done by adding the ``-f``
 
 Without the option, Spack guarantees that already concretized specs are unchanged in the environment.
 
+If concretization appears stuck, see :ref:`solver-trace` for live progress and optional private solver input capture.
+
 The ``concretize`` command does not install any packages.
 For packages that have already been installed outside of the environment, the process of adding the spec and concretizing is identical to installing the spec assuming it concretizes to the exact spec that was installed outside of the environment.
 

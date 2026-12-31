@@ -138,6 +138,38 @@ def clingo_flavor() -> ClingoFlavor:
     return _detect_clingo_flavor(clingo())
 
 
+def clingo_version() -> str:
+    """Include the Python build number when multiple clingo 6 wheels report 6.0.0."""
+    if clingo_flavor() is not ClingoFlavor.V6:
+        return clingo().__version__
+
+    native = ".".join(map(str, importlib.import_module("clingo.core").version()))
+    try:
+        from importlib import metadata  # novermin
+    except ImportError:
+        return native
+    try:
+        dist = metadata.distribution("clingo")
+    except metadata.PackageNotFoundError:
+        return native
+
+    # A local build may shadow an unrelated wheel on sys.path.
+    origin = clingo().__file__
+    if origin:
+        module = pathlib.Path(origin).resolve()
+        for path in dist.files or ():
+            if path.name == module.name and pathlib.Path(path.locate()).resolve() == module:
+                return dist.version
+    return native
+
+
+def parse_term(text: str) -> Any:
+    """Recreate a ground symbol in the same library as the diagnostic control."""
+    if clingo_flavor() is ClingoFlavor.V6:
+        return importlib.import_module("clingo.symbol").parse_term(clingo_library(), text)
+    return clingo().parse_term(text)
+
+
 @functools.lru_cache(maxsize=None)
 def clingo_library() -> Any:
     """Return a process-global ``clingo.core.Library`` (clingo 6 only).

@@ -1208,13 +1208,17 @@ complete -c spack -n '__fish_spack_using_command compilers' -l remote -f -a remo
 complete -c spack -n '__fish_spack_using_command compilers' -l remote -d 'list also compilers from registered buildcaches'
 
 # spack concretize
-set -g __fish_spack_optspecs_spack_concretize h/help test= q/quiet f/force U/fresh reuse fresh-roots deprecated j/jobs= non-defaults
+set -g __fish_spack_optspecs_spack_concretize h/help test= q/quiet trace-dir= dump-inputs f/force U/fresh reuse fresh-roots deprecated j/jobs= non-defaults
 complete -c spack -n '__fish_spack_using_command concretize' -s h -l help -f -a help
 complete -c spack -n '__fish_spack_using_command concretize' -s h -l help -d 'show this help message and exit'
 complete -c spack -n '__fish_spack_using_command concretize' -l test -r -f -a 'root all'
 complete -c spack -n '__fish_spack_using_command concretize' -l test -r -d 'concretize with test dependencies of only root packages or all packages'
 complete -c spack -n '__fish_spack_using_command concretize' -s q -l quiet -f -a quiet
 complete -c spack -n '__fish_spack_using_command concretize' -s q -l quiet -d 'don'"'"'t print concretized specs'
+complete -c spack -n '__fish_spack_using_command concretize' -l trace-dir -r -f -a trace_dir
+complete -c spack -n '__fish_spack_using_command concretize' -l trace-dir -r -d 'report live solver progress on stderr and in a new directory'
+complete -c spack -n '__fish_spack_using_command concretize' -l dump-inputs -f -a dump_inputs
+complete -c spack -n '__fish_spack_using_command concretize' -l dump-inputs -d 'also save potentially sensitive solver inputs in --trace-dir for replay'
 complete -c spack -n '__fish_spack_using_command concretize' -s f -l force -f -a concretizer_force
 complete -c spack -n '__fish_spack_using_command concretize' -s f -l force -d 'allow changes to concretized specs in spack.lock (in an env)'
 complete -c spack -n '__fish_spack_using_command concretize' -s U -l fresh -f -a concretizer_reuse
@@ -1231,13 +1235,17 @@ complete -c spack -n '__fish_spack_using_command concretize' -l non-defaults -f 
 complete -c spack -n '__fish_spack_using_command concretize' -l non-defaults -d 'highlight non-default versions or variants'
 
 # spack concretise
-set -g __fish_spack_optspecs_spack_concretise h/help test= q/quiet f/force U/fresh reuse fresh-roots deprecated j/jobs= non-defaults
+set -g __fish_spack_optspecs_spack_concretise h/help test= q/quiet trace-dir= dump-inputs f/force U/fresh reuse fresh-roots deprecated j/jobs= non-defaults
 complete -c spack -n '__fish_spack_using_command concretise' -s h -l help -f -a help
 complete -c spack -n '__fish_spack_using_command concretise' -s h -l help -d 'show this help message and exit'
 complete -c spack -n '__fish_spack_using_command concretise' -l test -r -f -a 'root all'
 complete -c spack -n '__fish_spack_using_command concretise' -l test -r -d 'concretize with test dependencies of only root packages or all packages'
 complete -c spack -n '__fish_spack_using_command concretise' -s q -l quiet -f -a quiet
 complete -c spack -n '__fish_spack_using_command concretise' -s q -l quiet -d 'don'"'"'t print concretized specs'
+complete -c spack -n '__fish_spack_using_command concretise' -l trace-dir -r -f -a trace_dir
+complete -c spack -n '__fish_spack_using_command concretise' -l trace-dir -r -d 'report live solver progress on stderr and in a new directory'
+complete -c spack -n '__fish_spack_using_command concretise' -l dump-inputs -f -a dump_inputs
+complete -c spack -n '__fish_spack_using_command concretise' -l dump-inputs -d 'also save potentially sensitive solver inputs in --trace-dir for replay'
 complete -c spack -n '__fish_spack_using_command concretise' -s f -l force -f -a concretizer_force
 complete -c spack -n '__fish_spack_using_command concretise' -s f -l force -d 'allow changes to concretized specs in spack.lock (in an env)'
 complete -c spack -n '__fish_spack_using_command concretise' -s U -l fresh -f -a concretizer_reuse
@@ -3040,7 +3048,7 @@ complete -c spack -n '__fish_spack_using_command restage' -s h -l help -f -a hel
 complete -c spack -n '__fish_spack_using_command restage' -s h -l help -d 'show this help message and exit'
 
 # spack solve
-set -g __fish_spack_optspecs_spack_solve h/help show= timers stats l/long L/very-long N/namespaces I/install-status no-install-status y/yaml j/json format= non-defaults c/cover= t/types f/force U/fresh reuse fresh-roots deprecated
+set -g __fish_spack_optspecs_spack_solve h/help show= timers stats trace-dir= dump-inputs l/long L/very-long N/namespaces I/install-status no-install-status y/yaml j/json format= non-defaults c/cover= t/types f/force U/fresh reuse fresh-roots deprecated
 complete -c spack -n '__fish_spack_using_command_pos_remainder 0 solve' -f -k -a '(__fish_spack_specs_or_id)'
 complete -c spack -n '__fish_spack_using_command solve' -s h -l help -f -a help
 complete -c spack -n '__fish_spack_using_command solve' -s h -l help -d 'show this help message and exit'
@@ -3050,6 +3058,10 @@ complete -c spack -n '__fish_spack_using_command solve' -l timers -f -a timers
 complete -c spack -n '__fish_spack_using_command solve' -l timers -d 'print out timers for different solve phases'
 complete -c spack -n '__fish_spack_using_command solve' -l stats -f -a stats
 complete -c spack -n '__fish_spack_using_command solve' -l stats -d 'print out statistics from clingo'
+complete -c spack -n '__fish_spack_using_command solve' -l trace-dir -r -f -a trace_dir
+complete -c spack -n '__fish_spack_using_command solve' -l trace-dir -r -d 'report live solver progress on stderr and in a new directory'
+complete -c spack -n '__fish_spack_using_command solve' -l dump-inputs -f -a dump_inputs
+complete -c spack -n '__fish_spack_using_command solve' -l dump-inputs -d 'also save potentially sensitive solver inputs in --trace-dir for replay'
 complete -c spack -n '__fish_spack_using_command solve' -s l -l long -f -a long
 complete -c spack -n '__fish_spack_using_command solve' -s l -l long -d 'show dependency hashes as well as versions'
 complete -c spack -n '__fish_spack_using_command solve' -s L -l very-long -f -a very_long
