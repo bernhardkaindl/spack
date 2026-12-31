@@ -3046,48 +3046,83 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertEqual(mixed["builtin.gcc-runtime"], 0)
         self.assertNotEqual(binary["builtin.libsigsegv"], mixed["builtin.libsigsegv"])
 
+    def compiler_variant_cases(self, family, variants):
+        hosts = live.host_toolchain(spack.context.default()).get(family)
+        if not hosts:
+            self.skipTest(f"requires a configured {family} compiler")
+        host = max(hosts, key=lambda s: s.version)
+        if host.satisfies("gcc@:8"):
+            self.skipTest("GCC lto requires GCC 9 or newer")
+        # State the provider and variant guards even under architecture_only.
+        required = "languages=c,c++ +bootstrap" if host.name == "gcc" else "+clang"
+        candidates = [
+            {
+                "spec": f"{host.name}@{host.version} {required} {flags}",
+                "prefix": host.external_path,
+                "extra_attributes": host.extra_attributes,
+            }
+            for flags in variants
+        ]
+        for mode in ("default_variants", "architecture_only"):
+            for entries in (candidates, candidates[::-1]):
+                yield host, mode, entries
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_same_version_compiler_variants(self):
-        externals = live.host_toolchain(spack.context.default())
-        for family, required, toggle in (
-            ("builtin.gcc", "languages=c,c++ +bootstrap", "lto"),
-            (live.CLANG, "+clang", "flang"),
-        ):
+        config = spack.config.CONFIG
+        for family, toggle in (("builtin.gcc", "lto"), (live.CLANG, "flang")):
             with self.subTest(family=family):
-                hosts = externals.get(family)
-                if not hosts:
-                    self.skipTest(f"requires a configured {family} compiler")
-                host = max(hosts, key=lambda s: s.version)
-                if host.satisfies("gcc@:8"):
-                    self.skipTest("GCC lto requires GCC 9 or newer")
-                # State the provider and variant guards even under architecture_only.
-                candidates = [
-                    {
-                        "spec": f"{host.name}@{host.version} {required} {sign}{toggle}",
-                        "prefix": host.external_path,
-                        "extra_attributes": host.extra_attributes,
-                    }
-                    for sign in ("+", "~")
-                ]
-                for mode in ("default_variants", "architecture_only"):
-                    for entries in (candidates, candidates[::-1]):
-                        with self.subTest(
-                            mode=mode, first=entries[0]["spec"]
-                        ), spack.config.CONFIG.override("concretizer:externals:completion", mode):
-                            settings = {"gcc:externals::": [], "llvm:externals::": []}
-                            settings[f"{host.name}:externals::"] = entries
-                            root, stats = self.check_native_preferences(
-                                f"gmake~guile %{host.name}", settings
-                            )
-                            compiler = root["c"]
-                            self.assertTrue(stats["ipc_bytes"])
-                            self.assertTrue(compiler.external)
-                            self.assertTrue(
-                                compiler.satisfies(f"{host.name}@={host.version} ~{toggle}")
-                            )
-                            self.assertEqual(
-                                "build_system" in compiler.variants, mode == "default_variants"
-                            )
+                cases = self.compiler_variant_cases(family, (f"+{toggle}", f"~{toggle}"))
+                for host, mode, entries in cases:
+                    with self.subTest(mode=mode, first=entries[0]["spec"]), config.override(
+                        "concretizer:externals:completion", mode
+                    ):
+                        settings = {"gcc:externals::": [], "llvm:externals::": []}
+                        settings[f"{host.name}:externals::"] = entries
+                        root, stats = self.check_native_preferences(
+                            f"gmake~guile %{host.name}", settings
+                        )
+                        compiler = root["c"]
+                        self.assertTrue(stats["ipc_bytes"])
+                        self.assertTrue(compiler.external)
+                        self.assertTrue(
+                            compiler.satisfies(f"{host.name}@={host.version} ~{toggle}")
+                        )
+                        self.assertEqual(
+                            "build_system" in compiler.variants, mode == "default_variants"
+                        )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_same_version_compiler_tie_retry(self):
+        config = spack.config.CONFIG
+        # Each candidate has one non-default Boolean, but not the same one.
+        for family, flags in (
+            ("builtin.gcc", ("+binutils +lto", "~binutils ~lto")),
+            (live.CLANG, ("+lldb +flang", "~lldb ~flang")),
+        ):
+            with self.subTest(family=family), config.override(
+                "concretizer:solver", "maxsat"
+            ), config.override("concretizer:reuse", False), config.override(
+                "concretizer:concretization_cache:enable", False
+            ):
+                for host, mode, entries in self.compiler_variant_cases(family, flags):
+                    other = "llvm" if host.name == "gcc" else "gcc"
+                    with self.subTest(mode=mode, first=entries[0]["spec"]), config.override(
+                        "concretizer:externals:completion", mode
+                    ), config.override(f"packages:{other}:externals::", []), config.override(
+                        f"packages:{host.name}:externals::", entries
+                    ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+                        solver = spack.solver.create_solver(context=spack.context.default())
+                        inputs = [Spec(f"gmake~guile %{host.name}")]
+                        result = solver.solve_with_stats(inputs)
+                        self.assertIs(result, fallback.return_value)
+                        self.assertIs(fallback.call_args.args[0], inputs)
+                        self.assertIn("ambiguous same-version compiler", solver.fallback_reason)
+                        # A hard pin leaves only one of the two choices eligible.
+                        pinned = Spec(f"gmake~guile %{host.name} {flags[0]}")
+                        (root,) = solver.solve([pinned]).specs
+                        self.assertTrue(root["c"].satisfies(flags[0]))
+                        fallback.assert_called_once()
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_fortran_compiler_capability(self):
