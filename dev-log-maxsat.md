@@ -358,3 +358,20 @@ that all combinations have been solved. In particular, loaded compiler
 inventories, previously spliced artifacts and clingo bootstrap in
 independent environment solves need separate handling. Static analysis
 and answer caching are performance work, not evidence of wrong variants.
+
+### Two Boolean edits on a single clingo root
+
+Integrated [the 5.5.0 track](dev-log-p335-incremental-multi.md) through
+`ee5b63f6d96b`. Both flags must qualify. The reason and effect describe
+the whole literal; each flag's constraints follow its own value. Names,
+versions and the remainder of the grounded program must stay fixed.
+Stock clingo remains the default and partial rounds still use fresh solves.
+
+The separate chat checked all four combinations, native guard assignments,
+rollback and the 80-guard ceiling. One uncached real zlib A/B/A sequence
+matched stock on all costs, hashes, edges and variants: 35.580 s summed
+stock vs 17.280 s selected, one grounding and calls 0/1/2. This measures a
+retained process, not three independent fresh solves. On the merged tree,
+72 focused incremental, MaxSAT, error and contract tests passed in 38.04 s;
+four factory QA checks passed in 4.976 s. Ruff, formatting, targeted mypy
+and whitespace checks passed.

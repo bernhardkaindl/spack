@@ -1,6 +1,6 @@
 # Clingo 5 and 6: replaying Spack variant edits
 
-## Opt-in edit sessions on legacy 5.5.0 (p332, p334)
+## Opt-in edit sessions on legacy 5.5.0 (p332, p334, p335)
 
 `clingo` remains the default. Select `concretizer:solver:clingo-incremental`
 and retain **one** [factory](../../spack/solver/__init__.py) instance for
@@ -11,16 +11,20 @@ implementation of `when_possible`.
 Unlike the historical replay below, the [opt-in solver](../../spack/solver/incremental.py)
 does **not** need an oracle or a second program before solving A. Production
 setup records the literal's condition and effect IDs. An editable root can
-have one Boolean, optionally with a single standard version constraint:
-`pkg+flag`, `pkg@1.2~flag` or `pkg@=1.2+flag`. The version stays in the
+have one or two Booleans, optionally with a single standard version
+constraint: `pkg+flag`, `pkg@1.2~flag` or `pkg@=1.2+a~b`. Either or both
+values can change, but not the variant names. The version stays in the
 literal text and the imposed version constraint must be present in the
 **fixed** program. A prefix is not rewritten to an exact version. Version
 lists, wider ranges, Git refs, development versions and additional root
 constraints are not editable. Other roots can stay fixed.
 
-The driver enumerates both polarities of the reason, effect message,
-imposed Boolean constraint, CLI default and possible-value facts. It
-replaces each such fact `f` by
+The driver predeclares the reason and effect message for each **whole**
+literal (two or four combinations, in canonical variant order). It
+enumerates the imposed Boolean constraint, CLI default and possible values
+**per flag**: changing `a` must not disable the constraint on `b`. A
+two-flag root with one definition per flag needs 20 distinct facts, not
+four independent solver programs. The driver replaces each such fact `f` by
 `f :- spack_incremental_guard(i).` and declares that guard external. Every
 guard is assigned from actual membership in the current input, including
 recipe copies of a literal's facts. No guard appears in the objective. With
@@ -33,9 +37,9 @@ post-processing. The session retains the grounded control, its program
 description, the native call count and the previous request's required
 facts. The driver compares the fixed sorted ASP (except `% Spec:`
 comments), the full set of guardable facts and the exact rule text. It
-checks that the requested facts are present, and that the opposite reason
-and imposed constraints are absent. Recipes may supply either effect message
-or possible value. A `reuse` requires a change in the requested Boolean
+checks that the requested facts are present, and that the other reasons
+and opposite imposed constraints are absent. Recipes may supply any effect
+message or possible value. A `reuse` requires a change in the requested Boolean
 facts, not just a repeat or a different input order. On a cache miss,
 unchanged requests, edits outside the domain, missing facts or guards,
 randomized ordering and timeouts that allow partial optimization use a
@@ -73,6 +77,20 @@ a `reuse` must increment the actual native call counter without another
 ground. The comparison includes the chosen `hash` attributes, not just DAG
 hashes that could also be obtained by rebuilding. It visits dependencies of
 reused nodes even when clingo assigns them no separate node ID.
+
+### Two-Boolean root check (p335)
+
+Use both factory commands above with this input instead:
+
+```bash
+'zlib@1.3.1+shared+pic' --edit 'zlib@1.3.1~pic~shared'
+```
+
+The driver restores the initial input. Both values flipped and returned
+at 1.3.1, and the selected control grounded once (calls 0/1/2). All three
+outcomes matched stock. The [p335 log](../../../../dev-log-p335-incremental-multi.md)
+also covers all four combinations on mocks, guard values in native models,
+an exact conflict comparison and the 80-fact boundary.
 
 ### Versioned root check (p334)
 

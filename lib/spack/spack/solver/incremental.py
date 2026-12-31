@@ -4,6 +4,7 @@
 
 """Opt-in, solver-local reuse of a grounded Spack program on legacy clingo 5.5.0."""
 
+import itertools
 import os
 from typing import (
     TYPE_CHECKING,
@@ -44,10 +45,9 @@ def _edit_facts(setup: asp.SpackSolverSetup) -> Tuple[Set[str], Set[str], Set[st
     required: Set[str] = set()
     forbidden: Set[str] = set()
     for spec, condition, effect in setup.literal_ids:
-        if spec.concrete or not spec.name or len(spec.variants) != 1:
+        if spec.concrete or not spec.name or len(spec.variants) not in (1, 2):
             continue
-        variant = next(iter(spec.variants.values()))
-        pkg, name = spec.name, variant.name
+        pkg = spec.name
         versioned = spec.versions != vn.any_version
         if versioned:
             version = spec.versions.concrete_range_as_version
@@ -55,15 +55,18 @@ def _edit_facts(setup: asp.SpackSolverSetup) -> Tuple[Set[str], Set[str], Set[st
                 continue
         prefix = spec.format("{name}{@versions}")
         if (
-            variant.type != VariantType.BOOL
-            or str(spec) != f"{prefix}{variant}"
+            any(v.type != VariantType.BOOL for v in spec.variants.values())
+            or str(spec) != f"{prefix}{spec.variants}"
             or setup.clauses.is_virtual(pkg)
         ):
             continue
-        definitions = setup.clauses.pkg_class(pkg).variant_definitions(name)
-        if not definitions or any(
+        pkg_class = setup.clauses.pkg_class(pkg)
+        names = sorted(spec.variants)
+        definitions = {name: pkg_class.variant_definitions(name) for name in names}
+        if not all(definitions.values()) or any(
             d.variant_type != VariantType.BOOL or id(d) not in setup.variant_ids_by_def_id
-            for _, d in definitions
+            for variants in definitions.values()
+            for _, d in variants
         ):
             continue
         if versioned:
@@ -72,22 +75,38 @@ def _edit_facts(setup: asp.SpackSolverSetup) -> Tuple[Set[str], Set[str], Set[st
                 effect, "node_version_satisfies", pkg, spec.versions
             )
             required.add(f"{constraint}.")
-        for value in (True, False):
-            literal = f"{prefix}{'+' if value else '~'}{name}"
-            reason = f"{literal} requested explicitly"
-            branch = {f"{fn.condition_reason(condition, reason)}."}
-            for attr in ("variant_set", "variant_default_value_from_cli"):
-                branch.add(f"{fn.imposed_constraint(effect, attr, pkg, name, value)}.")
-            if value != variant.value:
-                forbidden.update(branch)
-            # A recipe can independently supply either effect message or possible value.
-            branch.add(f"{fn.pkg_fact(pkg, fn.effect_msg(literal))}.")
-            for _, definition in definitions:
-                vid = setup.variant_ids_by_def_id[id(definition)]
-                branch.add(f"{fn.pkg_fact(pkg, fn.variant_possible_value(vid, value))}.")
-            facts.update(branch)
-            if value == variant.value:
-                required.update(branch)
+
+        # Reasons and messages describe the entire literal in canonical variant order.
+        requested = tuple(spec.variants[name].value for name in names)
+        for values in itertools.product((True, False), repeat=len(names)):
+            suffix = "".join(f"{'+' if v else '~'}{name}" for name, v in zip(names, values))
+            literal = prefix + suffix
+            text = f"{literal} requested explicitly"
+            reason = f"{fn.condition_reason(condition, text)}."
+            message = f"{fn.pkg_fact(pkg, fn.effect_msg(literal))}."
+            facts.update((reason, message))
+            if values == requested:
+                required.update((reason, message))
+            else:
+                # A recipe may independently supply any effect message or possible value.
+                forbidden.add(reason)
+
+        # Constraints are shared by every combination with the same value of this flag.
+        for name, variants in definitions.items():
+            for value in (True, False):
+                constraints = {
+                    f"{fn.imposed_constraint(effect, attr, pkg, name, value)}."
+                    for attr in ("variant_set", "variant_default_value_from_cli")
+                }
+                possible = set()
+                for _, definition in variants:
+                    vid = setup.variant_ids_by_def_id[id(definition)]
+                    possible.add(f"{fn.pkg_fact(pkg, fn.variant_possible_value(vid, value))}.")
+                facts.update(constraints, possible)
+                if value == spec.variants[name].value:
+                    required.update(constraints, possible)
+                else:
+                    forbidden.update(constraints)
     return facts, required, forbidden
 
 

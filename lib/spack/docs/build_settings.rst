@@ -58,9 +58,10 @@ not contradictory constraints on a single DAG:
        -c concretizer:concretization_cache:enable:false solve --timers --show solutions \
        'm4@1.4.20+sigsegv' 'm4@1.4.20~sigsegv' 'm4@1.4.20+sigsegv'
 
-An editable root has one Boolean variant and optionally a single standard
-version constraint, e.g. ``pkg@1.2+flag`` or ``pkg@=1.2~flag``. Only the
-Boolean can change; the version constraint keeps its usual Spack meaning.
+An editable root has one or two Boolean variants and optionally a single
+standard version constraint, e.g. ``pkg@1.2+flag`` or ``pkg@=1.2~a+b``.
+Either or both values can change. The variant names and version constraint
+must stay fixed; the version constraint keeps its usual Spack meaning.
 Unchanged requests without a cache hit use a fresh control rather than count
 as edits. The solver still runs Spack's
 input generation, optimization, diagnostics and reconstruction. It checks the
