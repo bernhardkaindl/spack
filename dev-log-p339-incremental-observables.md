@@ -121,3 +121,37 @@ unconditional `one_of: ["+shared+static", "@:"]` instead.
 This justifies a **separate** success-only QA block, not a change to
 the full-answer oracle. Check that the signed block reproduces these
 decisions without enumerating every MPI version.
+
+## 2026-12-31 - first signed-block probe
+
+After `e5653fe6878c`, tried a separate QA block on the stock control,
+call 0 `opt`, call 1 `optN`, no re-grounding. For the first proved
+model require a shown `virtual_node` marker, a ground `virtual` fact
+and agreement from the repository. Exclude only `version` and
+`node_version_satisfies` of that exact node ID from **both** polarities
+of the block. Retain every marker and the full model. Cap at two proved
+answers; require exhaustion for acceptance.
+
+* The four unique cases in the replay table exhausted with one witness
+  each. The ordered shown symbols on that witness matched stock even
+  before filtering; this is not required of different virtual versions.
+  Block lengths in table order (skipping ties): 1,322, 933, 1,330,
+  1,326. First-proved callback to proof return: 2.4, 3.3, 2.5, 3.9 ms
+  respectively. These times exclude finding the optimum.
+* Each p336 case stopped at two models. The two `shared`/`static`
+  assignments differed in **eight** retained atoms, at identical stock
+  costs. On `+debug` even the **first** proved witness differed from
+  stock; on `~fortran` it agreed. Do not accept on first agreement.
+* New real provider tie: `mpileaks~debug`, `mpich`, `mpich2`, removing
+  MPI provider preferences (`packages:all:providers:mpi::` = `[]`).
+  Both real providers were present either way. Two witnesses differed
+  in **14** retained atoms: eight `depends_on`, four `virtual_on_edge`,
+  two `virtual_on_incoming_edges`. The first agreed with stock. Declined.
+* With normal preferences, `mpi`, `mpich`, `mpich2` succeeded, mapping
+  `mpi` to mpich, but both nodes provide MPI. Declined this virtual root
+  **before** the extra search. Do not infer root identity from the
+  unordered shown set when iteration order can decide it.
+
+This was a private mock probe of the proposed rule. Check isolated
+negative controls, error handling and the unchanged strict oracle
+before considering a single builtin control.
