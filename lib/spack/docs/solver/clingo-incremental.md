@@ -186,7 +186,7 @@ a refusal is not an error model and must not trigger stock diagnosis.
 
 After the refusal, a private level-1 zlib round trip of the exact bytes
 produced 26,549 bytes and restored the original byte for byte. Nothing
-compressed went on the wire. The conflict's size is unknown.
+compressed went on the wire. P342 did not reach the conflict.
 
 ### Single-packet reply format (p343, Linux QA only)
 
@@ -229,7 +229,34 @@ diagnosis used 16,189 wire bytes. A longer flag produced a **277,683-byte**
 diagnosis, correctly refused even with the opt-in. Both workers were
 reaped and restoration grounded anew. These deliberately repetitive
 inputs test transport and discard, not representative compression or
-speed. No builtin retry: the P342 conflict still needs separate review.
+speed. P343 covered mock packages only.
+
+### Builtin diagnosis exceeds the decoded limit (p344, Linux QA only)
+
+In the [one builtin attempt](../../../../dev-log-p344-incremental-builtin-packet.md),
+`WorkerSession(builtin=True, compress_replies=True)` delivered A on call
+0: **225,257 decoded bytes in 26,561 wire bytes**. B changed eight guards
+on the same control. Call 1 reached an error model without regrounding.
+The supervisor retired that worker and started fresh stock within B's
+original deadline. Stock diagnosed the conflict locally but **could not
+return the result**. Its 15,176,962-byte JSON exceeded 256 KiB before
+compression. Only a size refusal crossed the socket.
+
+The limiting field was the **sorted model**, not the error text:
+15,172,319 bytes versus 4,193 for the whole outcome. Stock adds true
+hidden diagnostic atoms (243,460 of 244,647 symbols) that are not part
+of the guarded display bound. Even an array of that many empty strings
+would exceed the decoded cap. Better compression cannot fix this.
+
+A cost 19.659 s and B 17.767 s including both attempts and cleanup.
+Both workers were reaped. No restore or independent comparison ran;
+neither parity nor speedup is established. Keep the production `one_of`
+exclusion. Before pairing a smaller fixture, check its complete stock
+diagnosis against **both** limits. A JSON array of `n > 0` strings needs
+at least `3*n + 1` bytes for quotes, commas and brackets. This lower
+bound can reject a candidate, never certify one. Count actual model
+entries, not all grounded candidates; do not omit hidden atoms or
+substitute hashes.
 
 ### Comparing the actual factory paths
 
