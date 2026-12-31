@@ -1193,3 +1193,14 @@ Four focused validation tests passed, then ten live checks including
 wildcards, full OpenPMD DAGs, pinned and partial choices, and P3.57
 controls (one repeat). Ruff, scoped format, mypy 1.20.2, Python 3.8
 grammar, compilation and whitespace passed. Pylance timed out.
+
+## P3.56 - Shared clingo setup
+
+2026-12-31. Integrated `7ed36b076478` after P3.55, including the
+[matched-start measurements](dev-log-p356-clingo-setup.md). Cache
+ordered recipe definitions per clause generator, **not** validation
+results. The change applies to stock, incremental and MaxSAT retries.
+All 36 integration checks passed (11.12 s): definitions, conditional
+values, cache, edits, conflicts, rollback and original-input retries.
+Ruff lint/format, scoped mypy and whitespace passed. The setup-only
+measurement does not establish an end-to-end improvement.

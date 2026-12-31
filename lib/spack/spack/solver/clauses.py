@@ -91,6 +91,7 @@ class SpecClauseGenerator:
         self._pkg_classes: Dict[str, Type[spack.package_base.PackageBase]] = {}
         #: Cache for is_virtual()
         self._virtual_names: Dict[str, bool] = {}
+        self._variant_definitions: vt.VariantDefinitionCache = {}
 
     def record_version_constraint(self, name: str, versions) -> None:
         """Record that `versions` was requested for package `name`."""
@@ -238,7 +239,9 @@ class SpecClauseGenerator:
         """Ensure the values of the variant *can* be valid for the package, and record them as
         possible values of the definitions that accept them. Accounts for int/str/etc., where
         valid values can't be listed in the package."""
-        for variant_def in vt.prevalidate_variant_value(self.pkg_class(name), variant, spec):
+        for variant_def in vt.prevalidate_variant_value(
+            self.pkg_class(name), variant, spec, definition_cache=self._variant_definitions
+        ):
             for value in variant.values:
                 self.record_variant_value(name, variant_def, value)
 

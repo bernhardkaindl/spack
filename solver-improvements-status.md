@@ -204,7 +204,15 @@ correctly used fresh clingo for **every** request. The historical 52.47 to
   changes public API equality and CLI output. Stopped before the edit;
   do not use this QA proof to bypass the production guard.
 
-### Shared driver memory
+### Shared clingo setup and driver memory
+
+[P3.56](dev-log-p356-clingo-setup.md) reuses ordered variant definitions
+within one ASP setup. It reduced HPC100 lookups from 41,926 to 3,510,
+without caching validation decisions. In six matched-start pairs median
+setup CPU fell by 0.240 s (3.99%) at about 1 MiB extra peak RSS. Raw
+and sorted ASP matched for the original, edited and frozen-reuse cases.
+This helps a step common to both clingo backends and MaxSAT retries,
+not native MaxSAT. Independent launches did not establish a total win.
 
 [P3.46](dev-log-p346-clingo-models.md) now keeps the first minimum of
 cost and ordered symbols, including hidden diagnostic atoms, and counts
