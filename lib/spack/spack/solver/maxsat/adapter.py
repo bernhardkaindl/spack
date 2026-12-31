@@ -8,6 +8,7 @@ import contextlib
 import copy
 import itertools
 import json
+import os
 import subprocess
 import time
 from collections import deque
@@ -2684,7 +2685,29 @@ class Metadata:
         historical: Dict[str, List[Spec]] = {}
         for spec in spack.traverse.traverse_nodes(reusable):
             historical.setdefault(spec.name, []).append(spec)
-        return self._mandatory_conflict(historical)
+        conflict = self._mandatory_conflict(historical)
+        if conflict:
+            self._validate_proof_versions()
+        return conflict
+
+    def _validate_proof_versions(self):
+        """Require a version source known to ASP before reporting a root conflict."""
+        from spack.solver.asp import _is_checksummed_version
+
+        checksummed = "SPACK_CONCRETIZER_REQUIRE_CHECKSUM" in os.environ
+        for root in self.roots:
+            if root.versions == spack.version.any_version:
+                continue
+            # ASP admits ad hoc exact versions by default, but not prefixes or ranges.
+            if not checksummed and root.versions.concrete is not None:
+                continue
+            pkg = self.repo.get_pkg_class(root.fullname)
+            versions = pkg.versions.items()
+            if checksummed and pkg.has_code:
+                versions = filter(_is_checksummed_version, versions)
+            if not any(v.satisfies(root.versions) for v, _ in versions):
+                # Reuse, policy or another input might still supply it. Let stock decide.
+                raise Unsupported(f"root version validation: {root}")
 
     def validate_root_variants(self, root):
         """Leave input errors to clingo before a proof or candidate coercion can mask them."""

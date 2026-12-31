@@ -8,6 +8,7 @@ import contextlib
 import functools
 import io
 import json
+import os
 import pathlib
 import runpy
 import subprocess
@@ -2095,6 +2096,56 @@ class BuiltinRecipes(unittest.TestCase):
                 with self.subTest(roots=roots), self.assertRaises(error):
                     solver.solve(list(map(Spec, roots)))
                 self.assertIn("validation", solver.fallback_reason)
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_proof_preserves_version_validation(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("worker")
+        ), patch.object(
+            asp.PyclingoDriver, "_run_clingo", side_effect=AssertionError("search")
+        ), patch.dict(os.environ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+
+            def check(roots, error):
+                with self.subTest(roots=roots):
+                    with self.assertRaises(error) as stock:
+                        reference(roots, duplicates="minimal")
+                    with self.assertRaises(error) as native:
+                        solver.solve(list(map(Spec, roots)))
+                    self.assertEqual(str(native.exception), str(stock.exception))
+                    self.assertIn("version validation", solver.fallback_reason)
+
+            os.environ.pop("SPACK_CONCRETIZER_REQUIRE_CHECKSUM", None)
+            check(["fftw+mpi precision:=quad", "m4@99"], asp.InvalidVersionError)
+            os.environ["SPACK_CONCRETIZER_REQUIRE_CHECKSUM"] = ""
+            check(["hdf5~mpi", "netcdf-c+mpi", "m4@=99"], asp.UnsatisfiableSpecError)
+            check(["cmake@master", "fftw+mpi precision:=quad"], asp.InvalidVersionError)
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_proof_with_available_versions(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(
+            asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+        ), patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("search")
+        ), patch.dict(os.environ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            os.environ.pop("SPACK_CONCRETIZER_REQUIRE_CHECKSUM", None)
+            with self.assertRaisesRegex(
+                asp.UnsatisfiableSpecError, "conflicting values for 'hdf5'"
+            ):
+                solver.solve([Spec("hdf5~mpi"), Spec("netcdf-c+mpi"), Spec("m4@=99")])
+            os.environ["SPACK_CONCRETIZER_REQUIRE_CHECKSUM"] = ""
+            for root in ("m4@1.4", "m4@=1.4.20"):
+                with self.subTest(root=root), self.assertRaisesRegex(
+                    asp.UnsatisfiableSpecError, "Quad precision is not supported in MPI"
+                ):
+                    solver.solve([Spec("fftw+mpi precision:=quad"), Spec(root)])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_invalid_variants_before_search(self):

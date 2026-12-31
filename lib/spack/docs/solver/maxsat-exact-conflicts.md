@@ -39,6 +39,23 @@ See the [P3.46 controls](../../../../dev-log-maxsat.md#p346---exact-set-conflict
 and [live tests](../../../../share/spack/qa/pubgrub/check_live.py).
 This is not evidence of a faster native UNSAT search.
 
+### Explicit root versions
+
+Before reporting a mandatory conflict, check the explicit version constraints
+on **all** roots, including those outside the proof. For example, given
+`fftw+mpi precision:=quad` and `m4@99`, stock rejects the unavailable M4
+prefix before solving. In contrast, stock accepts `m4@=99` as an ad hoc
+exact version by default.
+
+For a prefix, range or list, require a declared version satisfying the
+Spack constraint. When `SPACK_CONCRETIZER_REQUIRE_CHECKSUM` is present,
+also require this for exact versions and apply [ASP's checksum
+filter](../../spack/solver/asp.py) to packages with code. A missing match
+is **not** proof of invalid input: reuse, package configuration or another
+input can supply versions. Retry stock on the original inputs before
+worker startup. This [eligibility check](../../../../dev-log-p371-validation.md)
+does not change search or relax the exact release rules below.
+
 ## Local recipe conflicts
 
 `fftw+mpi precision:=quad` presents a different contradiction. The exact
@@ -53,8 +70,8 @@ Like clingo's `conflict_internal` rule, this proof requires a **build**:
 an installed or external FFTW need not obey today's directive. Apply
 the scope and input checks above. Require a buildable, untargeted package,
 plain literals, a message and two variant predicates without dependency
-edges. Keep the requests unversioned except for the [single release
-case](#one-exact-release). Never infer `+mpi` from a default.
+edges. Keep the requests establishing the conflict unversioned except for
+the [single release case](#one-exact-release). Never infer `+mpi` from a default.
 
 ### Two sources for the same build
 
