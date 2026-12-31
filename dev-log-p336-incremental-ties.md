@@ -18,3 +18,27 @@ variant assignment. No new evidence yet.
   solve to check for ties. Prefer a reproducible QA witness over an
   unsound generalization. Use only small, low-priority, offline 5.5.0
   LEGACY tests and private worktree state.
+
+## 2026-12-31 - two verified ties at `d82b118bd5cc`
+
+* Confirmed `bin/spack -m python`, 5.5.0 LEGACY `clingo.Control`, stock
+  `opt`, `usc,oll`, disabled bootstrap and isolated store/config. Local
+  cached wheels provide pytest and mypy read-only. On a tiny test with
+  `optN`, only the last two of three callbacks were proven optimal.
+* Used both unmodified factories with answer caching and installed-spec
+  reuse off. Afterward, on a separate QA control, enumerated the exact
+  captured stock ASP and rule files with `optN`, checking exhaustion,
+  `optimality_proven`, all 37 costs and successful reconstruction of both
+  DAGs. No timing claim or production enumeration.
+* Mock `zlib+optimize` / `zlib~optimize` / restore, with
+  `packages:zlib:conflict: ['+pic+shared']`: both inputs have two optimal
+  maps. Either pic or shared must turn off, with the same penalty. Both
+  factories chose `~pic+shared` at each step.
+* Added the existing mock `mvdefaults@0.9` as a second root instead of
+  the zlib conflict, with `packages:mvdefaults:variants: foo=a,b`. Its
+  recipe forbids exactly `foo:=a,b` at 0.9. `foo=a` and `foo=b` had equal
+  optimal vectors and different hashes. Both factories chose `foo=b`.
+* All six complete outcomes matched, stock calls 0/0/0, selected 0/1/2.
+  Both edits were independent of the tied decision. Next, couple the
+  edited flag to a competing choice and check whether the choice on
+  restoration depends on history. Agreement so far is not a proof.
