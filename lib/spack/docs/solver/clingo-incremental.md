@@ -132,9 +132,18 @@ paired timings, version invalidation and versioned conflict checks.
 
 ### 5.5.0 factory results
 
-Tested at `8c7752ccc5e0` with `spack-packages` `9bf2c8fb3753`, GCC 13.3.0
-and an isolated empty store. Use the same two commands above, replacing
-the m4 arguments with:
+**Historical p332 results. The 100-root speedup no longer applies with
+the p336 tie guard.** On the same recipe revision both `hdf5+mpi` and
+`hdf5~mpi` take `fresh` before grounding. Five emitted multi-member
+`one_of` groups (cairo, fujitsu-mpi, intel-oneapi-mkl, libxsmm and openmpi)
+each prevent a guarded session, regardless of the eventual DAG. The
+[p337 preflight](../../../../dev-log-p337-incremental-scale.md) compared
+both factories' full inputs and stopped before solving.
+
+The measurements below used `8c7752ccc5e0` with `spack-packages`
+`9bf2c8fb3753`, GCC 13.3.0 and an isolated empty store. To reproduce
+that historical stream at that revision, use the same two commands
+above, replacing the m4 arguments with:
 
 ```bash
 --hpc 100 --edit 'hdf5~mpi' --edit 'hdf5+mpi' --edit 'hdf5~mpi'

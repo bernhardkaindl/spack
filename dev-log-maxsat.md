@@ -229,6 +229,9 @@ clingo / MaxSAT, not a speedup estimate:
 
 ## P3.34 - Three solver choices in the same checkout
 
+The 100-root incremental timings below predate the tie guard. See
+[P3.37](dev-log-p337-incremental-scale.md) for current eligibility.
+
 Integrated `solver/p332-incremental` through `b350fd16a5f0`. Clingo
 is still the default. The [separate chat's log](dev-log-p332-incremental.md)
 records the 5.5.0 LEGACY HPC100 A/B/A/B/A experiment: 208.600 s vs
@@ -526,3 +529,13 @@ store containing a non-external GCC 15.2.0 linked to the host glibc made
 stock select `qcnxttz` for `zlib-ng` (`pssepq6`). Native silently chose
 the configured GCC 14.2.0 `3ps6rc5` (`mqegxjy`). No compiler was built
 or installed on the host. This remains a parity failure.
+
+## P3.37 - Incremental clingo scale preflight
+
+Integrated [the 5.5.0 preflight](dev-log-p337-incremental-scale.md)
+through `8920f7113ae3`. Both 100-root MPI inputs produced the same
+ordered requests, ASP and rules as stock. Five multi-member `one_of`
+groups each forced a fresh control. The preflight stopped before loading
+and grounding: **no new solve or timing**, and the historical speedup
+does not describe the guarded backend. Keep the guard while a separate
+QA investigation checks whether observable optima can be proven unique.
