@@ -46,6 +46,12 @@ worker process it took **16.338 s**, 4.190 s longer than the stock hit.
 This is a diagnostic experiment, not a cache implementation or a lower
 bound. See the [cache decision](lib/spack/docs/solver/maxsat-cache.md).
 
+[Giving the solver 48 previously discovered variant choices](dev-log-p354-final-epoch.md)
+removed 13 restarts in a separate experiment (26.486 to 16.371 s).
+It still needed 34 frames, not the original last epoch's 21. The
+answer matched but the search changed. This used knowledge of a
+completed solve, not a production cache or a new stock comparison.
+
 ## Fresh MaxSAT vs stock, answer cache off
 
 [P3.42](dev-log-p342-maxsat-perf.md) at `4b06b02c8c30`,

@@ -1,6 +1,6 @@
 # MaxSAT repeat solves and cache correctness
 
-## Decision after P3.49
+## Decision after P3.54
 
 Do not serve a native answer from a hash of root strings, from a previous
 deployment, or from the ASP cache. Keep native answers request-local until
@@ -25,6 +25,24 @@ matched. With no search it still took 16.338 s, including 7.921 s of
 metadata expansion. The control knows the future replies and says
 nothing about safe cache keys. **Do not ship a worker-only replay cache.**
 Investigate repeated expansion and pricing as well as worker cost.
+
+## Why a list of previously demanded variants is not enough
+
+The [P3.54 experiment](../../../../dev-log-p354-final-epoch.md) injected
+48 previously discovered variant choices into an otherwise fresh HPC100
+request. This avoided all 13 restarts, but required 34 worker exchanges.
+The ordinary last epoch needed just 21: it inherited 401 domains and
+510 rule entries and could expand known rules immediately. No request
+frame matched. Two cycle cuts were numbered differently even though
+the typed result, reuse, cost and package choices ultimately agreed.
+
+An axes-only run took 16.371 s vs 26.486 s unseeded. The latter had
+9.366 s left at the last restart, **after** 17.120 s of work. Neither
+measurement is a cache hit. Supplying demands from an earlier solve
+can change candidate ordering, prices and ties. Never combine such a
+seed with recorded worker replies or treat the final epoch as an
+independent solve. Reduce restarts by collecting actual demands from
+the current solve before considering cross-request reuse.
 
 ## What must be identified
 

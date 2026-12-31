@@ -1101,3 +1101,15 @@ including MaxSAT retries, hidden-only ties and guarded edits. Fact
 classification must be redone after grounding. Saving less than 1% of
 request CPU with no observed search speedup does not justify adding a
 binding-specific path. Integrate the evidence only.
+
+## P3.54 - Last epoch versus preloading variant choices
+
+2026-12-31. Reviewed [the private controls](dev-log-p354-final-epoch.md)
+at `b8bf5f779a2e`. On warm HPC100, 48 choices from the completed
+reference removed 13 restarts (26.486 vs 16.371 s to `result.specs`).
+The graph, 1,876 typed variant entries, reuse and final costs agreed.
+The 34 worker messages did not reproduce the last epoch's 21, and two
+cycle witnesses changed numbering. Stopped without running the optional
+continuation. The original solve's 9.366 s remaining on entry to its
+last epoch depended on earlier work, not a usable cache key. No solver
+or cache change. Investigate discovery of simultaneous current demands.
