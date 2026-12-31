@@ -99,6 +99,12 @@ previous entry. With caching off, both binaries actually ran on identical
 ASP and returned identical JSON. The unchanged environment skipped both
 the cache and search. Use the trace to distinguish these cases.
 
+Replaying [one captured HPC100 MPI conflict](dev-log-stock-trace.md#replaying-the-hpc100-mpi-conflict)
+gave native totals of **27.526 s** on 5.5.0, **28.427 s** on `.post93`
+and **28.140 s** on the fixed source build. All reached the same 37
+costs. Fixed 6 reached search sooner, but did not finish sooner. This
+is native replay, **not** time to the printed Spack error.
+
 ### When does the MaxSAT repeat penalty matter?
 
 **How often in real use is unknown.** The benchmarks deliberately ask

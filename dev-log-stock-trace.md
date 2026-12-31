@@ -42,3 +42,48 @@ is not a sandbox, a recreation of Python setup, or a timeout policy.
   on post93, but both had 2 errors, 72 reasons and 30 cause edges.
   The per-version live tests compare all replayed diagnostic symbols
   in order to those seen by the handler. Counts alone are not parity.
+
+## Replaying the HPC100 MPI conflict
+
+On the combined `aeaa4854de88` series, ran the [reference](dev-log-stock-measurements.md)
+100 roots with `hdf5~mpi` against `netcdf-c+mpi` using the real CLI,
+5.5.0, `--trace-dir`, `--dump-inputs` and **answer cache off**. The
+private dump was 71,510,834 bytes. Checked permissions, roots in order,
+32,908,620 bytes of primary ASP, five rule files in load order, all
+609,132 ordered winning symbols, the diagnostic rules and all 1,950
+bytes of ordinary stderr against the reference. No package names from
+the leading roots in the event log. The search reported unfinished
+waits at zero and five callbacks, then finished with eight. The final
+event was `aborted`: the expected Spack exception, **not** a crash.
+
+One `spack python -m spack.solver.replay` process per control and
+binding, all using the **same 5.5.0 capture**. CPython 3.12.3, seed 0,
+private homes, no bootstrap, exclusive measurement lock, nice 15,
+4 GiB address space and 235 s child limit. No Spack callback or graph
+construction in the primary replay. Times in seconds.
+
+| Build | Load | Ground | Native solve | Native total | Models | Diagnostic symbols |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5.5.0 | 1.567 | 8.884 | 10.591 | 27.526 | 8 | 101,615 |
+| 6.0.0.post93 | 1.024 | 8.032 | 12.762 | 28.427 | 10 | 666,101 |
+| [Fixed source](dev-log-stock-fixed6.md) | 0.972 | 7.632 | 12.803 | 28.140 | 10 | 666,101 |
+
+Load and ground are differences between replay's elapsed phase markers.
+Solve and total are clingo's own `summary.times` fields; they have
+different boundaries and **do not add** to the other columns. Native
+total excludes the separately replayed diagnosis. The fixed build
+reached the solve call sooner, but its native total was 2.2% longer
+than 5.5 in this single observation. No full-command speedup follows.
+
+Each primary was SAT, exhausted, uninterrupted, with one reported
+optimum and the same 37 costs including the 1,000 error penalty. The
+first QA check stopped **after** each V6 primary completed: it also
+required `lower == costs`. The V6 lower-bound statistic was zero at
+indices 15, 30, 32 and 33 where costs were 1, 4, 1 and 4. The [clasp
+statistics implementation](https://github.com/potassco/clasp/blob/6563e046f52319db57576aab4f57e00f85bf9bfd/src/clasp_facade.cpp#L673)
+exposes per-level bounds separately from [optimum status](https://github.com/potassco/clasp/blob/6563e046f52319db57576aab4f57e00f85bf9bfd/clasp/clasp_facade.h#L251).
+Verified the saved results against the V6 live reference and the 5.5
+costs, then ran the two outstanding diagnostic replays. No primary
+reruns or discarded timings. The different symbol counts warrant
+checking **which** terms reach the handler, not equating counts with
+different errors.

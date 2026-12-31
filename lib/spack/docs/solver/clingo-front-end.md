@@ -30,6 +30,14 @@ lookup. Disable answer caching on both sides of a binary comparison and
 verify a `clingo.start` event for each. A fresh process is necessary for
 changing bindings but is not sufficient to force a search.
 
+For [cross-version native replay](../../../../dev-log-stock-trace.md#replaying-the-hpc100-mpi-conflict),
+compare completion, interruption, reported optima and the actual cost
+vector. Keep `summary.lower` as evidence, not an equality test for the
+winner. V6 can report weaker per-level bounds after an exhausted optimum.
+The number of callbacks can also change across versions. Neither equal
+costs nor a shorter time to enter search proves that Spack produced the
+same graph or that the user waited less.
+
 ## Invariants
 
 The inputs to clingo, their order and the optimization policy are unchanged.
