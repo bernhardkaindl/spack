@@ -1254,3 +1254,13 @@ No change to worker inputs or solver selection.
   trace tests passed; the two new live tests passed again after formatting.
   Ruff initially reported two long lines. Lint, scoped format, mypy,
   Python 3.8 grammar, compilation and whitespace passed after formatting.
+
+## P3.60 - Shipped settings after the restart and clingo setup changes
+
+2026-12-31. Integrated `23fd19ed8a63` and updated the [rolling
+comparison](solver-improvements-status.md) and [cache decision](lib/spack/docs/solver/maxsat-cache.md).
+All [12 fresh-process results](dev-log-p360-shipped.md) matched the
+appropriate graph and inventory. On HPC100, stock took 44.163 / 11.859 s
+cold / repeat vs MaxSAT 26.602 / 19.427 s and incremental 43.425 /
+11.988 s. The penalty on repeat still exceeds worker optimization and
+encoding combined. No incremental control reuse, no solver change.

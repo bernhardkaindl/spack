@@ -1,11 +1,12 @@
 # Spack solver improvements: decision and measurements
 
 **2026-12-31 | Keep `clingo` as the default.** With the shipped settings
-MaxSAT saved 16.4 seconds on the first HPC100 solve but **lost 13.1 seconds
-on repeat**. It matched the graph both times. Early contradiction proofs
-help, but paying for both solvers on a late failure hurts. The current
-incremental factory grounded every measured builtin edit afresh. Neither
-alternative passes the default-switch gates.
+MaxSAT saved 17.6 seconds on the first HPC100 solve but **lost 7.6 seconds
+on repeat**. Both graphs matched. It beat stock on both M4 requests.
+Early contradiction proofs help, but paying for both solvers on a late
+failure hurts. No measured builtin edit reused an incremental control
+under the current tie guard. Neither alternative passes the default-switch
+gates.
 
 This is the rolling summary. Replace comparisons when their code, inputs
 or eligibility change; retain individual samples and failed checks in the
@@ -16,8 +17,8 @@ timing boundaries or add speedups across workloads.
 
 ## Shipped settings: time to the answer
 
-[P3.49 observations](dev-log-p349-repeat-control.md), `ce88a6cea211`,
-after recipe-default reuse but before the epoch-local MPI change.
+[P3.60 observations](dev-log-p360-shipped.md), `3a732b51b9ad`,
+after the Boolean repairs, OpenPMD guard and clingo setup changes.
 One cold request and one identical repeat per factory, separate processes,
 empty install store, configured compilers, `reuse: true`, answer cache
 enabled. Wall starts before Python and ends at the concrete specs. It
@@ -26,23 +27,29 @@ backend warmed only its own caches. These are not CLI or install times.
 
 | Workload | Stock (s) | MaxSAT (s) | Ratio | Incremental (s) | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| M4 cold | 20.684 | 8.778 | 2.36x | 19.403 | 1.07x |
-| M4 repeat | 5.458 | 2.131 | 2.56x | 5.196 | 1.05x |
-| HPC100 cold | 46.240 | 29.802 | 1.55x | 44.589 | 1.04x |
-| HPC100 repeat | 12.149 | 25.220 | **0.48x** | 11.189 | 1.09x |
+| M4 cold | 19.610 | 8.805 | 2.23x | 20.944 | 0.94x |
+| M4 repeat | 5.622 | 2.273 | 2.47x | 5.866 | 0.96x |
+| HPC100 cold | 44.163 | 26.602 | 1.66x | 43.425 | 1.02x |
+| HPC100 repeat | 11.859 | 19.427 | **0.61x** | 11.988 | 0.99x |
 
 All six answers per workload matched, including ordered hashes, typed
-variants, edges and full node dictionaries. Stock and incremental both
+variants, edges, flags and full node dictionaries. All 12 selectors
+offered the same seven externals and no installed artifacts. The two
+clingo paths matched every callback and winning answer. Both
 missed then hit **separate** answer caches. Both incremental misses used
 ordinary clingo because of `one_of`. Neither hit reused a grounded control.
-MaxSAT ran a new worker every time: 5 rounds on M4, 53 rounds and 13
-restarts on HPC100. The HPC100 repeat regression (+107.6%) is a blocker,
-not cancelled by a cold win. The small differences between clingo
-backends do not measure a gain from incremental grounding.
+MaxSAT ran a new worker every time: 5 rounds on M4, 48 rounds and 12
+restarts on HPC100. The HPC100 repeat regression (+63.8%) is a blocker,
+not cancelled by a cold win. The small differences between the clingo
+paths do not measure a gain from incremental grounding.
 
-A private control replayed all 53 recorded replies only after matching
+The repeat gap was 13.072 s in [P3.49](dev-log-p349-repeat-control.md)
+vs 7.568 s here. One sample per cell on a shared host cannot attribute
+the change to a particular optimization. In P3.60, worker encoding and
+optimization still accounted for only 5.291 s on repeat. An earlier
+P3.49 control replayed all 53 recorded replies only after matching
 the exact ordered worker requests and restart boundaries. Even with no
-worker process it took **16.338 s**, 4.190 s longer than the stock hit.
+worker process it took **16.338 s**, 4.190 s longer than that stock hit.
 This is a diagnostic experiment, not a cache implementation or a lower
 bound. See the [cache decision](lib/spack/docs/solver/maxsat-cache.md).
 

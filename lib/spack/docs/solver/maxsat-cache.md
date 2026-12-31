@@ -1,6 +1,6 @@
 # MaxSAT repeat solves and cache correctness
 
-## Decision after P3.54
+## Decision after P3.60
 
 Do not serve a native answer from a hash of root strings, from a previous
 deployment, or from the ASP cache. Keep native answers request-local until
@@ -25,6 +25,15 @@ matched. With no search it still took 16.338 s, including 7.921 s of
 metadata expansion. The control knows the future replies and says
 nothing about safe cache keys. **Do not ship a worker-only replay cache.**
 Investigate repeated expansion and pricing as well as worker cost.
+
+After reducing restarts from 13 to 12 and frames from 53 to 48, the
+[P3.60 shipped repeat](../../../../dev-log-p360-shipped.md) still took
+19.427 s vs 11.859 s stock. The gap (7.568 s) exceeded the worker's
+encode and optimize time (5.291 s). Expansion took another 5.756 s.
+This was a real second request in a new process with the same configured
+externals, **no** installed artifacts and no native answer-cache access.
+The stock and incremental hits reconstructed from separate cached answers.
+Neither reused a live control. Keep measuring cold and repeat separately.
 
 ## Why a list of previously demanded variants is not enough
 
