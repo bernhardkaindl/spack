@@ -78,6 +78,20 @@ ground. The comparison includes the chosen `hash` attributes, not just DAG
 hashes that could also be obtained by rebuilding. It visits dependencies of
 reused nodes even when clingo assigns them no separate node ID.
 
+### Two-Boolean root check (p335)
+
+Use both factory commands above with this input instead:
+
+```bash
+'zlib@1.3.1+shared+pic' --edit 'zlib@1.3.1~pic~shared'
+```
+
+The driver restores the initial input. Both values flipped and returned
+at 1.3.1, and the selected control grounded once (calls 0/1/2). All three
+outcomes matched stock. The [p335 log](../../../../dev-log-p335-incremental-multi.md)
+also covers all four combinations on mocks, guard values in native models,
+an exact conflict comparison and the 80-fact boundary.
+
 ### Versioned root check (p334)
 
 Use both factory commands above with these roots and edits instead:

@@ -93,3 +93,31 @@ reuse. The driver restores the first request after the last edit:
   Compared all three results to stock. Opposing `zlib@1.2.11+shared+pic`
   and `zlib@1.2.11~shared~pic` also matched stock in two ordinary
   `when_possible` rounds without a retained control.
+
+## 2026-12-31 - one real zlib A/B/A at `ba12d37bbf4b`
+
+Used the [two-flag example](lib/spack/docs/solver/clingo-incremental.md#two-boolean-root-check-p335)
+once with real recipes (`spack-packages` `9bf2c8fb3753`), GCC 13.3.0,
+empty isolated store and 5.5.0 LEGACY `clingo.Control`. One stock process
+then one selected process, `nice -n 19`, no answer cache, installed-spec
+reuse, fallback or retry. Seconds below are **stock / selected**; stock
+grounded at call 0 each time.
+
+| zlib 1.3.1 | Selected route / call | Ground | Search | Wall |
+| --- | --- | --- | --- | --- |
+| `+pic+shared` | initial / 0 | 5.005 / 4.289 | 4.083 / 3.934 | 13.396 / 12.460 |
+| `~pic~shared` | reuse / 1 | 4.540 / none | 4.005 / 0.360 | 11.235 / 2.472 |
+| `+pic+shared` | reuse / 2 | 4.416 / none | 4.143 / 0.421 | 10.949 / 2.348 |
+
+* Strict equality of all three complete outcomes, including 37 costs,
+  criteria, all hashes, 6 nodes, 11 edges and 24 variant entries per
+  request. Both Booleans changed true / false / true. `optimize` stayed
+  true and `build_system` stayed `makefile`. Two distinct root hashes;
+  the first and restored outcomes were identical.
+* Selected edits spent 1.651 / 1.482 s on setup, 0.105 / 0.102 s on the
+  program check and 0.158 / 0.129 s assigning guards. Sum of request
+  walls: 35.580 / 17.280 s. One correlated sequence on a busy host, not
+  a general speedup or a reason to change the default.
+* Ready for opt-in evaluation within the tested bounds. The sample does
+  not guarantee identical choices among tied optima or cover arbitrary
+  edits, long-lived sessions, other bindings or cross-process state.
