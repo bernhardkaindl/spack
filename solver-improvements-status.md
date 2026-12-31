@@ -93,6 +93,13 @@ sent no frame. Sharing MPI matches within each domain epoch saved
 MPI edges fell from 0.615 to 0.429 s. All 53 frames and ordered choices
 matched. This is not a new stock comparison or a repeat-answer cache.
 
+[Caching direct guard tests](dev-log-p352-replay-cpu.md) avoided another
+33,920 checks. Median CPU for cached-rule expansion fell from 2.287 to
+2.073 s, again with the same frames and selections. Neither pair showed
+fewer restarts and only one showed a shorter end-to-end wait. The
+standalone `hdf5~mpi openpmd-api` comparison **failed** on both revisions;
+matching the earlier native result does not resolve the stock mismatch.
+
 ### Additional controls
 
 [P3.40 samples](dev-log-maxsat.md#p340---large-factory-replay), `b33a33da41f5`:

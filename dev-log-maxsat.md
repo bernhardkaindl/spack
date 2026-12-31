@@ -1073,3 +1073,22 @@ in 1.176 s after adding the shared-variant-name control. Version-pinned
 `fftw@3.3.10+mpi` with the quad root still exercises actual restricted
 search and intact retry. Ruff, scoped formatting, Python 3.8 grammar,
 compilation, targeted mypy and whitespace passed. Pylance timed out.
+
+## P3.52 - Rechecking a direct dependency guard
+
+2026-12-31. Integrated [the replay measurements and guard cache](dev-log-p352-replay-cpu.md)
+from `705dd9cb7db5` on top of `17ccac98ed4f`. A fresh recipe candidate
+can answer the same local guard more than once. Cache individual answers,
+not the edge's filtered set. Discard them with the child domain. Keep
+rechecking historical, proxy and transitive cases. In two HPC100 pairs
+median cached-rule expansion CPU fell from 2.287 to 2.073 s; all 53
+frames and ordered choices matched, but wall time did not consistently
+improve.
+
+Nine merged live checks passed in 136.632 s, including widened HDF5
+and MPI domains, a NetCDF guard, target refinement, actual generic vs
+microarchitecture reuse, split conflicts and a real retry. Ruff, scoped
+formatting, mypy 1.20.2, Python 3.8 syntax, compilation and whitespace
+passed. The separate OpenPMD hash mismatch on both base and candidate
+is **not** a passing stock comparison. Investigate the factory and
+standalone routes separately.
