@@ -54,3 +54,68 @@ This justifies a pre-solve output cap on this fixed, single-ground
 program. Python cannot preempt native grounding, conversion to lists
 or `add_clause`. Also require cooperative deadlines and external
 process limits. Still to test discard and independent stock parity.
+
+## 2026-12-31 - guarded first, independent oracle second
+
+Added a [QA session](share/spack/qa/check_clingo_guarded.py). Reused
+the [earlier proof loop](share/spack/qa/check_clingo_optima.py), input
+and virtual-root checks, guarded partition and assignment. Extracted
+the proven-model callback so the guarded probe can check time **before**
+either list allocation and **after** native clause insertion. The
+strict oracle still blocks the full signed display plus hidden
+diagnostic inputs. The narrower probe retains the full witness.
+
+* One to four abstract roots, at most three calls. Create a fresh
+  stock factory for input generation each time. Require the production
+  preflight to decline a multi-member `one_of`; reject an attempted
+  production ground. Compare exact fixed program, rules and editable
+  domain, require different requested facts, reassign every external.
+  Do not call P339 `from_stock` on a guarded request.
+* One native `optN` solve per request, enumeration assumptions enabled,
+  projection off, limit two. Accept one proved success only after
+  exhaustion, guard truth, expected call, costs and deadlines pass.
+  The stock callback stages data in a **local** list; it cannot start
+  diagnosis, make an `Answer` or leave the driver with a result until
+  the proof context exits normally. No answer cache or installed-spec
+  reuse. Check out and clear the only retained state before every shot;
+  an exception leaves a permanently closed stream. Break the
+  driver/proof reference cycle even on cancellation.
+* Input and guarded text each capped at 24 MiB, ground output at
+  **160,000** atoms before solving. Check again before fetching the
+  displayed model and its complement. At most 35 s per guarded request,
+  15 s per solve and **2 s including the block** (symbols, filtering,
+  guard reads, callback, clause construction and native insertion).
+  Recheck while forming the signed clause every 1,024 symbols. These
+  are cooperative **acceptance** deadlines. They veto a late return;
+  native work cannot be forcibly preempted by the callback.
+* The comparison requires independent stock call 0 per input, matching
+  full ASP and rules key, status, all costs and criteria, input order,
+  returned root dictionaries, every node's variants, compiler flag
+  values and propagation, hashes, selected hashes and typed edges
+  including virtuals. Preserve raw models; only the proven shot's
+  exact P339 exclusions may differ. Never normalize real variants or
+  providers.
+
+`bin/spack -m python -m unittest discover -v -s share/spack/qa -p
+'check_clingo_[go]*.py'` under a 100 s process timeout: **13 passed**
+in 7.747 s, and **13 passed** in 7.982 s after adding the guarded-text
+cap and cycle cleanup. Expected earlier zlib and mpileaks diagnostic
+tests still printed conflicts. Ruff lint, format check, Python 3.8
+grammar and whitespace checks passed. Editor syntax check timed out.
+
+* Guarded A/B/A first, stock A/B/A afterwards: `mpi@2:`,
+  `mpileaks~debug` / `+debug` / `~debug`, `mpich cflags="-g -O1"`.
+  Same debug `one_of` as above. **3/3 matched**. The virtual and real
+  provider roots mapped to the same hash either side of the edited
+  root. Verified the build+link MPI edge, ordered flags, assignments
+  and restoration. Flipping a flag's propagation bit failed comparison.
+* The P336 unconditional tie declined initially; its conditional tie
+  and a conflicting `~debug` requirement declined on reuse. Also
+  tested native interrupt **after** the proved callback, injected
+  expired block/solve deadlines and a wrong guard bit. Sentinels
+  rejected any attempted cache fetch/store, diagnosis or reconstruction
+  on these shots. All discarded the control and refused further edits.
+* Unchanged requests and a version change declined. Reducing the
+  display cap to 32 stopped before native solve. The conditional
+  `#show` control was refused. Next: check a real timeout and at most
+  one small builtin pair. No production or large workload changes.
