@@ -733,3 +733,16 @@ Both MaxSAT attempts first failed in restricted domains and retried
 clingo, so this is **not a native comparison or speedup**. The stock
 search reported 1,627 choices and 45 conflicts in each run. This single
 root does not replace a large search-intensive UNSAT benchmark.
+
+### JupyterLab partial-round fallback
+
+One fresh-process pair on the previously divergent 101-root conflict,
+`unify: when_possible`, minimal duplicates, reuse and answer cache off:
+stock took 67.975 s process wall and the MaxSAT factory took 69.172 s.
+The MaxSAT factory explicitly retried clingo for the ambiguous
+Axom/Umpire/Chai variant choice. Both returned two rounds covering
+100 and 1 input, with identical ordered coverage, complete graphs,
+eligible inventory and reuse decisions (117 hashes reused in round 2).
+The strict gate correctly marked this **not a native comparison**.
+One pair is not a performance estimate; native tie handling remains
+an integration blocker for this workload.
