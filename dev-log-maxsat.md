@@ -573,3 +573,15 @@ lock byte-identical. An explicitly empty source exclusion superseded
 the global filter, and excluding the artifact restored `+sigsegv`
 without changing the source environment. Ruff, scoped formatting,
 compilation and whitespace passed. No production change needed.
+
+### Compiler identity also includes the installation
+
+Both orders of the new equal-variant, different-prefix GCC test failed
+on `01fbc786e7b1`: each returned a native answer instead of identifying
+the ambiguity. Compare hashes, not only variant maps, when finding peers
+for the same-version guard. Preserve the active clients' constraints and
+priority comparisons. Three combined checks passed in 102.915 s.
+Both prefix orders retry once with the original request for unified and
+partial solves. The mocked retries test routing, not stock solve time.
+Distinct-price cases and disambiguating variant pins remain native.
+Ruff, scoped formatting, targeted mypy and whitespace passed.

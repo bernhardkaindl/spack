@@ -3281,7 +3281,7 @@ def share_compiler_slots(metadata, packages, key, index, requires, duplicates, p
         metadata.origins[key, index, slot] = [f"{rule.origin} via {family}"]
 
 
-def guard_compiler_variant_ties(metadata, packages, selected, variant_prices):
+def guard_compiler_ties(metadata, packages, selected, variant_prices):
     """An equal-cost host compiler need not be the one clingo would select."""
     for key in ("builtin.gcc", CLANG):
         if key not in selected:
@@ -3292,7 +3292,7 @@ def guard_compiler_variant_ties(metadata, packages, selected, variant_prices):
         peers = {
             i
             for i, spec in enumerate(domain)
-            if spec.version == compiler.version and spec.variants != compiler.variants
+            if spec.version == compiler.version and spec.dag_hash() != compiler.dag_hash()
         }
         if not peers:
             continue
@@ -3315,7 +3315,7 @@ def guard_compiler_variant_ties(metadata, packages, selected, variant_prices):
             costs[i] == costs[choice] and policy_cost(domain[i]) == policy_cost(compiler)
             for i in peers
         ):
-            raise Unsupported(f"{key}: ambiguous same-version compiler variants")
+            raise Unsupported(f"{key}: ambiguous same-version compiler installations")
 
 
 def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
@@ -3742,7 +3742,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 if pending:
                     continue
             if recipes and engine != "pubgrub":
-                guard_compiler_variant_ties(metadata, packages, selected, variant_prices)
+                guard_compiler_ties(metadata, packages, selected, variant_prices)
             break
     return {
         "status": "sat",

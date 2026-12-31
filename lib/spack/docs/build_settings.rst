@@ -137,7 +137,7 @@ For fresh unified builds, separate roots can request GCC and Clang when
 the duplicate limits allow both. Two C/C++ clients can also require
 different releases of one family, for example ``m4 %gcc@12`` and
 ``zlib-ng %gcc@14``, if each pin identifies a single installation.
-Ambiguous equal-cost compiler variants use clingo.
+Ambiguous equal-cost compiler installations use clingo.
 With ``compiler_mixing: false`` or a list
 of exceptions, the backend checks compiler identity per language across
 the root unification set. Restricted mixing with installed artifacts,

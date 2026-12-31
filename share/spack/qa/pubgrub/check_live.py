@@ -3322,6 +3322,32 @@ class BuiltinRecipes(unittest.TestCase):
                         fallback.assert_called_once()
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_same_version_compiler_prefixes(self):
+        _, mode, (entry,) = next(self.compiler_variant_cases("builtin.gcc", ("~lto",)))
+        config = spack.config.CONFIG
+        inputs = [Spec("gmake~guile %gcc")]
+        with tempfile.TemporaryDirectory() as prefix, config.override(
+            "concretizer:solver", "maxsat"
+        ), config.override("concretizer:reuse", False), config.override(
+            "concretizer:externals:completion", mode
+        ), config.override("packages:llvm:externals::", []):
+            choices = [entry, dict(entry, prefix=prefix)]
+            for entries in (choices, choices[::-1]):
+                with self.subTest(first=entries[0]["prefix"]), config.override(
+                    "packages:gcc:externals::", entries
+                ), patch.object(asp.Solver, "solve_with_stats") as unified, patch.object(
+                    asp.Solver, "solve_in_rounds", return_value=()
+                ) as partial:
+                    solver = spack.solver.create_solver(context=spack.context.default())
+                    self.assertIs(solver.solve_with_stats(inputs), unified.return_value)
+                    self.assertIn("ambiguous same-version compiler", solver.fallback_reason)
+                    self.assertEqual(list(solver.solve_in_rounds(inputs)), [])
+                    self.assertIn("ambiguous same-version compiler", solver.fallback_reason)
+                    for retry in (unified, partial):
+                        retry.assert_called_once()
+                        self.assertIs(retry.call_args.args[0], inputs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_fortran_compiler_capability(self):
         cache = live.RecipeCache()
         cache.externals.update(live.host_toolchain(cache.context))

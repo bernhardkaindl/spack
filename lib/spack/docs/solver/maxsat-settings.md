@@ -82,10 +82,11 @@ reference behavior; neither those nor adapter tests prove native routing.
    `test_compiler_with_dependencies_is_reused_when_reuse_is_false` and
    `test_concretize_with_reused_compiler_and_no_configured_compilers`.
 3. **Check compiler ties.** Host compilers pay concrete variant
-   penalties, including with `reuse: false`. Equal-cost variants at one
-   release retry with clingo. See `test_native_same_version_compiler_variants`
+   penalties, including with `reuse: false`. Distinct equal-cost hashes at
+   one release retry with clingo. See `test_native_same_version_compiler_variants`
    and `test_native_same_version_compiler_tie_retry` for both orders and
-   completion modes, C
+   completion modes, `test_native_same_version_compiler_prefixes` for
+   identical variants at different prefixes, C
    `test_compiler_selection_when_external_has_variant_penalty` and
    [variant ties](maxsat-verification.md).
 4. **Separate configuration errors from retries.** Each `reuse.from` entry

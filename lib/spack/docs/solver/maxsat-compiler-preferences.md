@@ -42,9 +42,10 @@ eligibility before scoring. Check `test_native_unified_mixed_compilers` and
 `test_gcc_version_and_runtime_selection` in the live driver.
 
 Do not use configuration order to break a tie between distinct compiler
-variants. Intersect same-release alternatives with the active clients'
+hashes, even when only their installation prefixes differ. Intersect
+same-release alternatives with the active clients'
 hard requirements and compare the effective variant and policy charges.
-If distinct variants still tie, retry the original request with clingo.
+If distinct installations still tie, retry the original request with clingo.
 A direct variant pin can disambiguate the choice. See the
 [reordered GCC and LLVM cases](../../../../dev-log-p336-compiler-tie-qa.md).
 
@@ -123,6 +124,7 @@ bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_separate_compiler_versions \
   BuiltinRecipes.test_native_same_version_compiler_variants \
   BuiltinRecipes.test_native_same_version_compiler_tie_retry \
+  BuiltinRecipes.test_native_same_version_compiler_prefixes \
   BuiltinRecipes.test_native_partial_compiler_limits \
   BuiltinRecipes.test_native_compiler_policy_guards \
   BuiltinRecipes.test_native_mixed_compiler_guards
