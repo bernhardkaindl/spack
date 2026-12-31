@@ -78,6 +78,12 @@ timing boundaries or add speedups across workloads.
    **both** directions. The [experimental port](dev-log-p377-timeout-cache.md)
    covers clingo retries and incremental caches too.
 
+**Standalone cache fix:** [fork draft #5](https://github.com/bernhardkaindl/spack/pull/5)
+needs none of the earlier layers. A [single-version regression test](dev-log-fix-timeout-cache.md)
+reproduced the wrong graph with clingo 5.5.0 throughout. It advances a
+test clock rather than relying on a slow solve. The first commit has **4 XFAIL**;
+the fix passed all **35** selected cache tests, including those four.
+
 These are separate review branches on the fork, not upstream defaults.
 The combined selection passed **76 tests on each** of 5.5.0 and corrected
 6, including compiler reuse and replay. The [buffer lifetime candidate](dev-log-stock-buffer-checks.md)
