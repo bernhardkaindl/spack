@@ -4651,6 +4651,58 @@ def test_concretization_cache_roundtrip_result(use_concretization_cache):
     assert result1 == result2
 
 
+def test_concretization_cache_skips_timeout(use_concretization_cache, mutable_config, monkeypatch):
+    """A best-effort timeout returns the incumbent only to the caller that requested it."""
+    native = spack.solver.compat.default_clingo_control()
+    limited = Mock(wraps=native)
+
+    @contextlib.contextmanager
+    def solve(*, on_model, async_):
+        # Stop at a real model and expire the deadline before the first poll.
+        def first(model):
+            on_model(model)
+            return False
+
+        handle = Mock()
+        handle.get.return_value = native.solve(on_model=first)
+        limited.statistics = native.statistics
+        yield handle
+
+    limited.solve = solve
+    monkeypatch.setattr(spack.solver.asp, "default_clingo_control", lambda: limited)
+    monkeypatch.setattr(spack.solver.asp, "time", SimpleNamespace(monotonic=iter([0, 1]).__next__))
+    mutable_config.set("concretizer:timeout", 1)
+    mutable_config.set("concretizer:error_on_timeout", False)
+    solver = spack.solver.asp.Solver(context=spack.context.default())
+    with pytest.warns(UserWarning, match="using the best configuration found so far"):
+        result, _, stats = solver.solve_with_stats([Spec("mpileaks+debug")])
+    assert result.specs[0].satisfies("mpileaks+debug")
+    assert not stats["summary"]["exhausted"]
+    assert not list(use_concretization_cache.glob("*/*"))
+
+
+@pytest.mark.parametrize(
+    "summary", [{"exhausted": 0, "signal": 9}, {"exhausted": 1, "signal": 9}, {}]
+)
+def test_concretization_cache_replaces_old_timeout(use_concretization_cache, summary):
+    """An incomplete entry from an older Spack must not suppress an unrestricted solve."""
+    ctx = spack.context.default()
+    specs = [Spec("mpileaks+debug")]
+    expected = spack.solver.asp.Solver(context=ctx).solve(specs)
+    (entry,) = use_concretization_cache.glob("*/*")
+    with gzip.open(entry, "rb") as f:
+        data = json.load(f)
+    data["statistics"]["summary"] = summary
+    entry.write_bytes(_gzip_json(data))
+
+    retry = spack.solver.asp.Solver(context=ctx)
+    assert retry.solve(specs) == expected
+    assert retry.driver.control is not None
+    repeat = spack.solver.asp.Solver(context=ctx)
+    assert repeat.solve(specs) == expected
+    assert repeat.driver.control is None
+
+
 def test_concretization_cache_reapplies_patches_on_hit(
     mock_packages, use_concretization_cache, monkeypatch
 ):
