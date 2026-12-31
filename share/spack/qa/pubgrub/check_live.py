@@ -2096,6 +2096,78 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertEqual(locked[Spec("libsigsegv")].dag_hash(), kept["libsigsegv"].dag_hash())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_retained_edge_conflict(self):
+        config = spack.config.CONFIG
+        pin, locked = reference(["hdf5+mpi", "netcdf-c+mpi"], duplicates="minimal")
+        before = locked.to_dict()
+        serial = Spec("hdf5~mpi")
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:unify", True
+        ), config.override("concretizer:reuse", False), config.override(
+            "concretizer:duplicates:strategy", "minimal"
+        ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                with patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+                    for roots in ([serial, locked], [locked, serial]):
+                        with self.assertRaises(asp.UnsatisfiableSpecError) as raised:
+                            solver.solve(roots)
+                        message = str(raised.exception)
+                        self.assertIn(
+                            "'hdf5' is already concrete, and does not satisfy '~mpi'", message
+                        )
+                        self.assertIn("'hdf5~mpi' was requested explicitly", message)
+                        self.assertIn(f"retained root '{locked}'", message)
+                        self.assertIn(f"pins 'hdf5+mpi' ({pin})", message)
+                repaired = solver.solve([Spec("hdf5+hl+mpi"), locked])
+                self.assertEqual(repaired.specs, [pin, locked])
+            self.assertEqual(locked.to_dict(), before)
+
+            with patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+                with self.assertRaises(spack.variant.UnknownVariantError):
+                    solver.solve([Spec("hdf5~mpi+unknown"), locked])
+                with self.assertRaisesRegex(spack.variant.InvalidVariantValueError, "neither"):
+                    solver.solve([Spec("hdf5 mpi=neither"), locked])
+
+            # Stop at the normal search boundary; out-of-scope edits must not be proved.
+            with patch.object(
+                encoding, "maxsat_worker", side_effect=live.Unsupported("normal search")
+            ):
+                with patch.object(asp.Solver, "solve_with_stats") as retry:
+                    for edit in ("hdf5+mpi", "hdf5@99~mpi", "hdf5~mpi %gcc", "hdf5~mpi cflags=-g"):
+                        with self.subTest(edit=edit):
+                            result = solver.solve_with_stats([Spec(edit), locked])
+                            self.assertIs(result, retry.return_value)
+                    for flags, virtuals in ((dt.BUILD, ()), (dt.TEST, ()), (dt.LINK, ("mpi",))):
+                        historical = locked.copy()
+                        (edge,) = historical.edges_to_dependencies("hdf5")
+                        edge.depflag, edge.virtuals = flags, virtuals
+                        with self.subTest(flags=flags, virtuals=virtuals):
+                            result = solver.solve_with_stats([serial, historical])
+                            self.assertIs(result, retry.return_value)
+                    # Neither the recipe nor an offered artifact can supply a missing edge.
+                    with patch.object(solver.selector, "reusable_specs", return_value=[locked]):
+                        result = solver.solve_with_stats([serial, locked.copy(deps=False)])
+                        self.assertIs(result, retry.return_value)
+                    splice = {"target": "hdf5", "replacement": f"/{pin.dag_hash()}"}
+                    for key, value in (
+                        ("concretizer:splice:explicit", [splice]),
+                        ("concretizer:splice:automatic", True),
+                        ("concretizer:duplicates:max_dupes:hdf5", 2),
+                        ("packages:hdf5:buildable", False),
+                        ("packages:hdf5:require", ["+mpi"]),
+                    ):
+                        with self.subTest(key=key), config.override(key, value):
+                            trial = spack.solver.create_solver(context=spack.context.default())
+                            result = trial.solve_with_stats([serial, locked])
+                            self.assertIs(result, retry.return_value)
+                with patch.object(asp.Solver, "solve_in_rounds", return_value=()):
+                    self.assertEqual(list(solver.solve_in_rounds([serial, locked])), [])
+                    self.assertEqual(solver.fallback_reason, "normal search")
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_force_environment(self):
         graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
         config = spack.config.CONFIG

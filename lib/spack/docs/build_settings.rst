@@ -125,6 +125,13 @@ pins that concrete spec. Hashes on dependencies still use clingo.
 ``--fresh`` disables ordinary artifact reuse; it does not discard explicit
 pins, existing lockfile entries or configured externals.
 
+For example, a retained ``netcdf-c`` can pin a direct ``hdf5+mpi``
+dependency by hash. Changing the other root to ``hdf5~mpi`` cannot
+satisfy that lock. For a single unambiguous Boolean edit, MaxSAT can
+report the pinned dependency and its parent before starting the worker.
+Restore a compatible request, or use ``--force`` if the retained roots
+should also be reconsidered.
+
 With ``unify: when_possible``, MaxSAT maximizes the number of roots solved
 in each round within its candidate domains. A later round can reuse earlier
 results. If any round needs clingo, Spack retries the original request

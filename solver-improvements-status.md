@@ -96,6 +96,27 @@ Axom/Umpire/Chai variant choice. Both returned the same two rounds.
 This is not a native win. No large search-intensive native UNSAT win is
 established.
 
+## Editing a locked environment from the CLI
+
+[P3.46](dev-log-p346-locked-proof.md), `9f429b8b6a27`: one
+`spack concretize` sequence per backend, shipped settings, empty store,
+wall through exit. The second root stays `netcdf-c+mpi`.
+
+| HDF5 root / action | Stock (s) | MaxSAT (s) | Ratio | What ran |
+| --- | ---: | ---: | ---: | --- |
+| `hdf5+mpi`, no lock | 16.549 | 4.003 | 4.13x | Native worker |
+| Unchanged | 1.342 | 1.580 | - | No solve on either side |
+| `hdf5~mpi`, exit 1 | 16.183 | 2.233 | 7.25x | Locked edge, no worker or retry |
+| `hdf5+hl+mpi`, repaired | 14.975 | 2.599 | 5.76x | Native worker |
+
+Both locks matched down to the bytes, including ordered roots, 54 nodes
+and 374 typed edges. Failure preserved the lock's contents, inode and
+mtime. The native diagnostic kept the stock cause and identified the
+retained parent and pinned child by hash. In [P3.45](dev-log-p345-cli-edits.md)
+the same edit needed a clingo retry. In that earlier sequence the
+incremental setting took 15.566 s vs its paired 15.516 s stock on the
+failure. It used fresh clingo; CLI processes do not share a control.
+
 ## Incremental clingo 5.5.0 vs stock
 
 This workflow retains one solver, edits a Boolean and restores the
@@ -164,5 +185,8 @@ included in timings.
 3. **Keep the scope honest.** See the [MaxSAT settings matrix](lib/spack/docs/solver/maxsat-settings.md),
    [incremental limits](lib/spack/docs/solver/clingo-incremental.md) and
    [rollout gates](lib/spack/docs/design/pubgrub-solver.md#performance-plan-for-the-default-solver).
+   [Clang with implicit GNU Fortran](dev-log-maxsat.md#p348---implicit-gnu-fortran-with-clang)
+   matched the tested fresh graphs. Flang, installed compilers and
+   ambiguous choices still need clingo.
    Prioritize faster, actionable contradictions and reproducible slow
    solves. Do not widen an eligibility guard just to improve a timing.

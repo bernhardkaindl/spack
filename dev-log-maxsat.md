@@ -959,3 +959,22 @@ in 78.699 s, including explicit Fortran, Fortran-only, Flang-eligible
 and partial retry controls. Ruff, scoped formatting, Python 3.8 grammar,
 compilation, targeted mypy and whitespace passed. Pylance timed out.
 These are solve checks, not build, ABI or timing results.
+
+### Retained root integration
+
+Integrated [P3.46's locked-edge check](dev-log-p346-locked-proof.md)
+through `14e1c5a1f6d6`. Reused root prevalidation and the plain-variant
+guard. The evidence is a retained input's direct link/run hash, not a
+recipe edge or a candidate offered for reuse. Ordinary recipe proofs
+still skip locked inputs.
+
+Nine merged live cases passed in 36.234 s. An independent traced CLI
+sequence with answer caching off matched stock on initial solve,
+unchanged repeat, failed edit and repair. Ordered roots and complete
+records matched at each step (54 reachable nodes, 374 typed edges).
+Repeat and failure preserved bytes, inode and nanosecond mtime. Both
+failures exited 1 with the same pinned HDF5 cause. MaxSAT traced setup,
+proof and abort, with no worker or retry. Repair returned to native
+search. These checks are separate from the branch's untraced timings.
+Ruff, scoped formatting, Python 3.8 grammar, compilation, targeted mypy
+and whitespace passed. Pylance timed out.
