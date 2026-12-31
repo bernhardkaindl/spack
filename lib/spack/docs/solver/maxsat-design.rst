@@ -219,6 +219,22 @@ with another root's preferred configuration. Disabling the guard or
 changing the other root can have the same cost. In this case defer to
 clingo before optimizing rather than guess how it will break the tie.
 
+In both unified and partial solves, a preferred root's link or run
+requirement can conflict with an explicit request for another root.
+If the requirement specifies variants and two unpinned Booleans in its
+guard can each disable the edge, the factory retries the original inputs
+with clingo. For example, with serial HDF5, openPMD can keep MPI or keep
+HDF5. Either change can cost the same even if it imposes different
+variants on ADIOS2. This is a conservative check before optimization,
+not a proof that all lower priorities tie. The standalone MaxSAT adapter
+reports ``unsupported`` rather than choosing one graph.
+
+Check every request for the package. A wildcard such as ``mpi=*``
+does not pin a guard or supply a value to validate. On an unconditional
+variant it leaves the choice open. For a conditional variant, defer to
+stock: matching a spec requires the variant to exist, but clingo's input
+clauses omit the wildcard.
+
 Any variant mismatch against clingo blocks adoption, even for tied
 solutions. Compare the complete variant values on corresponding nodes,
 including build-only and reused dependencies. Matching roots by name

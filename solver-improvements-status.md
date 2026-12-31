@@ -103,8 +103,12 @@ matched. This is not a new stock comparison or a repeat-answer cache.
 33,920 checks. Median CPU for cached-rule expansion fell from 2.287 to
 2.073 s, again with the same frames and selections. Neither pair showed
 fewer restarts and only one showed a shorter end-to-end wait. The
-standalone `hdf5~mpi openpmd-api` comparison **failed** on both revisions;
-matching the earlier native result does not resolve the stock mismatch.
+standalone `hdf5~mpi openpmd-api` comparison **failed** on both revisions.
+[P3.55](dev-log-p355-openpmd.md) found two equal-cost repairs with
+different MPI settings on openPMD and ADIOS2. The factory now retries
+the original inputs with clingo before native optimization, including
+`openpmd-api mpi=*`. This prevents the regression but is not native
+parity. Pinning one repair still allowed native solves.
 
 [Collecting simultaneous local repairs](dev-log-maxsat.md#p357---batch-active-boolean-repairs)
 cut fresh HPC100 from 53 to 48 worker requests and from 13 to 12 domain

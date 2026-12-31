@@ -33,6 +33,9 @@ An equal objective, valid DAG or faster solve is not an exception.
   Malformed root variants go to stock validation before worker startup,
   even if there is no other contradiction (`test_native_invalid_variants_before_search`,
   `test_proof_preserves_input_validation`).
+  An unpinned Boolean guard with [competing repairs](../../../../dev-log-p355-openpmd.md)
+  can also require stock, even for unified solves. A wildcard does not
+  pin a Boolean. Wildcards on conditional definitions defer to stock.
   Check `fallback_reason`, `-d` or `solve --timers --stats`, not just SAT.
 
 ## Coverage by effective setting

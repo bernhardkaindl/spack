@@ -1168,3 +1168,28 @@ Do not replay old replies after changing demand discovery.
   passed in 35.959 s and four mock controls in 0.685 s. Ruff, scoped
   formatting, mypy 1.20.2, Python 3.8 grammar, compilation and whitespace
   passed. Pylance timed out.
+
+## P3.55 - OpenPMD ties and wildcard requests
+
+2026-12-31. Integrated [the ambiguous root guard](dev-log-p355-openpmd.md)
+after P3.57. With `hdf5~mpi openpmd-api`, either of two Booleans can
+remove a dependency at equal cost. The wrong choice also changed MPI
+on ADIOS2. Retry the original requests with stock clingo, before
+native optimization, in both unified and partial modes. A real pin
+can still leave just one repair. Fresh HPC100 remained native with
+48 requests, 12 restarts, the same ordered selections and cost, and
+both P3.40 stock graphs.
+
+An added `openpmd-api mpi=*` test initially raised
+`MultipleValuesInExclusiveVariantError`. The parser represents this as
+an empty value tuple, **not a pin**. Skip literal validation for empty
+values and keep the guard open. In separate processes, the factory
+matched stock's full graph for the wildcard pair via clingo and for
+`m4 sigsegv=*` natively. Do not impose a conditional wildcard:
+`hdf5~mpi subfiling=*` reached the same unsatisfied-input internal
+error in stock and on retry, not a proof of unsatisfiability.
+
+Four focused validation tests passed, then ten live checks including
+wildcards, full OpenPMD DAGs, pinned and partial choices, and P3.57
+controls (one repeat). Ruff, scoped format, mypy 1.20.2, Python 3.8
+grammar, compilation and whitespace passed. Pylance timed out.
