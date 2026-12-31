@@ -600,3 +600,15 @@ comparisons with full graphs and fallback forbidden, target domains,
 shared refinement and Linux libc compatibility. Whitespace checks passed.
 The extra domain restart and 69 worker rounds in the isolated Haswell
 case are correctness evidence only, not a speedup.
+
+### Observable optimum experiment on clingo 5.5.0
+
+Integrated [the QA-only proof](dev-log-p338-incremental-proof.md) through
+`5da1f0059b85`. All four integrated mock checks passed in 4.087 s
+(including the expected conflicting zlib diagnostics). Ruff, format
+and whitespace checks passed. The proof rejected both known variant
+ties even with the virtual MPI version fixed. Proving one assignment
+unique required exhausting the remaining search, not just observing
+two matching models. The isolated M4 edit stream matched in 38.219 s
+stock vs 18.037 s with QA instrumentation, one sequence only. No
+production eligibility change or HPC100 replay measurement.

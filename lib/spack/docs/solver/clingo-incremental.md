@@ -71,6 +71,23 @@ Recipe conflicts can still produce ties. The
 only on stock test controls to demonstrate distinct optimal variant maps.
 Production does not enumerate optima or run a second solve to compare.
 
+### Checking observable uniqueness (p338, QA only)
+
+The [5.5.0 QA check](../../../../share/spack/qa/check_clingo_optima.py)
+tries to find a second, different optimum on the already grounded control.
+In `optN` it blocks the first proved model's **entire** displayed truth
+assignment for that solve, including false atoms. For error models it
+also blocks the assignment of the hidden atoms used by error causation;
+`project=show` alone misses these. It accepts one proved answer only
+after exhaustion without interruption. A changed external assignment
+requires a new proof.
+
+Both p336 ties were rejected. One [builtin m4 A/B/A](../../../../dev-log-p338-incremental-proof.md)
+with a two-member requirement matched stock, but even an irrelevant
+virtual version can cause rejection and the two-witness limit does not
+bound the work needed to prove uniqueness. This experiment **does not
+change production eligibility** or establish a win on the 100-root case.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
