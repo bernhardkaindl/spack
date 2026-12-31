@@ -238,6 +238,14 @@ The paired factory comparison and the guarded proof experiments answer
 different questions. Only a production `reuse` call avoids a new ground
 on an uncached request.
 
+In the [P342 factory measurements](../../../../dev-log-p342-inc-perf.md)
+the `one_of` guard excluded both M4 and HPC100. All nine selected
+requests reported `fresh` and native call 0. The complete A/B/A outcomes
+matched, but median M4 API time rose from 35.328 to 38.026 s and one
+HPC100 sequence from 112.190 to 124.389 s. With the [shipped cache](../../../../dev-log-p343-default-perf.md),
+identical repeats hit an isolated answer cache; they did not exercise
+guard reassignment or avoid setup.
+
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
 store configuration in both processes. The [QA driver](../../../../share/spack/qa/clingo_incremental.py)
 disables the answer cache and ordinary installed-artifact reuse. It runs

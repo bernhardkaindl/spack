@@ -1,0 +1,57 @@
+# MaxSAT repeat solves and cache correctness
+
+## Decision after P3.43
+
+Do not serve a native answer from a hash of root strings, from a previous
+deployment, or from the ASP cache. Keep native answers request-local until
+we can reproduce the decision inputs on a new request. A stock retry must
+still see exactly the stock cache and original inputs. This is a blocker
+for a default switch, not a reason to disable caching for the reference.
+
+The [shipped-cache comparison](../../../../dev-log-p343-default-perf.md)
+found that a second HPC100 request took 24.762 s with MaxSAT vs 11.643 s
+with stock. MaxSAT repeated 53 exchanges and 13 domain restarts. Worker
+encoding and optimization accounted for only 6.513 s of the 13.120 s gap.
+Even a free worker would leave Python-side work to remove. A repeated M4
+request still beat a stock hit, so do not add unconditional full ASP
+generation to the small native path.
+
+## What must be identified
+
+Stock keys the generated ASP and control files, not the CLI string.
+MaxSAT discovers the problem lazily: even an unselected package can
+change a domain, repair a conflict or alter a tie. The final selected
+graph alone cannot establish that an alternative is still unavailable.
+
+* Re-evaluate the actual selector and installed compilers. Include ordered
+  inputs and pins, tests, unification and duplicate policy, effective
+  package/provider policy, targets, runtime and external identities, and
+  full eligible inventory, including historical edges and build provenance.
+  The same version at a different external prefix is not the same input.
+* Validate the exact recipe and solver semantics consulted, including
+  provider discovery, conditional definitions, costs and rejected choices.
+  A checkout revision alone misses modified recipes. A package digest of
+  the selected roots alone misses transitive metadata. Key the worker
+  protocol, policy and algorithm revisions separately from ASP.
+* A conservative first experiment is replaying decisions only while the
+  full ordered worker input prefix matches, including restarts. This
+  retains fresh Python expansion and is a **control**, not a solution to
+  the measured repeat gap. Never continue a divergent suffix on a worker
+  that did not receive its prerequisites. Restart cleanly.
+
+## Publication and rejection
+
+Start with unified, fully validated successes in a distinct versioned
+namespace. Preserve configured enablement, location, limits, atomic writes
+and cleanup. Reject invalid entries before use; never publish a restricted
+failure, timeout, partial result, clingo retry or rejected reconstruction.
+Reconstruct against the current context and recheck the complete input
+mapping, typed graph and reuse. Charge all work including missed lookups.
+Do not present a hit as native search or retain a stale failure reason.
+
+Test cold/repeat/edit/restore in separate processes, including a changed
+unselected provider, a modified conditional dependency, an additional
+compiler, filtered or removed reuse, cache disabled, concurrent writers,
+interrupted writes and corrupt entries. Require equality against uncached
+solves and stock on every request, and no stock-cache reads or writes on
+the native path. Measure both small and expensive cases before enabling it.

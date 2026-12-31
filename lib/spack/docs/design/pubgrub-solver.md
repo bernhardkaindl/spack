@@ -3296,3 +3296,23 @@ primary optimization problem. Replay isolates native work, not the
 Python environment. Cache hits, unsupported inputs and pre-search proofs
 need not produce any native inputs. An incomplete trace is not a parity
 certificate. Do not use instrumented waits for release comparisons.
+
+### P3.42-P3.44: Check the production route, not the solver name
+
+See the [rolling report](../../../../solver-improvements-status.md) for
+the current small, large and failure controls. On fresh cache-disabled
+factory runs MaxSAT cut median HPC100 process time from 40.777 to
+24.038 s and single-root JupyterLab from 18.740 to 10.317 s. Neither
+reached 2x. The large serial HDF5 proof finished before search. In
+contrast, the large FFTW MPI/quad conflict cost 44.250 versus 38.587 s
+including a clingo retry. Look for a proof from the explicit request and
+the actual recipe; never promote restricted-domain UNSAT to a verdict.
+
+The [shipped-cache experiment](../../../../dev-log-p343-default-perf.md)
+showed a large repeated-solve regression hidden by cold comparisons:
+24.762 s vs 11.643 s for a stock answer-cache hit. A worker-only cache
+cannot recover the measured gap; see [cache constraints](../solver/maxsat-cache.md).
+The [incremental factory](../solver/clingo-incremental.md) did not reuse
+a control on either builtin edit sequence under the current tie guard.
+Keep worker proof and transport experiments separate from production
+comparisons. No change to the default or to the variant parity gate.

@@ -827,3 +827,24 @@ correctness checks, not speed measurements or full environment replay.
 Two fresh CLI replay processes independently completed the failed mock
 request's optimization and its 102-symbol explanation. Ruff, targeted
 formatting and mypy passed. Pylance timed out.
+
+## P3.42-P3.44 - Factory and worker integration
+
+2026-12-31. Integrated the [fresh MaxSAT pairs](dev-log-p342-maxsat-perf.md),
+[edit sequences](dev-log-p342-inc-perf.md), [shipped-cache results](dev-log-p343-default-perf.md)
+and [search-heavy pairs](dev-log-p344-search-pairs.md). Rechecked all nine
+saved clingo outcomes byte for byte and completed a fresh isolated set
+of HPC100 cold/repeat pairs after an interrupted run. All twelve M4 and
+HPC100 cold/repeat processes matched their reference input mapping,
+graph and selector inventory. The repeated HPC100 request lost 13.120 s
+to stock. A [native cache](lib/spack/docs/solver/maxsat-cache.md) needs
+more than the selected graph; no change to stock or its cache.
+
+Merged [the pricing lookup](dev-log-p344-expansion.md) through `a7e1c27e0d5c`.
+The integrated MaxSAT mock suite passed all 16 checks in 1.627 s.
+With the same private clingo 5.5.0 LEGACY mock fixture, integrated
+`check_clingo_*.py` passed 25 tests in 22.193 s after the P342 refusal
+change, then 33 in 34.937 s after [the bounded codec](dev-log-p343-incremental-packet.md)
+through `fb6bdae4a40c`. Expected negative-test diagnostics were printed.
+Ruff, worker formatting, Python 3.8 grammar, compilation and whitespace
+passed. The transport is QA only. No production guard or default changed.
