@@ -91,6 +91,14 @@ Historical stock / MaxSAT ratios are 5.53x / 15.54x. These were **not**
 concurrent pairs or identical reports: native showed one decisive
 conflict; stock printed six errors with additional paths.
 
+[P3.65's stock-only replay experiment](dev-log-p365-clingo-diagnostic-replay.md)
+reproduced the full diagnosis at two Python hash seeds, including the
+different order of causes in three messages. The synthetic repeat took
+7.687 s vs 39.622 s for warm stock at the other seed. It needed 2,167
+bytes of decoded arguments **plus 33 MB of reference inputs**. This
+checks how to regenerate a report, not whether a new search would
+select that failure. Neither solver serves cached failures.
+
 ## Fresh MaxSAT vs stock, answer cache off
 
 [P3.42](dev-log-p342-maxsat-perf.md) at `4b06b02c8c30`,

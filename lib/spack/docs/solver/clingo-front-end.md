@@ -115,6 +115,37 @@ an exception or an existing answer-cache key as proof of a conflict.
   `set(causes)` and this sample fixed the seed. Do not replay raw terminal
   text or invent trace events for work that did not run.
 
+### Recomputing the report, not replaying text
+
+In [P365's private QA check](../../../../dev-log-p365-clingo-diagnostic-replay.md),
+two fresh mock FFTW failures had identical input, ASP, rules and decoded
+diagnostic data. Changing `PYTHONHASHSEED` from 0 to 1 reversed the order
+of two cause trees. The same 538-byte record reproduced **each** live
+report by letting the current `ErrorHandler` traverse the causes. A
+two-label deprecation also matched, including the no-additions stdout path.
+
+Keep initial and secondary error arguments in order, before merging or
+formatting. Follow the `startcauses` pairs transitively, retaining reasons
+by condition and edges by `(condition, set_id)` in secondary model order.
+Use reachability only as a filter: each traversal still needs its own
+visited set. Rebuild the indexes and format with current specs and the
+current deprecation table. This checks reporting for a known failure; it
+does not prove that skipping either solve is generally safe.
+
+The [HPC100 check](../../../../dev-log-p365-clingo-diagnostic-replay.md#hpc100-one-synthetic-repeat-two-live-stock-references)
+retained seven error rows, 16 reasons and 13 edges in 2,167 bytes. It
+matched both live seeds, including the changed cause order within three
+messages. The separate byte-for-byte identity check required **33 MB**
+of reference data. A fresh synthetic repeat took 7.687 s to the exception:
+7.562 s through the normal cache miss, 125 ms for validation and about
+1 ms to report. Warm stock took 39.622 s at the other seed. Producing the
+private reference cost an additional 0.629 s on the initial cold failure.
+
+This was a stock-only reporting experiment. Neither the small record nor
+the existing cache key proves which tied model a new search will select.
+In particular, do not bypass incremental eligibility or the state changes
+that a guarded shot would make. No failure cache was added.
+
 ## Memory at the model callback
 
 `PyclingoDriver._run_clingo` needs the first minimum of **both** cost and

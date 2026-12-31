@@ -1346,3 +1346,13 @@ M4 beat stock on both requests. The two incremental pairs reused no
 control. MaxSAT diagnosed the HPC100 MPI contradiction in 7.607 /
 2.408 s with the same primary cause as P3.62 but a shorter report.
 Kept the default and [cache decision](lib/spack/docs/solver/maxsat-cache.md).
+
+## P3.65 - Recomputing a clingo report from decoded causes
+
+2026-12-31. Integrated the incremental chat's [stock-only experiment](dev-log-p365-clingo-diagnostic-replay.md)
+through `997445cf12a9`. Two mock failures and the HPC100 HDF5 conflict
+matched; all 15 changed identities were refused. The 7.687 s synthetic
+repeat included exact input validation but did not prove a unique
+diagnosis. Three messages changed cause order across seeds. Regenerate
+with the current handler, not saved text. No production cache change;
+see the [eligibility constraints](lib/spack/docs/solver/clingo-front-end.md#recomputing-the-report-not-replaying-text).
