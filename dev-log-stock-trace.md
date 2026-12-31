@@ -84,6 +84,7 @@ statistics implementation](https://github.com/potassco/clasp/blob/6563e046f52319
 exposes per-level bounds separately from [optimum status](https://github.com/potassco/clasp/blob/6563e046f52319db57576aab4f57e00f85bf9bfd/clasp/clasp_facade.h#L251).
 Verified the saved results against the V6 live reference and the 5.5
 costs, then ran the two outstanding diagnostic replays. No primary
-reruns or discarded timings. The different symbol counts warrant
-checking **which** terms reach the handler, not equating counts with
-different errors.
+reruns or discarded timings. The counts above describe `aeaa4854de88`.
+The [V6 display change](dev-log-stock-display.md) removed unrelated
+backend facts from the returned model without changing the inputs or
+any ordered explanation term within a build.

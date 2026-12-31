@@ -408,9 +408,9 @@ advance. Merely changing the clingo version did not consistently help. One
 development build crashed on the first, unmodified 100-root solve.
 
 The [driver](../../../../share/spack/qa/clingo_incremental.py) without `--factory` is QA only.
-It does not change solver selection, caching, or `when_possible`. The one
-production fix is to close the backend after inserting model facts and **before**
-loading [error_messages.lp](../../spack/solver/error_messages.lp). Otherwise
+It does not change solver selection, caching, or `when_possible`. In that
+experiment the fix was to close the backend after inserting model facts and
+before loading [error_messages.lp](../../spack/solver/error_messages.lp). Otherwise
 clingo 6 rejects the secondary solve with `cannot modify or solve the program
 while a handle is open`. All three `test_error_messages` cases failed this way
 on `.post95` before the fix; all three passed on each build below afterwards.
@@ -472,6 +472,14 @@ and Python both report `6.0.0`, so those strings alone cannot identify
 the fix. The 56-statement issue case returned UNSAT with both controls.
 The [stock stack checks](../../../../dev-log-stock-diagnosis.md) also
 exercise this build, without changing which versions can use edit sessions.
+
+The [three-build comparison](../../../../dev-log-stock-measurements.md#clingo-6-comparison)
+found no clear cold HPC100 improvement on unmodified Spack. V6 produced
+more callbacks and reordered one printed cause traversal. In the
+[stock series](../../../../dev-log-stock-display.md) V6 now parses the
+explanation rules **before opening** the backend to avoid displaying
+unrelated facts. All APIs close the backend before grounding. Neither
+this change nor the clasp fix makes guarded edits safe on tied optima.
 
 Use the [stock trace and replay workflow](../../../../dev-log-stock-trace.md)
 before changing binaries. Compare one-shot native work in new processes,

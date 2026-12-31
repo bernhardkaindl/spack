@@ -57,7 +57,10 @@ timing boundaries or add speedups across workloads.
    and count every callback, including on a partial timeout.
 4. [Explanations](dev-log-stock-diagnosis.md), `solver/stock-diagnosis`
    (`aeaa4854de88`): index reasons and parent links in one pass without
-   changing the rules or tree order. This is the combined stock branch.
+   changing the rules or tree order.
+5. [Diagnostic display](dev-log-stock-display.md), `solver/stock-display`
+   (`adf3dab68a74`): on clingo 6, return only the requested terms to
+   Python. This is the combined stock branch.
 
 These are separate review branches on the fork, not upstream defaults.
 The [component results](#shared-clingo-setup-and-driver-memory) are not
@@ -91,6 +94,30 @@ distinguish clingo builds. Compare the entire graph and diagnostics,
 not just costs. A hit, Python setup or an unchanged lock cannot benefit
 from a different native solver. This is stock solving, **not** the
 incremental backend.
+
+**No demonstrated reason to prefer clingo 6 for speed.** On
+[unchanged upstream](dev-log-stock-measurements.md#clingo-6-comparison),
+these are cold **API seconds** from parsing to concrete specs or the
+reported exception. One observation per cell; Python bytecode availability
+differed, so startup is excluded here. Ratios use 5.5.0 as reference.
+
+| Request | 5.5.0 | post93 | Ratio | Fixed 6 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M4 | 18.559 | 18.568 | 1.00x | 17.974 | 1.03x |
+| HPC100 | 44.728 | 44.636 | 1.00x | 44.678 | 1.00x |
+| HPC100 MPI conflict | 48.301 | 51.725 | 0.93x | 57.360 | 0.84x |
+
+Both successful graphs matched on every build, including all 1,876
+HPC100 variant values. HPC100 returned **8 / 9 / 10** models. Both V6
+builds reordered the same cause in one of ten traversals, so the failure
+reports were not byte-identical to 5.5. The slow fixed conflict also
+spent longer in Python setup; this is not an isolated clasp effect.
+All successful repeats hit the cache without importing clingo.
+
+The [display change](dev-log-stock-display.md) reduced the V6 explanation
+from 666,101 to 101,615 returned symbols, preserving the full ordered
+report **for each build**. Four paired fixed-build diagnoses saved a
+median 0.572 s after the winning model was ready, not a CLI speedup.
 
 In a [fresh-process CLI check](dev-log-p374-repeat-exposure.md), switching
 from 5.5 to the corrected 6 build **without** disabling the cache returned

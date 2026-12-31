@@ -15,8 +15,9 @@ message formatting. Cache hits have no native program to replay.
 The upstream-based series now includes [setup](../../../../dev-log-stock-setup.md),
 [bounded callback retention](../../../../dev-log-stock-models.md) and
 [one-pass explanation indexing](../../../../dev-log-stock-diagnosis.md),
-in that order. The combined branch `solver/stock-diagnosis` retains
-stock's full diagnostic facts. It does **not** include the research
+then [V6 diagnostic display](../../../../dev-log-stock-display.md).
+The combined branch `solver/stock-display` retains stock's full diagnostic
+**input**. It does **not** include the research
 branch's legacy-only fact projection, incremental guards or MaxSAT
 fallback machinery. Separate the effect of these Python changes at fixed
 clingo from the effect of a [different binary](../../../../dev-log-stock-fixed6.md)
@@ -37,6 +38,15 @@ winner. V6 can report weaker per-level bounds after an exhausted optimum.
 The number of callbacks can also change across versions. Neither equal
 costs nor a shorter time to enter search proves that Spack produced the
 same graph or that the user waited less.
+
+On [unmodified upstream](../../../../dev-log-stock-measurements.md#clingo-6-comparison),
+the M4 and HPC100 concrete graphs, typed variants and reported criteria
+matched across 5.5, post93 and the fixed V6 build. The serialized answers
+were not identical. For example, HPC100 had 8, 9 and 10 models; an
+internal virtual `jpeg` version changed without changing the provider.
+The V6 failure report had the same lines, but one traversal ordered them
+differently. Compare an optimization with its parent on the **same**
+binding before attributing any difference to the optimization.
 
 ## Invariants
 
@@ -187,6 +197,15 @@ In particular, do not bypass incremental eligibility or the state changes
 that a guarded shot would make. No failure cache was added.
 
 ## Preserving order in live diagnosis
+
+For clingo 6, parse `error_messages.lp` **before** inserting the model
+facts. Its `#show` directives govern backend output at insertion time.
+For both clingo 5 APIs keep the original facts-then-rules order. In
+either case close the backend before grounding. Use the same loader
+for trusted replay. On the [HPC100 failure](../../../../dev-log-stock-display.md),
+this removed 564,486 unrelated symbols from the V6 result without
+changing the ordered errors, reasons or cause edges. This is output
+selection, not a projection of the facts used to derive explanations.
 
 Do not infer report equivalence from an equal set of diagnostic atoms.
 On the [P370 HPC100 conflict](../../../../dev-log-p370-clingo-diagnosis.md),
