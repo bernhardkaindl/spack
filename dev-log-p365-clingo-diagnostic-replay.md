@@ -79,7 +79,7 @@ reporting. No recipe or rule file was edited.
 * Keep a separate **exact-byte oracle** for this test, not a proposed
   storage format. Frame each component by name and byte length, in order:
   request spellings and resolved specs, runtime and source identity,
-  concrete settings and ordered reuse inventory, ordered deprecation
+  concretizer settings and ordered reuse inventory, ordered deprecation
   constraints/reasons/severities/labels/messages, sorted ASP actually
   passed to clingo, each named primary file and `error_messages.lp`.
   No includes. Compare the bytes themselves, not the successful-answer
@@ -107,3 +107,109 @@ reporting. No recipe or rule file was edited.
 Passing these controls says nothing about other optima, arbitrary
 diagnostics, eligibility or untrusted records. See the
 [design constraints](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request).
+
+## HPC100: one synthetic repeat, two live stock references
+
+**The same 2,167-byte record reproduced both live diagnoses exactly.**
+This includes a change in cause order. The warm synthetic repeat reached
+the exception in **7.687 s**, including startup, normal input setup and
+exact validation. The warm stock reference took **39.622 s**. These are
+three individual requests on a shared machine, not a production speedup.
+
+At `fd92bf3a3e75`, unmodified solver code from `53fcba4f92c7`, ran the
+[100 roots](share/spack/qa/pubgrub/baseline.py) in order with only
+`ROOTS[0]` changed to `hdf5~mpi` against `netcdf-c+mpi`. Clean local builtin
+`9bf2c8fb37535a40d59fc22394c0647becf7ab04`, configured compilers, seven
+offered externals, 1,266 possible packages, 1,698 refused deprecations.
+One serial group under the shared lock. **Two** full stock calls, no
+retries. New process each column, left to right. Warm means the same
+private index and compiler caches, not a retained solver or answer.
+
+### Where the time went
+
+Seconds, wall unless noted. Rows include overlapping totals. Launch is
+the parent's monotonic timestamp immediately before `bin/spack python`;
+the first report ends at the return of the first `tty.error`. API starts
+just before parsing. Stop at the caught exception, before QA export,
+cross-checks and interpreter shutdown. No fixture preparation or lock wait.
+
+| Boundary or phase | Stock cold, seed 0 | Synthetic warm, seed 0 | Stock warm, seed 1 |
+| --- | ---: | ---: | ---: |
+| Startup | 0.546 | 0.588 | 0.538 |
+| Compiler check | 5.232 | 0.402 | 0.378 |
+| Factory through setup entry | 0.725 | 0.500 | 0.406 |
+| ASP setup | 4.505 | 5.879 | 5.882 |
+| Ordering | 0.217 | 0.127 | 0.124 |
+| Ordinary answer-cache check | 0.088 | 0.065 | 0.064 |
+| **Launch through miss** | **11.314** | **7.562** | **7.392** |
+| Load | 2.353 | - | 1.611 |
+| Ground | 9.507 | - | 9.050 |
+| Primary solve | 17.452 | - | 17.165 |
+| Search end through diagnosis and exception | 4.383 | - | 4.404 |
+| **Miss through exception** | **33.695** | **0.126** | **32.230** |
+| Launch through first report | 40.884 | 7.687 | 35.469 |
+| API CPU | 43.631 | 7.086 | 38.915 |
+| API wall | 44.463 | 7.099 | 39.084 |
+| **Launch through exception** | **45.008** | **7.687** | **39.622** |
+| Peak RSS through exception (MiB) | 2,270 | 410 | 2,100 |
+
+* Synthetic validation took **124.573 ms**: 100.111 ms to assemble the
+  current identity and check the primary key input, then 24.462 ms to
+  read and compare the private reference, check the record and decode it.
+  Indexing, formatting, printing and unwinding took another 1.044 ms.
+  The two preview/exception times round to the same value; they were
+  7.687099 and 7.687177 s. No solve, diagnostic control or reconstruction.
+* Producing the reference after the cold exception cost **0.629 s** extra:
+  0.097 s identity, 0.520 s extraction, projection and round trip, 0.012 s
+  buffered write. Charging this once gives 53.325 s for cold + capture +
+  synthetic versus 84.631 s for cold + live warm. The latter uses a
+  different seed; the same-seed reference started cold. No estimate of
+  variance, cache hit rate, durable publication cost or net benefit.
+* All three fetched the P362 key `25ngkhbyiflo3jahahhyufurv3s7bv7d`
+  once, missed and never stored. The two native searches each used a fresh
+  `tweety` / `domain,0` / `usc,oll` / `opt` control. Both returned eight
+  models, one reported optimal with errors, 60,665 choices, 274 conflicts
+  and the same 37 costs equal to the lower bounds. Secondary SAT, one
+  model, zero choices, not exhausted. No statistics were synthesized.
+
+### What actually matched
+
+The four full decoded lists occupied 4,404,779 JSON bytes. From one initial
+error, six secondary errors, 44,645 reasons and 56,964 edges, retained all
+seven errors, 16 reasons and 13 edges. Six distinct start pairs reached
+16 pairs. Both stock captures yielded identical compact bytes. This is
+**not** a 2 KiB proof: the separate identity data occupied 33,169,377 bytes
+including 32,908,620 bytes of ordered ASP. With framing, checksum and
+record the temporary reference occupied 33,171,844 bytes.
+
+In both seeds the replay matched the numbered preview, five additions
+numbered 2-6, all ten cause traversals and 21 explanation lines, empty
+stdout, 1,950 stderr bytes and the full 1,861-byte printed exception.
+Across seeds the header and first print matched but the **order of causes
+within messages 2, 5 and 6** changed. The stock exceptions and stderr
+therefore differed across seeds. No normalization or reordering was
+allowed in the within-seed comparisons.
+
+With the same record, swapped the first two request entries or changed
+one byte of the ordered program, `concretize.lp` or `error_messages.lp`,
+or changed a deprecation message. Each isolated comparison refused the
+changed component before output. These were in-memory identity controls,
+not five more HPC100 setups.
+
+### Decision
+
+**Reporting passed for this fixture. Skipping search is not established.**
+The experiment trusted a private record from the same pinned checkout.
+It did not certify a unique diagnostic optimum, a stable tie winner on
+another platform or the provenance of a record read from a shared cache.
+One reported optimum is not a uniqueness proof. Other argument types,
+initial causes, CLI output modes, traces, timeouts, partial solves,
+interrupts, native UNSAT and internal failures are outside this test.
+
+Do not apply this check at the ordinary answer-cache lookup for
+`clingo-incremental`. Lookup precedes eligibility. A guarded program,
+external assignments, previous calls and retained state can affect the
+winner or the next edit. Even though P362 fell back to fresh clingo for
+this input, P365 exercised **only** stock. A follow-up would have to show
+when a fresh search is equivalent, handle invalid or over-budget records
+by solving normally, and measure the cost and frequency of exact repeats.
