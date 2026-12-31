@@ -144,3 +144,58 @@ reads or writes, or clingo fallback. No DAG or stock diagnostic comparison.
   per condition on a shared host without a page-cache flush. No estimate
   of variance or real-world hit rate, proof of global optimality, or
   attribution of timing changes to a single patch.
+
+## Follow-up — three-way HPC100 conflict at the exception boundary
+
+Added only the four missing `bin/spack python` processes at the same
+`b4269d15b874` base. Stock clingo cold and repeat, then clingo-incremental
+cold and repeat, each pair under a separate exclusive lock. The MaxSAT
+row uses the two measurements above; **no reruns**. Same 100 ordered
+inputs with `hdf5~mpi`, private offline configuration, pinned legacy
+5.5.0 binding, limits and timing boundaries. All six had the same
+effective concretizer settings except solver. The selector ran once per
+request with the same seven externals and no installed inventory.
+
+Seconds **cold / repeat**. Startup and API use the boundaries above,
+ending at the catch of `UnsatisfiableSpecError`. First report is launch
+to the return of the first `tty.error`. Ratio = **stock launch-to-catch
+wall / selected launch-to-catch wall**. Pair ratios divide sums.
+
+| Factory | Startup | API | First report | Launch to catch | Ratio | Pair wall (ratio) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| clingo | 1.213 / 1.149 | 39.510 / 35.964 | 37.153 / 33.538 | 40.723 / 37.113 | 1 / 1 | 77.836 (1) |
+| clingo-incremental | 1.143 / 1.106 | 40.649 / 35.239 | 37.901 / 32.885 | 41.792 / 36.345 | 0.974 / 1.021 | 78.137 (0.996) |
+| maxsat | 1.080 / 1.139 | 5.848 / 1.140 | — | 6.927 / 2.279 | 5.879 / 16.285 | 9.206 (8.455) |
+
+**Different diagnostics.** All three identified explicit `hdf5~mpi`
+versus `netcdf-c+mpi` requiring `hdf5+mpi`. MaxSAT proved one root
+conflict without search or output (`printed=False`, 214 bytes). Both
+clingo paths ran primary optimization and secondary diagnosis on every
+request, printed six errors including paths through `py-netcdf4`,
+`py-h5py`, `openpmd-api` and `h5bench`, and raised the full report.
+Incremental / MaxSAT launch-to-catch was 6.033 / 15.948. These are
+observed waits for **unequal reporting**, not equivalent-work speedups.
+
+**Four misses, zero stores.** Observed the production `create_solver`
+factories, `solve_with_stats` and [P3.62-style](dev-log-p362-clingo-failure.md)
+local monitoring and traceback checks. All four fetched
+`25ngkhbyiflo3jahahhyufurv3s7bv7d` once, returning `(None, None)` in
+their respective namespaces. No store, publish, entry write, pending
+answer, on-disk entry or reconstruction. Incremental took `fresh` for
+`multi-member one_of requirement` twice (0.225 / 0.210 s checks).
+No guards were assigned and no control was supplied, reused or retained.
+Both factories passed the original unguarded program to the base loader.
+
+**Byte parity across all four clingo requests.** Compared the raw ASP
+(33,014,551 bytes), sorted ASP (32,908,620), five primary files in load
+order, full cache input (33,051,486; `274fc944542c1c26`) and diagnostic
+rules. The primary control completed call 0, SAT with errors, eight
+models and one reported optimum; the diagnostic control was new, one
+model. Matched callback costs, non-timing statistics, all 609,132
+ordered winning symbols, 389,934 projected facts and 101,615 secondary
+symbols. Compared initial and final error arguments, ordered messages
+(one preview then five additions), ten cause trees and 21 explanation
+lines, both print calls, exception type, arguments, attributes including
+`printed=True`, full 1,861-byte text (`b7567adc74602909`), empty stdout
+and 1,950-byte stderr (`513e8e2755ea27bf`). All four helpers exited 0
+after catching the expected exception; no mismatches or timeouts.
