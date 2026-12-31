@@ -86,6 +86,17 @@ The initial changes addressed three kinds of repeated work:
 
 ## Measurement
 
+On the [upstream-based series through diagnosis](../../../../dev-log-stock-waits.md)
+with legacy 5.5.0, two series runs bracketed one upstream run. Keep the
+same observer on both sides and retain only the winner. Ordered inputs,
+answers, cache routes and printed failures matched, but cold HPC100 took
+43.023 and 45.965 s vs 40.652 s upstream. Both grounding and search
+took longer with identical search counts. M4 cache hits and the interval
+after the first conflict message improved in both runs; the large cache
+hit and peak RSS were mixed. This does not establish an overall gain.
+
+### Earlier component measurements
+
 Python 3.12.3, bootstrapped clingo 5.5.0, Linux, builtin packages, six
 configured compilers, minimal duplicates and reuse enabled. Trials shared
 the machine with other work. These are process CPU samples, **not** wall

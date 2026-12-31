@@ -17,9 +17,11 @@ HPC100 repeat spent **6.616 of 9.885 API seconds** generating ASP.
 is useful for diagnosing native stalls, not those hits. It did not
 consistently beat 5.5.0 and can select different variants at equal cost.
 
-* **MaxSAT** is the strongest candidate for a new, expensive solve. It
-  won on the first 100-root HPC solve and both small M4 requests below.
-  But it lost on the large stock cache hit. It still [needs clingo](lib/spack/docs/solver/maxsat-settings.md)
+* **MaxSAT** is the strongest candidate for a new, expensive solve. In
+  the [latest factory comparison](#shipped-settings-time-to-the-answer)
+  it saved **19.683 s** on the first 100-root HPC solve and won on both
+  small M4 requests, but cost **6.131 s more** on the large stock cache
+  hit. It still [needs clingo](lib/spack/docs/solver/maxsat-settings.md)
   for ambiguous variant choices, installed compilers, unsupported recipes
   and other policies. A late refusal can make users pay for both solvers.
   Its fast contradiction proofs apply to specific mandatory constraints,
@@ -68,15 +70,28 @@ timing boundaries or add speedups across workloads.
    from waiting on its handle. No change to timeout policy.
 
 These are separate review branches on the fork, not upstream defaults.
-The [component results](#shared-clingo-setup-and-driver-memory) are not
-full-command speedups.
+**The reproducer is useful now. The performance changes are not a general
+speedup.** In a [15-request comparison](dev-log-stock-waits.md) on
+clingo 5.5.0, the first four layers matched upstream on generated input,
+ordered winners, complete graphs, cache routes and the full MPI report.
+Seconds from launch to specs or printed exception; tracing off. The two
+series runs surround **one** upstream run, not two independent pairs.
 
-[Clean upstream reference](dev-log-stock-measurements.md), clingo 5.5.0,
-launch to answer or fully reported exception: M4 **19.532 / 5.036 s**
-and HPC100 **45.722 / 10.901 s** cold / repeat; HPC100 MPI conflict
-**49.367 s** cold. Both repeats were real hits, the failure a miss
-without a store. These are fresh reference samples, not a comparison
-against the experimental branch's older numbers.
+| Request | Series A | Upstream | Series C |
+| --- | ---: | ---: | ---: |
+| M4 cold | 18.560 | 17.825 | 17.553 |
+| M4 cache hit | 4.492 | 4.604 | 4.194 |
+| HPC100 cold | 43.023 | 40.652 | 45.965 |
+| HPC100 cache hit | 9.837 | 10.644 | 13.133 |
+| HPC100 MPI conflict | 44.804 | 49.062 | 42.000 |
+
+Cold HPC100 took **2.371 to 5.312 s longer**, with more time in native
+grounding and search despite identical inputs and search counts. On the
+failure, time **after the first message** fell from 8.381 s to 3.914
+and 3.725 s. Time to the first message and peak RSS were mixed. These
+instrumented results use the same non-retaining observer. Do not mix
+them with the [initial reference](dev-log-stock-measurements.md), which
+held every model, or the [component tests](#shared-clingo-setup-and-driver-memory).
 
 ### Can a different clingo build help a stuck solve?
 
@@ -162,8 +177,9 @@ is native replay, **not** time to the printed Spack error.
 
 **How often in real use is unknown.** The benchmarks deliberately ask
 twice. In [P3.43](dev-log-p343-default-perf.md), [P3.49](dev-log-p349-repeat-control.md),
-[P3.60](dev-log-p360-shipped.md) and [P3.66](dev-log-p366-shipped.md),
-MaxSAT lost **all four HPC100 repeats** and won **all four M4 repeats**.
+[P3.60](dev-log-p360-shipped.md), [P3.66](dev-log-p366-shipped.md) and
+[P3.72](dev-log-p372-shipped.md), MaxSAT lost **all five HPC100 repeats**
+and won **all five M4 repeats**.
 These are the same two workloads at different revisions, not a sample
 of user commands. MaxSAT itself got faster on the second HPC100 request;
 stock got faster by much more.
@@ -184,11 +200,10 @@ stock got faster by much more.
   missing or evicted entry. The [repeated MPI conflict](#shipped-settings-repeating-a-failed-request)
   stored no answer. Warm recipe indexes alone are not a solver hit.
 
-**Scale of the trade-off:** in P3.66 the first HPC100 request saved
-19.588 s and the repeat cost 7.163 s extra. One cold plus
-one repeat took 41.751 s with MaxSAT vs 54.176 s stock. If those times
-held, stock would lead at **three repeats after one cold solve**
-(`19.588 / 7.163 = 2.73` repeats, about 73% hits at break-even).
+**Scale of the trade-off:** in P3.72 one cold HPC100 request plus one
+repeat took **38.744 s with MaxSAT vs 52.296 s stock**. If those times
+held, stock would lead at **four repeats after one cold solve**
+(`19.683 / 6.131 = 3.21` repeats, about 76% hits at break-even).
 This is an illustration, not a measured hit rate, a prediction for warm
 misses or permission to offset a regression with other wins.
 
@@ -202,8 +217,9 @@ HPC100.
 
 ## Shipped settings: time to the answer
 
-[P3.66 observations](dev-log-p366-shipped.md), `8397de0fc6e8`,
-after the cycle rechecks and exact release proof.
+[P3.72 observations](dev-log-p372-shipped.md) on the experimental
+integration `b4269d15b874`, including [P3.76 eligibility checks](dev-log-p376-validated.md).
+These are **not** timings of the upstream-based series above.
 One cold request and one identical repeat per factory, separate processes,
 empty install store, configured compilers, `reuse: true`, answer cache
 enabled. Wall starts before Python and ends at the concrete specs. It
@@ -212,10 +228,10 @@ backend warmed only its own caches. These are not CLI or install times.
 
 | Workload | Stock (s) | MaxSAT (s) | Ratio | Incremental (s) | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| M4 cold | 19.410 | 8.231 | 2.36x | 20.144 | 0.96x |
-| M4 repeat | 5.636 | 2.246 | 2.51x | 5.322 | 1.06x |
-| HPC100 cold | 43.029 | 23.441 | 1.84x | 44.254 | 0.97x |
-| HPC100 repeat | 11.147 | 18.310 | **0.61x** | 11.005 | 1.01x |
+| M4 cold | 17.843 | 7.623 | 2.341x | 18.886 | 0.945x |
+| M4 repeat | 4.691 | 1.906 | 2.461x | 4.850 | 0.967x |
+| HPC100 cold | 41.685 | 22.001 | 1.895x | 42.066 | 0.991x |
+| HPC100 repeat | 10.611 | 16.743 | **0.634x** | 10.600 | 1.001x |
 
 All six answers per workload matched, including ordered hashes, typed
 variants, edges, flags and full node dictionaries. All 12 selectors
@@ -223,16 +239,18 @@ offered the same seven externals and no installed artifacts. The two
 clingo paths matched every callback and winning answer. Both
 missed then hit **separate** answer caches. Both incremental misses used
 ordinary clingo because of `one_of`. Neither hit reused a grounded control.
-MaxSAT ran a new worker every time: 5 rounds on M4, 34 rounds and 12
-restarts on HPC100. The HPC100 repeat regression (+64.3%) is a blocker,
+MaxSAT ran a new worker every time: 5 rounds on M4, 29 rounds and 12
+restarts on HPC100. The HPC100 repeat regression (+57.8%) is a blocker,
 not cancelled by a cold win. The small differences between the clingo
 paths do not measure a gain from incremental grounding.
 
 The repeat gap was 13.072 s in [P3.49](dev-log-p349-repeat-control.md),
-7.568 s in [P3.60](dev-log-p360-shipped.md) and 7.163 s here. One
-sample per cell on a shared host cannot attribute changes to a particular
-optimization. Worker encoding and optimization accounted for 4.168 s
-on repeat, less than the 5.757 s spent expanding recipes. An earlier
+7.568 s in [P3.60](dev-log-p360-shipped.md), 7.163 s in
+[P3.66](dev-log-p366-shipped.md) and 6.131 s here. All three factories
+were faster than at P3.66. One sample per cell on a shared host cannot
+attribute changes to a particular optimization. Worker encoding and
+optimization accounted for 3.398 s on repeat, less than the 6.339 s
+spent expanding recipes. An earlier
 P3.49 control replayed all 53 recorded replies only after matching
 the exact ordered worker requests and restart boundaries. Even with no
 worker process it took **16.338 s**, 4.190 s longer than that stock hit.

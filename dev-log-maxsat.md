@@ -1458,3 +1458,13 @@ predicate to fresh releases at each depth and retries ambiguous policies
 with stock. The [combined validation](dev-log-p376-validated.md) covers
 the earlier failures and P3.67's version guard pruning. The default
 remains clingo.
+
+## P3.72 - Shipped factory refresh on the combined P3.76 tree
+
+2026-12-31. [The latest shipped-settings comparison](dev-log-p372-shipped.md)
+on `b4269d15b874` matched stock on all 12 graphs. The 100-root request
+now needs 29 worker frames and 12 restarts, both cold and repeated.
+One cold plus one repeat took 38.744 s vs 52.296 s stock. The repeat
+alone regressed by 6.131 s (57.8%). Both of the incremental factory's
+cold searches were fresh and both repeats were cache hits. No new
+evidence for enabling either alternative by default.

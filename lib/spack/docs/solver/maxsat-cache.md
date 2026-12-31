@@ -1,6 +1,6 @@
 # MaxSAT repeat solves and cache correctness
 
-## Decision after P3.66
+## Decision after P3.72
 
 Do not serve a native answer from a hash of root strings, from a previous
 deployment, or from the ASP cache. Keep native answers request-local until
@@ -41,6 +41,14 @@ spent 4.168 s encoding and optimizing, less than the 7.163 s gap
 (18.310 s vs 11.147 s). The remaining 12 restarts still cost Python
 expansion and snapshot assembly. Rechecking a path is not an answer
 cache and does not skip recipe discovery on the next request.
+
+The [P3.72 integrated run](../../../../dev-log-p372-shipped.md) cut
+HPC100 to 29 worker requests but still restarted 12 times on **each**
+invocation. The repeat took 16.743 s vs a 10.611 s stock hit. Encoding
+and optimization (3.398 s) again cost less than the 6.131 s gap; Python
+recipe expansion alone took 6.339 s. M4 still won on repeat (1.906 vs
+4.691 s). The large repeat remains a release blocker, not evidence that
+all repeats lose or that a worker cache alone would close the gap.
 
 ## Why a list of previously demanded variants is not enough
 
