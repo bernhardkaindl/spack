@@ -36,6 +36,7 @@ import spack.spec_filter
 import spack.subprocess_context
 import spack.traverse
 from spack.solver.maxsat import adapter as live
+from spack.solver.maxsat import encoding
 
 # Nested CPU workloads. Change only HDF5's MPI setting for the conflict twin.
 ROOTS = """
@@ -184,8 +185,10 @@ def measure(roots, factory=None):
     driver.attach(solver)
     record: dict
     try:
-        result = solver.solve(specs)
-        concrete = result.specs
+        # Sampling RSS can miss a short-lived worker, including one that fails.
+        with patch.object(encoding, "_worker_process", wraps=encoding._worker_process) as worker:
+            result = solver.solve(specs)
+            concrete = result.specs
     except asp.UnsatisfiableSpecError as error:
         if driver.control is None and route(solver)["backend"] == "clingo":
             raise
@@ -197,6 +200,7 @@ def measure(roots, factory=None):
         record = {"status": "sat"}
     record["wall_s"] = time.perf_counter() - start
     record["cpu_s"] = time.process_time() - cpu
+    record["worker_starts"] = worker.call_count
     record["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     record.update(route(solver))
     if record["status"] == "sat":
@@ -505,8 +509,8 @@ def main():
     )
     twins.add_argument(
         "--fftw",
-        choices=("control", "quad", "exact"),
-        help="pin FFTW precision for the HPC100 control, MPI/quad or libemos conflict",
+        choices=("control", "quad", "exact", "split", "split-control"),
+        help="pin FFTW precision for HPC100; split cases impose MPI via PFFT",
     )
     twins.add_argument("--mixed-targets", action="store_true", help="pin HDF5 to the CPU family")
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
@@ -560,6 +564,10 @@ def main():
         if args.fftw == "exact":
             roots[roots.index("fftw")] = "fftw precision:=double"
             roots.append("libemos")
+        elif args.fftw in ("split", "split-control"):
+            precision = "quad" if args.fftw == "split" else "double,float"
+            roots[roots.index("fftw")] = f"fftw precision:={precision}"
+            roots.append("pfft")
         else:
             precision = "quad" if args.fftw == "quad" else "double,float"
             roots[roots.index("fftw")] = f"fftw+mpi precision:={precision}"
