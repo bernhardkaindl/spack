@@ -138,6 +138,14 @@ one instrumented solve. The 393 package content hashes covered 392
 qualified package names; a name alone cannot identify the applicable
 patches, source artifacts or multimethods.
 
+Instead, shorten the shared canonical-source pass. ``RemoveDocstrings``
+filters standalone strings in the containing suite. Once it reaches
+an expression statement it can stop there: an expression cannot contain
+a class or function definition. Keep traversing compound statements for
+nested definitions and leave directive removal to its own pass. In P3.69
+this saved 0.263 and 0.303 CPU seconds in canonicalization on HPC100,
+not a demonstrated reduction in whole-solve time.
+
 P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
 from 16.45 to 21.26 seconds without local reuse. This comparison does
 not isolate pricing from other changes. Optimize the representation,

@@ -195,6 +195,12 @@ from final reply to validated specs in one instrumented HPC100 solve,
 including 2.028 s assigning hashes. Caching duplicate labels saved some
 assembly CPU but did not reduce wait in either pair. No cache adopted.
 
+[P3.69](dev-log-p369-hash-ast.md) instead skips expression subtrees during
+docstring removal, shared by all solvers. Canonical source matched for
+9,232 builtin recipes with and without multimethod filtering. In two
+MaxSAT HPC100 pairs, canonicalization used 15.3% and 18.3% less CPU,
+but the whole solve took longer in both. No overall speedup claimed.
+
 ### Additional controls
 
 [P3.40 samples](dev-log-maxsat.md#p340---large-factory-replay), `b33a33da41f5`:

@@ -48,6 +48,10 @@ class RemoveDocstrings(ast.NodeTransformer):
         self.generic_visit(node)
         return node
 
+    def visit_Expr(self, node):
+        # Expression statements, including directive calls, cannot contain class or def statements.
+        return node
+
     def visit_FunctionDef(self, node):
         return self.remove_docstring(node)
 

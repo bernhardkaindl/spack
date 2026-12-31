@@ -1356,3 +1356,13 @@ repeat included exact input validation but did not prove a unique
 diagnosis. Three messages changed cause order across seeds. Regenerate
 with the current handler, not saved text. No production cache change;
 see the [eligibility constraints](lib/spack/docs/solver/clingo-front-end.md#recomputing-the-report-not-replaying-text).
+
+## P3.69 - Less work in package hashing
+
+2026-12-31. Integrated `1b0bba0e0df6`. [Two HPC100 pairs](dev-log-p369-hash-ast.md)
+saved 0.263 / 0.303 CPU seconds in canonicalization. Both total waits
+increased; this is a shared local improvement, not a solver speedup.
+All 9,232 builtin recipes were byte-identical in both modes. All four
+395-node native results matched both stock references. Reran 37 package
+hash tests on the integration tree; all passed, as did Ruff check and
+formatting. No hash or cache format changes.
