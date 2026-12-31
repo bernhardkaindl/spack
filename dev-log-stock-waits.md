@@ -138,3 +138,62 @@ path and SHA-256
 `1aae65fc1f32643465422d4133e348009e9cb2a9409f647505e3c413e4abb17e`).
 We held the private runner and audit scripts fixed across A/B/C. This
 comparison did not change the shared harness or sealed reference.
+
+## Follow-up: untraced CLI waits with warm indexes and no answer cache
+
+2026-12-31 · **U** = unmodified `c43c00b73ec7`; **S** = combined
+pre-buffer stack `21aa83b84497`, not the earlier A/C tip. Same LEGACY
+clingo 5.5.0, builtin, packages and ordered HPC100 inputs as above.
+
+**The shorter wait after the conflict preview carried over; the HPC100
+slowdown did not repeat consistently.** With upstream first, successful
+HPC100 took 0.216 s longer on the stack. With the order reversed it took
+0.962 s less. Conflict wall time fell by 4.900 and 4.933 s respectively,
+including **4.338 s less after the preview in each pair**. Deltas use
+unrounded times. Two pairs per workload do not establish a general
+speedup, and this warm CLI test cannot rule out a cold-start regression.
+
+Rows in launch order. Seconds except peak RSS. Preview is elapsed time
+to receipt of the complete initial error and “Analyzing the cause” line
+on the launcher's stderr pipe. The remaining wait includes diagnosis,
+output and teardown; it is not an internal solver timer.
+
+| Pair | Run | Wall to exit | CPU | Peak KiB | To preview | Preview to exit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HPC100 U→S | U | 36.585 | 36.539 | 2,114,028 | — | — |
+| | S | 36.801 | 36.771 | 2,112,780 | — | — |
+| Conflict U→S | U | 42.928 | 42.835 | 2,146,552 | 34.445 | 8.483 |
+| | S | 38.029 | 37.854 | 2,119,380 | 33.884 | 4.145 |
+| HPC100 S→U | S | 34.958 | 34.917 | 2,115,568 | — | — |
+| | U | 35.921 | 35.888 | 2,114,404 | — | — |
+| Conflict S→U | S | 37.662 | 37.502 | 2,119,896 | 33.566 | 4.096 |
+| | U | 42.595 | 42.530 | 2,151,312 | 34.161 | 8.434 |
+
+**Parity.** All four successes exited 0 with empty stderr and identical
+8,085,269-byte JSON stdout. Checked all 100 ordered root hashes against
+the upstream API result, per-root traversal closure, 5,057 printed node
+occurrences, 395 distinct node dictionaries, 3,102 edges (649 virtual)
+and typed variants (1,197 booleans, 607 strings, 72 lists). All four
+`hdf5~mpi` conflicts exited 1 with empty stdout and identical 1,950-byte
+stderr matching upstream's preview and five additions, including the
+`netcdf-c+mpi` cause chain. Compared every raw stream without filtering.
+This checks visible results, not internal callback or search counts.
+
+**Protocol.** Each launch used the checkout's `bin/spack` with
+`--color=never -c bootstrap:enable:false`,
+`-c concretizer:concretization_cache:enable:false`, then `solve -j` and
+the 100 roots. No tracing, solver timers, injected code or in-process
+observers. Separate, untimed preflights confirmed matching
+effective settings, expected module origins and both pinned clingo objects.
+Fresh CPython 3.12.3 per arm, hash seed 0, user site off, bytecode writes
+disabled and `PYTHONPYCACHEPREFIX` pointed at an absent private path to
+avoid reading checkout bytecode.
+
+One untimed upstream `zlib` solve warmed the shared private compiler,
+provider, patch and tag caches. Their contents and mtimes stayed fixed;
+only the empty binary index's mtime changed. No answer-cache entries.
+One exclusive `p342-measure.lock` per pair with the same nice level and
+limits as above. The parent measured monotonic launch-to-exit wall time
+and collected child user plus system CPU and peak RSS via `getrusage`
+in a fresh launcher for each command. Lock waits, preflights and parity
+checks were outside the timings. Exactly eight measured commands, no retries.
