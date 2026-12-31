@@ -1569,6 +1569,7 @@ class Metadata:
         self.domain_keys = {}
         self.new_domains = {}
         self.proxies: Dict[str, List[Tuple[str, int]]] = {}
+        self._proxy_matches = {}
         self.rules = {}
         self.origins = {}
         self.rejected = {}
@@ -2389,6 +2390,10 @@ class Metadata:
                 matching = {}
                 if self.recipes and child in self.recipes.cached:
                     matching = self.recipes.matches_cache.setdefault(child, {})
+                elif self.recipes and child in self.proxies:
+                    # A provider can gain candidates on restart, renumbering the proxy.
+                    # Share its matches only within this Metadata instance.
+                    matching = self._proxy_matches.setdefault(child, {})
                 if rule.spec not in matching:
                     allowed = {i for i, s in enumerate(domain) if s.satisfies(rule.spec)}
                     # Narrow only real edges. Neither a new root nor a synthetic direct

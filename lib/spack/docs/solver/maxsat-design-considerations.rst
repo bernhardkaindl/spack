@@ -74,6 +74,23 @@ Historical candidates use the uncached path. In two fresh HPC100 pairs
 (P3.45), median CPU in ``variant_changes`` after the first epoch fell
 from 0.792 to 0.216 seconds with the same 53 worker requests.
 
+Distinguish a **domain restart** from a worker call. A new variant
+choice for an already materialized recipe invalidates its candidate
+IDs. Python collects other requests in the current frontier, then
+replays known rules for unchanged domains on a new ``Metadata`` object.
+Replay itself can discover a new choice before sending anything. In
+P3.47, four of the 13 HPC100 restarts followed no worker call in that
+epoch. Earlier proposals still informed later expansion; treating all
+32 calls before the final epoch as removable would be incorrect.
+
+For a virtual proxy, share the matching candidate IDs for each request
+only within that ``Metadata`` object. The proxy lists candidates from
+its providers in order. Widening even one provider can shift the IDs,
+so the longer-lived recipe match cache is not safe for these answers.
+Apply target, guard and sibling restrictions per edge as before. In two
+fresh HPC100 pairs this avoided 47,640 MPI candidate checks per solve
+without changing any of the 53 worker requests or ordered selections.
+
 P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
 from 16.45 to 21.26 seconds without local reuse. This comparison does
 not isolate pricing from other changes. Optimize the representation,
