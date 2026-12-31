@@ -58,11 +58,13 @@ def before(deadline, phase):
 
 
 class GuardedOptimum(SuccessfulOptimum):
-    def __init__(self, driver, setup, display, assignments, call, deadline):
+    def __init__(self, driver, setup, display, assignments, call, deadline, watch=None):
         super().__init__(driver, setup.context.repo)
         self.display = display
         self.assignments = assignments
         self.call = call
+        self.watch = watch
+        self.request_end = deadline
         self.deadline = min(
             deadline, time.monotonic() + setup.context.config.get("concretizer:timeout")
         )
@@ -70,12 +72,16 @@ class GuardedOptimum(SuccessfulOptimum):
     def _on_proven(self, model, on_model):
         start = time.monotonic()
         self.block_end = min(self.deadline, start + MAX_BLOCK_S)
+        if self.watch:
+            self.watch("block", self.block_end)
         self.display.check()
         before(self.block_end, "block")
         super()._on_proven(model, on_model)
         # Also veto a late return from the native add_clause, even if search exhausted.
         before(self.block_end, "block")
         self.block_s = time.monotonic() - start
+        if self.watch:
+            self.watch("solve", self.deadline)
 
     def _checked(self, symbols):
         for i, symbol in enumerate(symbols):
@@ -97,6 +103,8 @@ class GuardedOptimum(SuccessfulOptimum):
     def solve(self, *, on_model, async_):
         self.display.check()
         before(self.deadline, "solve")
+        if self.watch:
+            self.watch("solve", self.deadline)
         # The stock callback stages the full model locally. _run_clingo cannot consume
         # it, construct an Answer or start diagnosis until this context exits normally.
         with super().solve(on_model=on_model, async_=async_) as handle:
@@ -104,6 +112,8 @@ class GuardedOptimum(SuccessfulOptimum):
         if self.guards != self.assignments or self.statistics["summary"]["call"] != self.call:
             raise Declined("guard assignment or native call mismatch")
         before(self.deadline, "solve")
+        if self.watch:
+            self.watch("request", self.request_end)
 
 
 def request(solver, roots, previous_call=-1):
@@ -153,8 +163,9 @@ def request(solver, roots, previous_call=-1):
 class GuardedSession:
     """One fixed program. Never resume a declined, interrupted or completed stream."""
 
-    def __init__(self, context):
+    def __init__(self, context, *, watch=None):
         self.context = context
+        self.watch = watch
         self.state = None
         self.closed = False
 
@@ -210,7 +221,9 @@ class GuardedSession:
                 incremental._Session(program, native, calls + 1, frozenset(required)),
                 display,
             )
-            driver.control = GuardedOptimum(driver, setup, display, assignments, calls, deadline)
+            driver.control = GuardedOptimum(
+                driver, setup, display, assignments, calls, deadline, self.watch
+            )
 
         with patch.object(driver, "_load_and_ground", prepare):
             try:

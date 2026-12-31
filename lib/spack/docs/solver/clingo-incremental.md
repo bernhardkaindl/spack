@@ -88,6 +88,27 @@ virtual version can cause rejection and the two-witness limit does not
 bound the work needed to prove uniqueness. This experiment **does not
 change production eligibility** or establish a win on the 100-root case.
 
+### Supervising guarded proofs (p341, Linux QA only)
+
+An in-process deadline can reject a late model but cannot interrupt a
+blocked native callback. The [worker check](../../../../share/spack/qa/check_clingo_worker.py)
+runs the [success-only proof](../../../../share/spack/qa/check_clingo_guarded.py)
+in a separate process, not in the production factory. It uses mock
+packages, cached 5.5.0 LEGACY and disabled bootstrap. One supervisor
+allows three requests of up to four roots, each with a 35 s wall budget
+including launch. The child reports absolute solve and block deadlines
+(15 s and 2 s). A late packet cannot extend either deadline.
+
+Linux `prlimit` caps virtual address space at 2 GiB **per process**, not
+per process tree. Guarded text and display limits remain 24 MiB and
+160,000 atoms. A complete reply must fit one 128 KiB Unix sequenced
+packet. A timeout or interruption discards the worker and any staged
+answer, kills its private process group and reaps the child. In the
+[forced stall](../../../../dev-log-p341-incremental-worker.md), the
+supervisor killed a callback after it had staged a model; the retry
+grounded in a new process and returned the edited variant. This does
+not widen production eligibility or demonstrate large-case feasibility.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
