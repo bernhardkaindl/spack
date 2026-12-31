@@ -115,3 +115,82 @@ the request differences to the shortcut.
 
 Remaining gate: hidden-only ties, retries, guard edits, timeout/interrupt
 and whether every admitted binding actually guarantees the fact contract.
+
+## 2026-12-31 - edit, retry and timeout checks; no production change
+
+After `44731c41145a`, compared the unmodified callback and the private
+filter with worktree `bin/spack -m python`, verified 5.5.0 LEGACY, same
+isolation and lock, 75 s process limit. The filter skipped only a literal
+whose `is_fact` was exactly `True`. In two synthetic truth sets, missing,
+`None`, `False`, integer `1`, a string and a method all kept the lookup.
+
+### Native control: 11/11 comparisons matched
+
+Enumerated all models of this small program through the driver callback:
+
+```asp
+error(1000,"tied").
+condition_reason(0,"fact").
+1 { condition_reason(1..4,"choice") } 1.
+pkg_fact(p,tag(1)).
+#external condition_holds(9,node(0,p)).
+variant_single_value(node(0,p),"v").
+#show error/2.
+```
+
+* Four equal costs and identical shown lists, four distinct hidden tails.
+  Both arms selected `condition_reason(1,"choice")`. Assigning the
+  external false/true/false changed and restored the winning list. The
+  filter asked 20 rather than 32 literal questions per solve (three facts
+  of eight atoms). Adding and grounding the external as a fact on the same
+  control gave **four** facts and 16 rather than 32 questions. Checked the
+  skipped literals directly on each model, outside these counts.
+* Forced strict and partial timeouts, unknown and `KeyboardInterrupt` on
+  the error program. Also checked a partial timeout on a four-model SAT
+  program, native UNSAT and a fresh one-model SAT call on the same driver.
+  Deadlines and interrupt were injected at the wait boundary **after**
+  real callbacks; unknown was an injected handle result. These test
+  handling, not the scheduling of a live cancellation. No answer on
+  strict timeout, unknown, interruption or UNSAT. Partial cases warned,
+  cancelled and read the result, then diagnosed or returned the minimum.
+* Compared ordered callbacks, costs, winners, secondary symbols, messages,
+  exceptions, answers and model counts, handle calls and closure, warnings,
+  output, search counters and trace events including waits (except elapsed
+  time). Neither SAT-only case nor UNSAT built a diagnostic index.
+
+### Four factory paths: 20/20 paired requests matched
+
+Per path and arm, solved ordered `fftw+mpi`, `quantum-espresso+invino`
+five times, alternating FFTW `+mpi/~mpi/+mpi/~mpi/+mpi`. All searches
+counted two callbacks. Each conflict built one index, each success none.
+
+| Route | Native calls | Facts / indexed atoms per conflict |
+| --- | --- | ---: |
+| Ordinary clingo | 0/0/0/0/0 | 1,112 / 1,840 |
+| Guarded, initial then four reuses | 0/1/2/3/4 | 1,138 / 1,807 |
+| MaxSAT, non-builtin repository | 0/0/0/0/0 | 1,112 / 1,840 |
+| MaxSAT, injected worker refusal | 0/0/0/0/0 | 1,112 / 1,840 |
+
+The last case bypassed the repository check and substituted an `unsat`
+reply with `restricted candidates`. Both retry paths emitted one
+`maxsat.retry-clingo` per request and ran real clingo, not a native
+MaxSAT benchmark. Within each path the arms matched on ASP and rule order,
+costs and search counters, ordered primary and secondary models, errors,
+messages, output, answers, criteria, ordered specs and input hashes, routes
+and traces except elapsed time. Both conflicts matched each other and the
+three successful graphs matched across restores.
+
+### Decision
+
+**Keep the per-model literal checks.** The [optional dependency](pyproject.toml)
+is unpinned. The [loader](lib/spack/spack/solver/compat.py) accepts an
+importable binding before trying [bootstrap](lib/spack/spack/bootstrap/core.py)
+(`clingo-bootstrap@spack+python`). It checks for `Symbol` and imports
+`clingo.ast`, but does not establish an `is_fact` contract across APIs.
+The [incremental version gate](lib/spack/spack/solver/incremental.py) does
+not constrain ordinary solves or retries. A shape check alone cannot
+prove that a `True` flag implies a true model literal on every binding.
+Only the cached 5.5.0 LEGACY binding was exercised; no counterexample
+there, but no cross-binding proof either. Even on that binding, the small
+collection saving did not establish a net search or request improvement.
+No change to production, tie ordering, cache, guards or retry behavior.

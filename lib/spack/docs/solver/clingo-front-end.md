@@ -98,6 +98,14 @@ pairs. This is less than 1% of request CPU saved. Search wall increased
 slightly in both pairs. The SAT control never built the index. These
 results measure a callback opportunity, not an end-to-end speedup.
 
+**Keep testing every diagnostic literal on each error model.** The private
+filter matched stock on hidden-only ties, changing externals, timeouts,
+interrupts, guarded edits and clingo retries. A new grounding on the same
+control changed an external into a fact, so even its classification had to
+be rebuilt. The ordinary driver accepts more bindings than the guarded
+5.5.0 path. Checking for a Boolean `is_fact` does not establish its meaning
+on all of them, and the measurements do not justify a special case.
+
 ## Reproduce
 
 For the front-end CPU measurements at `6fc58bc69873`, save this as
