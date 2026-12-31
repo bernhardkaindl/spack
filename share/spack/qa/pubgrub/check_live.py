@@ -131,6 +131,23 @@ class MockRecipes(unittest.TestCase):
             list(prices), [(("features", "a"), 1, True), (("features", "d"), 4, False)]
         )
 
+    def test_fresh_prices_follow_the_active_definition(self):
+        domains = live.RecipeDomains([], {}, live.RecipeCache())
+        spec = Spec("example mode=b")
+        first, second = (
+            spack.variant.Variant("mode", default=v, description="test", values=("a", "b"))
+            for v in ("a", "b")
+        )
+        with patch.object(first, "make_default", wraps=first.make_default) as parse:
+            self.assertEqual(
+                domains.variant_changes(spec, {"mode": first}, fresh=True),
+                ((("mode", "b"), 2, False),),
+            )
+            self.assertEqual(domains.variant_changes(spec, {"mode": second}, fresh=True), ())
+            domains.defaults["example"] = {"mode": ("b",)}
+            self.assertEqual(domains.variant_changes(spec, {"mode": first}, fresh=True), ())
+            parse.assert_called_once_with()
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_imposed_variant_prices(self):
         packages = {

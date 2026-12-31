@@ -64,6 +64,16 @@ median Python CPU for snapshot assembly fell from 1.025 to 0.549 seconds
 with byte-identical worker requests. These assembly times exclude recipe
 expansion, worker calls, cycle and unification cuts, and compiler tie checks.
 
+Fresh variant pricing can reuse a recipe definition's default **values**
+across domain restarts. ``RecipeDomains`` keeps the immutable tuple for
+one solve round, indexed by the declaration, not the variant name: two
+conditional definitions can have different defaults. Determine the
+active definition, preferred values and penalties for each candidate
+as before. Do not cache the mutable ``VariantValue``, spec or charge here.
+Historical candidates use the uncached path. In two fresh HPC100 pairs
+(P3.45), median CPU in ``variant_changes`` after the first epoch fell
+from 0.792 to 0.216 seconds with the same 53 worker requests.
+
 P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
 from 16.45 to 21.26 seconds without local reuse. This comparison does
 not isolate pricing from other changes. Optimize the representation,
