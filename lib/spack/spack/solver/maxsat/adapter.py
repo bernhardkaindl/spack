@@ -623,6 +623,14 @@ class RecipeDomains:
         self.checked_builds = False
         self.policy = spack.deprecation.Policy.from_config(config, repo=repo)
 
+    def expand_targets(self):
+        self.targets = list(self.target_rank)
+        self.full_targets = True
+        self.cached.clear()
+        self.matches_cache.clear()
+        self.rules_cache.clear()
+        raise DomainChanged
+
     def permanent_deprecations(self, pkg):
         for when, entries in pkg.deprecations.items():
             if when.edges_to_dependencies():
@@ -2313,6 +2321,15 @@ class Metadata:
                 if self.recipes and rule.flags & NON_BUILD:
                     parent = self.domains[key][index].architecture.target
                     compatible = [parent, *parent.ancestors]
+                    # A fresh build can hide a better reuse decision: widen if no
+                    # materialized consumer target can use a matching artifact.
+                    if child in self.inventory and not self.recipes.full_targets:
+                        if any(
+                            domain[i].concrete
+                            and not any(domain[i].target <= t for t in self.recipes.targets)
+                            for i in allowed
+                        ):
+                            self.recipes.expand_targets()
                     allowed = {i for i in allowed if domain[i].architecture.target in compatible}
                 if self.recipes and key == "root" and not allowed:
                     raise Unsupported(f"outside declared domain: {rule.spec}")
@@ -3533,12 +3550,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                 or (metadata.partial and any(result["selected"][proxy] for proxy, _ in skipped))
             )
         ):
-            recipes.targets = list(recipes.target_rank)
-            recipes.full_targets = True
-            recipes.cached.clear()
-            recipes.matches_cache.clear()
-            recipes.rules_cache.clear()
-            raise DomainChanged
+            recipes.expand_targets()
         if result["status"] == "unsat":
             if not explain:
                 # The factory needs clingo's full-domain verdict and diagnostic.
