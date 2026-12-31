@@ -132,6 +132,18 @@ Run `bin/spack -m python share/spack/qa/check_clingo_worker.py -v`
 with private configuration, cache and store paths exported to child
 processes. This does not select or modify a production backend.
 
+### Builtin MPI conflict preflight (p342, QA only)
+
+The [builtin fixture](../../../../dev-log-p342-incremental-builtin.md)
+fixes `mpi`, PFFT and a flagged `mpi-serial` provider. PFFT requires
+`fftw+mpi+pfft_patches`, so changing the explicit FFTW root from
+`fftw@3.3.11+mpi` to `fftw@3.3.11~mpi` contradicts a recipe dependency.
+Both inputs still trigger the production `one_of` exclusion. In the QA
+partition eight of ten guards change, but the fixed program, rules and
+guard domain stay identical. The 14,245,015-byte guarded program fits
+the 24 MiB text limit. This alone does not bound the ground display,
+worker address space or exact reply size.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
