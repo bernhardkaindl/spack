@@ -67,3 +67,9 @@ paired reduction 21.7%) and CPU by 0.577 s. Python received 84.7% fewer
 symbols. This does not measure process peak memory, the time to the
 first error or a complete Spack command. It is not a reason to switch
 clingo versions.
+
+The [four live cold solves](dev-log-stock-measurements.md#live-fixed-clingo-6-display-change--hpc100-mpi-conflict)
+then confirmed fixed-V6 parity through the printed exception. In the two
+reversed pairs the interval after the preview fell by 0.532 and 0.561 s,
+peak RSS by 14,056 and 19,412 KiB. Launch to exception changed by
+-1.043 and +2.347 s. This change cannot speed up the first message.

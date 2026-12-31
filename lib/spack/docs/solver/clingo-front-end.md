@@ -15,13 +15,22 @@ message formatting. Cache hits have no native program to replay.
 The upstream-based series now includes [setup](../../../../dev-log-stock-setup.md),
 [bounded callback retention](../../../../dev-log-stock-models.md) and
 [one-pass explanation indexing](../../../../dev-log-stock-diagnosis.md),
-then [V6 diagnostic display](../../../../dev-log-stock-display.md).
-The combined branch `solver/stock-display` retains stock's full diagnostic
+then [V6 diagnostic display](../../../../dev-log-stock-display.md) and
+[native startup tracing](../../../../dev-log-stock-native-wait.md).
+The combined branch `solver/stock-native-wait` retains stock's full diagnostic
 **input**. It does **not** include the research
 branch's legacy-only fact projection, incremental guards or MaxSAT
 fallback machinery. Separate the effect of these Python changes at fixed
 clingo from the effect of a [different binary](../../../../dev-log-stock-fixed6.md)
 on unmodified Spack.
+
+`clingo.solve` precedes the asynchronous native call. `clingo.handle-ready`
+marks when the driver can poll it, not the first model or the end of
+search. Native preprocessing can delay the handle beyond the configured
+timeout. A one-second strict timeout on HPC100 spent 5.240 s getting a
+handle before the driver detected expiry. No periodic `clingo.wait` is
+possible during that interval. Keep both boundaries in live traces and
+primary replay; do not infer a hang or a contradiction from a timeout.
 
 The answer key describes the generated program and rules, **not** the
 clingo build. In the [CLI exposure check](../../../../dev-log-p374-repeat-exposure.md)
@@ -47,6 +56,15 @@ internal virtual `jpeg` version changed without changing the provider.
 The V6 failure report had the same lines, but one traversal ordered them
 differently. Compare an optimization with its parent on the **same**
 binding before attributing any difference to the optimization.
+
+Two [uncached CLI pairs](../../../../dev-log-stock-warm-cli.md) per
+large request confirmed the same graph and the changed cause order.
+Neither the earlier entry to search nor the identical costs imply an
+upgrade is transparent. In [deliberately tied mock requests](../../../../dev-log-stock-version-ties.md)
+the two V6 builds chose the same variants as each other but different
+ones from 5.5.0 in six of eight cases. The same 24 answers matched
+between upstream and the stock series when the binding was held fixed.
+Check the typed graph even when the model counts happen to match.
 
 ## Invariants
 
@@ -206,6 +224,10 @@ for trusted replay. On the [HPC100 failure](../../../../dev-log-stock-display.md
 this removed 564,486 unrelated symbols from the V6 result without
 changing the ordered errors, reasons or cause edges. This is output
 selection, not a projection of the facts used to derive explanations.
+In [live fixed-V6 pairs](../../../../dev-log-stock-measurements.md#live-fixed-clingo-6-display-change--hpc100-mpi-conflict),
+this shortened the interval after the first message by 0.532 and 0.561 s
+with identical ordered reports. It did not consistently shorten the wait
+from launch to exception.
 
 Do not infer report equivalence from an equal set of diagnostic atoms.
 On the [P370 HPC100 conflict](../../../../dev-log-p370-clingo-diagnosis.md),

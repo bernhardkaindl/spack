@@ -19,6 +19,14 @@ clingo retry can preserve behavior but cannot demonstrate native parity
 or a native speedup. The [performance plan](#performance-plan-for-the-default-solver)
 applies to all three unification modes.
 
+**Production track:** the [stock clingo series](../solver/clingo-front-end.md)
+starts from upstream without either experimental backend. Capture the
+original workload before testing another binding. [Changing just the
+clingo build](../../../../dev-log-stock-version-ties.md) can change
+optimal variant choices; hold the build fixed when evaluating Spack
+changes. Neither a cache hit nor a different binary demonstrates reuse
+of a grounded control.
+
 ## Original PubGrub hypothesis
 
 The experiment is feasible because, for a bounded set of configurations, a PubGrub

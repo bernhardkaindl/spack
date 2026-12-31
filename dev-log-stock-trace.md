@@ -88,3 +88,11 @@ reruns or discarded timings. The counts above describe `aeaa4854de88`.
 The [V6 display change](dev-log-stock-display.md) removed unrelated
 backend facts from the returned model without changing the inputs or
 any ordered explanation term within a build.
+
+## When the asynchronous call itself takes seconds
+
+On [stock-native-wait](dev-log-stock-native-wait.md), `clingo.handle-ready`
+separates native startup from handle polling. With a one-second strict
+timeout, a satisfiable HPC100 request took **5.240 s** to return a handle
+and timed out immediately afterwards. Both legacy and corrected clingo 6
+completed the captured primary problem without the Spack timeout.

@@ -481,6 +481,15 @@ explanation rules **before opening** the backend to avoid displaying
 unrelated facts. All APIs close the backend before grounding. Neither
 this change nor the clasp fix makes guarded edits safe on tied optima.
 
+Even **fresh** controls can change the selected graph when the binding
+changes. [Six mock requests](../../../../dev-log-stock-version-ties.md)
+changed variants between 5.5.0 and both V6 builds on the same upstream
+Spack tree and identical ASP. For example, `mpileaks+debug` with the
+conditional conflict selected `~shared+static` on 5.5 and `+shared~static`
+on V6. Both are optimal. For edit tests compare the selected factory
+against a fresh stock solve on the **same build** before attributing
+differences to retained state. Keep cross-build parity a separate gate.
+
 Use the [stock trace and replay workflow](../../../../dev-log-stock-trace.md)
 before changing binaries. Compare one-shot native work in new processes,
 then run stock Spack with isolated caches, identical recipes, configuration

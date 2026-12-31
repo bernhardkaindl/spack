@@ -13,7 +13,9 @@ The [stock branch series](#stock-clingo-production-series) starts from
 upstream `c43c00b73ec7`, not the experimental solver branch. It begins
 with a private reproducer. Setup work matters even on a hit: the clean
 HPC100 repeat spent **6.616 of 9.885 API seconds** generating ASP.
-Testing another clingo build is useful for native stalls, not those hits.
+[Corrected clingo 6](#can-a-different-clingo-build-help-a-stuck-solve)
+is useful for diagnosing native stalls, not those hits. It did not
+consistently beat 5.5.0 and can select different variants at equal cost.
 
 * **MaxSAT** is the strongest candidate for a new, expensive solve. It
   won on the first 100-root HPC solve and both small M4 requests below.
@@ -60,7 +62,10 @@ timing boundaries or add speedups across workloads.
    changing the rules or tree order.
 5. [Diagnostic display](dev-log-stock-display.md), `solver/stock-display`
    (`adf3dab68a74`): on clingo 6, return only the requested terms to
-   Python. This is the combined stock branch.
+   Python without filtering the inputs to the explanation.
+6. [Native startup](dev-log-stock-native-wait.md), `solver/stock-native-wait`
+   (`21aa83b84497`): distinguish time inside the asynchronous solve call
+   from waiting on its handle. No change to timeout policy.
 
 These are separate review branches on the fork, not upstream defaults.
 The [component results](#shared-clingo-setup-and-driver-memory) are not
@@ -114,10 +119,31 @@ reports were not byte-identical to 5.5. The slow fixed conflict also
 spent longer in Python setup; this is not an isolated clasp effect.
 All successful repeats hit the cache without importing clingo.
 
-The [display change](dev-log-stock-display.md) reduced the V6 explanation
-from 666,101 to 101,615 returned symbols, preserving the full ordered
-report **for each build**. Four paired fixed-build diagnoses saved a
-median 0.572 s after the winning model was ready, not a CLI speedup.
+**Fresh CLI, warm indexes, answer cache disabled.** On the same stock
+tree `aeaa4854de88`, [two reversed pairs](dev-log-stock-warm-cli.md)
+per request, mean launch-to-exit seconds including output:
+
+| Request | 5.5.0 | Fixed 6 | Ratio | Output |
+| --- | ---: | ---: | ---: | --- |
+| HPC100 | 40.405 | 40.021 | 1.01x | Identical JSON; each build won once |
+| HPC100 MPI conflict | 38.103 | 40.206 | 0.95x | V6 slower twice; one cause reordered |
+
+V6 loaded and grounded faster but spent longer in search. These eight
+processes **all** invoked clingo. They compare builds, not the effects
+of changing Spack.
+
+**Equal costs are not sufficient.** On unchanged upstream, [six of eight
+targeted mock requests](dev-log-stock-version-ties.md) changed variant
+values and hashes between 5.5.0 and either V6 build, despite identical
+programs, rules and costs. All 24 upstream vs stock-series comparisons
+at a **fixed** binding matched. Builtin `zlib+optimize` matched across
+builds too. The mock cases test tied optima, not how often users hit them.
+
+**Changing Spack, holding corrected V6 fixed:** the [display change](dev-log-stock-display.md)
+reduced returned symbols from 666,101 to 101,615. In [two live pairs](dev-log-stock-measurements.md#live-fixed-clingo-6-display-change--hpc100-mpi-conflict)
+the full ordered report matched, and time after the preview fell by
+0.532 and 0.561 s. Total time to the exception moved in opposite
+directions. This is not an end-to-end speedup.
 
 In a [fresh-process CLI check](dev-log-p374-repeat-exposure.md), switching
 from 5.5 to the corrected 6 build **without** disabling the cache returned
@@ -501,7 +527,15 @@ ASP join changed the printed explanation and was rejected.
 
 ## Investigating a slow or stuck solve
 
-For the upstream-based branches, use the [stock instructions](dev-log-stock-trace.md).
+For the upstream-based branches, start with the [stock instructions](dev-log-stock-trace.md).
+Capture the original request **before** switching builds. Review the
+event log first; share input dumps privately only after inspecting them.
+On [stock-native-wait](dev-log-stock-native-wait.md), a one-second
+timeout on satisfiable HPC100 took **5.240 s** just to get a handle from
+`clingo.solve`, then **0.000609 s** to report `clingo.timeout`. Both
+builds finished the same captured program without the Spack timeout.
+The configured timeout is not a wall-clock limit on the command.
+
 The rest of this section describes the experimental branch.
 
 Use `spack solve --trace-dir NEW-DIR` with the original settings and
