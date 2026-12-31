@@ -4684,6 +4684,70 @@ def test_concretization_cache_roundtrip_result(use_concretization_cache, solver_
     assert result1 == result2
 
 
+@pytest.mark.parametrize("backend", ["clingo", "clingo-incremental", "maxsat"])
+def test_concretization_cache_skips_timeout(
+    use_concretization_cache, mutable_config, monkeypatch, backend
+):
+    """A best-effort timeout returns the incumbent only to the caller that requested it."""
+    native = spack.solver.compat.default_clingo_control()
+    limited = Mock(wraps=native)
+
+    @contextlib.contextmanager
+    def solve(*, on_model, async_):
+        # Stop at a real model and expire the deadline before the first poll.
+        def first(model):
+            on_model(model)
+            return False
+
+        handle = Mock()
+        handle.get.return_value = native.solve(on_model=first)
+        limited.statistics = native.statistics
+        yield handle
+
+    limited.solve = solve
+    monkeypatch.setattr(spack.solver.asp, "default_clingo_control", lambda: limited)
+    monkeypatch.setattr(spack.solver.asp, "time", SimpleNamespace(monotonic=iter([0, 1]).__next__))
+    mutable_config.set("concretizer:solver", backend)
+    mutable_config.set("concretizer:timeout", 1)
+    mutable_config.set("concretizer:error_on_timeout", False)
+    solver = spack.solver.create_solver(context=spack.context.default())
+    with pytest.warns(UserWarning, match="using the best configuration found so far"):
+        result, _, stats = solver.solve_with_stats([Spec("mpileaks+debug")])
+    assert result.specs[0].satisfies("mpileaks+debug")
+    assert not stats["summary"]["exhausted"]
+    assert not any(p.is_file() for p in use_concretization_cache.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "backend,summary",
+    [
+        ("clingo", {"exhausted": 0, "signal": 9}),
+        ("clingo-incremental", {"exhausted": 1, "signal": 9}),
+        ("maxsat", {}),
+    ],
+)
+def test_concretization_cache_replaces_old_timeout(
+    use_concretization_cache, mutable_config, backend, summary
+):
+    """An incomplete entry from an older Spack must not suppress an unrestricted solve."""
+    mutable_config.set("concretizer:solver", backend)
+    ctx = spack.context.default()
+    specs = [Spec("mpileaks+debug")]
+    expected = spack.solver.create_solver(context=ctx).solve(specs)
+    (entry,) = (p for p in use_concretization_cache.rglob("*") if p.is_file())
+    with gzip.open(entry, "rb") as f:
+        data = json.load(f)
+    data["statistics"]["summary"] = summary
+    entry.write_bytes(_gzip_json(data))
+
+    retry, timer, _ = spack.solver.create_solver(context=ctx).solve_with_stats(specs)
+    assert retry == expected
+    assert "solve" in timer.phases
+    repeat, timer, _ = spack.solver.create_solver(context=ctx).solve_with_stats(specs)
+    assert repeat == expected
+    assert "solve" not in timer.phases
+
+
 def test_concretization_cache_reapplies_patches_on_hit(
     mock_packages, use_concretization_cache, monkeypatch
 ):

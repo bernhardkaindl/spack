@@ -143,8 +143,7 @@ class _Cache(asp.ConcretizationCache):
         self.pending: Optional[Tuple[str, Answer, Dict]] = None
 
     def store(self, problem: str, answer: Answer, statistics: Any) -> None:
-        if statistics["summary"]["exhausted"]:
-            self.pending = (problem, answer, statistics)
+        self.pending = (problem, answer, statistics)
 
     def publish(self) -> None:
         if self.pending is not None:
