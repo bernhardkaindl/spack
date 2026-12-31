@@ -34,6 +34,7 @@ import spack.store
 import spack.traverse
 import spack.variant
 from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
+from spack.main import SpackCommand
 from spack.solver.maxsat import adapter as live
 from spack.solver.maxsat import encoding
 from spack.spec import Spec
@@ -1838,6 +1839,75 @@ class BuiltinRecipes(unittest.TestCase):
             self.assertEqual(locked[Spec("libsigsegv")].dag_hash(), kept["libsigsegv"].dag_hash())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_force_environment(self):
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        config = spack.config.CONFIG
+
+        def snapshot(env):
+            roots = [(str(a), c.dag_hash()) for a, c in env.concretized_specs()]
+            return roots, graph(env.concrete_roots())
+
+        def exercise(backend):
+            # SpackCommand writes --force into the process-wide command_line scope.
+            with tempfile.TemporaryDirectory() as directory, config.override(
+                "concretizer:solver", backend
+            ), patch.dict(config.scopes["command_line"].sections):
+                env = ev.create_in_dir(directory, with_view=False)
+                env.add("m4")
+                with config.override("packages:m4:variants", "~sigsegv"):
+                    env.concretize()
+                (pinned,) = env.concrete_roots()
+                env.add("libsigsegv")
+                env.write()
+
+                command = SpackCommand("concretize")
+                states = []
+                for force, args in ((False, ()), (True, ("--force",))):
+                    # The explicit API argument wins; replay the CLI from the same lock.
+                    with ev.Environment(directory) as env, config.override(
+                        "concretizer:force", not force
+                    ):
+                        changed = env.concretize(force=force)
+                        names = ["m4", "libsigsegv"] if force else ["libsigsegv"]
+                        self.assertEqual([a.name for a, _ in changed], names)
+                        app, lib = env.concrete_roots()
+                        if force:
+                            self.assertTrue(app.satisfies("+sigsegv"))
+                            self.assertEqual(app["libsigsegv"].dag_hash(), lib.dag_hash())
+                        else:
+                            self.assertTrue(app.satisfies("~sigsegv"))
+                            self.assertEqual(app.dag_hash(), pinned.dag_hash())
+                        states.append(snapshot(env))
+                    with ev.Environment(directory):
+                        command("-q", *args)
+                    self.assertEqual(snapshot(ev.Environment(directory)), states[-1])
+
+                with ev.Environment(directory) as env:
+                    env.add("m4+sigsegv")
+                    env.add("m4~sigsegv")
+                    env.write()
+                    lock = pathlib.Path(env.lock_path)
+                    before = lock.read_bytes()
+                    with self.assertRaisesRegex(asp.UnsatisfiableSpecError, "sigsegv"):
+                        command("-q", "--force")
+                    self.assertEqual(lock.read_bytes(), before)
+                    self.assertEqual(snapshot(env), states[-1])
+                    self.assertEqual(snapshot(ev.Environment(directory)), states[-1])
+                return states
+
+        with config.override("concretizer:unify", True), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "packages:m4:variants", "+sigsegv"
+        ):
+            expected = exercise("clingo")
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ), patch.object(encoding, "maxsat_worker", wraps=encoding.maxsat_worker) as worker:
+                self.assertEqual(exercise("maxsat"), expected)
+                self.assertEqual(worker.call_count, 5)  # Seed, then both API and CLI twice.
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_group_needs(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
@@ -1890,6 +1960,58 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertIn(latest.dag_hash(), stats["reused_hashes"])
                 self.assertEqual(parent["libsigsegv"].dag_hash(), latest.dag_hash())
                 self.assertIs(parent["glibc"], parent["libsigsegv"]["glibc"])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_reuse_environment_path_filters(self):
+        measure = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["measure"]
+        config = spack.config.CONFIG
+        roots = ["m4", "libsigsegv"]
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            pathlib.Path(directory) / "store"
+        ) as store, config.override("concretizer:concretization_cache:enable", False):
+            (artifact,) = reference(["m4~sigsegv"], duplicates="minimal")
+            env = ev.create_in_dir(pathlib.Path(directory) / "source", with_view=False)
+            env.add("m4~sigsegv")
+            env.add_concrete_spec(Spec("m4~sigsegv"), artifact)
+            env.write(regenerate=False)
+            lock = pathlib.Path(env.lock_path).read_bytes()
+            source = {"type": "environment", "path": env.path}
+            # Both global filters reject m4; the source replaces both, even with an empty list.
+            allow = {
+                "include": ["libsigsegv"],
+                "exclude": ["m4"],
+                "from": [dict(source, include=["m4"], exclude=[])],
+            }
+            deny = {"include": ["m4"], "from": [dict(source, exclude=["m4"])]}
+            for policy, reuse in ((allow, True), (deny, False)):
+                with self.subTest(policy=policy), config.override("concretizer:reuse", policy):
+                    with config.override("concretizer:solver", "clingo"):
+                        stock = measure(roots)
+                    with config.override("concretizer:solver", "maxsat"), patch.object(
+                        asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                    ):
+                        native = measure(roots)
+                    self.assertEqual(stock["backend"], "clingo")
+                    self.assertEqual(native["backend"], "maxsat")
+                    self.assertGreater(native["ipc_bytes"], 0)
+                    expected = [artifact.dag_hash()] if reuse else []
+                    for result in (stock, native):
+                        self.assertEqual(result["status"], "sat", result)
+                        self.assertEqual(result["eligible_hashes"], expected)
+                        self.assertEqual(result["reused_hashes"], expected)
+                    self.assertEqual(native["root_hashes"], stock["root_hashes"])
+                    self.assertEqual(native["nodes"], stock["nodes"])
+                    nodes = native["nodes"]
+                    m4, lib = native["root_hashes"]
+                    self.assertEqual([nodes[m4]["package"], nodes[lib]["package"]], roots)
+                    self.assertIs(nodes[m4]["variants"]["sigsegv"], not reuse)
+                    self.assertEqual(lib in {h for h, _, _ in nodes[m4]["edges"]}, not reuse)
+                    if reuse:
+                        self.assertEqual(m4, artifact.dag_hash())
+                    else:
+                        self.assertNotIn(artifact.dag_hash(), nodes)
+                    self.assertEqual(pathlib.Path(env.lock_path).read_bytes(), lock)
+            self.assertFalse(store.db.query_local())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_external_compiler_filter(self):

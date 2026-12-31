@@ -561,3 +561,15 @@ Two additional factory probes exposed distinct blockers:
   `zlib-ng %llvm@18` plus `py-llvmlite`, both graphs had 61 nodes, but
   native had 1 Clang and 46 GCC client edges vs stock's 46 and 1.
   All were accepted without retry. Counts alone would miss this.
+
+## P3.38 - Environment parity
+
+Integrated [forced re-concretization](dev-log-p336-force-qa.md) through
+`92b5d8bed630` and [environment path filters](dev-log-p338-reuse-path.md)
+through `5edd42069694`. Three combined tests passed in 146.224 s on
+clingo 5.5.0 LEGACY with fallback forbidden. The API and CLI agreed on
+retaining or replacing locked M4; an unsatisfiable `--force` left the
+lock byte-identical. An explicitly empty source exclusion superseded
+the global filter, and excluding the artifact restored `+sigsegv`
+without changing the source environment. Ruff, scoped formatting,
+compilation and whitespace passed. No production change needed.
