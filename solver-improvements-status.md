@@ -126,6 +126,11 @@ restarts. The frozen-reuse case went from 49 to 47 requests and 14 to
 all 64 reused hashes in the frozen case. This changes intermediate
 search, not just CPU per request. It is not a repeat-answer cache.
 
+**After search.** [P3.59](dev-log-p359-postsearch.md) measured 3.872 s
+from final reply to validated specs in one instrumented HPC100 solve,
+including 2.028 s assigning hashes. Caching duplicate labels saved some
+assembly CPU but did not reduce wait in either pair. No cache adopted.
+
 ### Additional controls
 
 [P3.40 samples](dev-log-maxsat.md#p340---large-factory-replay), `b33a33da41f5`:
