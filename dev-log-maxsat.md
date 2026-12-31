@@ -485,3 +485,19 @@ stock runtime tests passed in 2.41 s. Ruff, scoped formatting, targeted
 mypy and whitespace checks passed. This fixes repeated requests for the
 **same** root, not the two distinct clients needing different releases
 in one round.
+
+### Guarding tied incremental clingo optima
+
+Integrated [the clingo 5.5.0 branch](dev-log-p336-incremental-ties.md)
+through `cb8f02b66b0d`. Two guarded `mpileaks` sequences changed `shared`
+and `static` despite identical costs. One differed even on the **initial**
+grounding. The selected solver now uses fresh ASP for emitted multi-member
+`one_of` groups, including configured conflicts. A new cache namespace
+prevents earlier guarded answers from bypassing that check.
+
+The two original three-shot reproductions matched on the isolated
+branch. The combined tree passed 43 focused tests in 44.74 s and four
+independent QA checks in 5.226 s, including the expected FFTW diagnostics.
+Ruff, formatting, targeted mypy and whitespace checks passed. This
+guard does not establish uniqueness for other ties. Neither the default
+solver nor the `when_possible` path changed.

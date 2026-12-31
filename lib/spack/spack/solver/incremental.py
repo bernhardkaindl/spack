@@ -6,6 +6,7 @@
 
 import itertools
 import os
+from collections import defaultdict
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -136,7 +137,8 @@ class _Cache(asp.ConcretizationCache):
     """Isolate experimental answers and publish only after successful reconstruction."""
 
     def __init__(self, stock: asp.ConcretizationCache):
-        super().__init__(str(stock.root.parent / "clingo-incremental"), stock.entry_limit)
+        # Cache lookup precedes _prepare; older entries can contain a guarded one_of choice.
+        super().__init__(str(stock.root.parent / "clingo-incremental-v2"), stock.entry_limit)
         self.pending: Optional[Tuple[str, Answer, Dict]] = None
 
     def store(self, problem: str, answer: Answer, statistics: Any) -> None:
@@ -195,13 +197,29 @@ class _Driver(asp.PyclingoDriver):
             rules = asp._make_cache_key("", control_file_paths)
             if any(t in text for text in (problem_str, rules) for t in (_GUARD, "#include")):
                 return "reserved predicate or included rules"
+            module = compat.clingo()
+            members: Dict[Tuple[str, int], int] = defaultdict(int)
+            one_of = set()
             enabled: Set[str] = set()
             fixed = []
             for line in problem_str.split("\n"):
+                if line.startswith(("requirement_group_member(", "requirement_policy(")):
+                    fact = module.parse_term(line[:-1])
+                    if fact.name == "requirement_group_member":
+                        _, pkg, group = fact.arguments
+                        members[pkg.string, group.number] += 1
+                    else:
+                        pkg, group, policy = fact.arguments
+                        if policy.string == "one_of":
+                            one_of.add((pkg.string, group.number))
                 if line in facts:
                     enabled.add(line)
                 elif not line.startswith("% Spec: "):
                     fixed.append(line)
+            # Configured conflicts are one_of(spec, @:). Guards can change which tied
+            # variant wins even on the first shot, not just when reusing the control.
+            if any(members[key] > 1 for key in one_of):
+                return "multi-member one_of requirement"
             if required.difference(enabled, fixed) or forbidden.intersection(enabled):
                 return "missing or conflicting Boolean literal facts"
             program = _Program("\n".join(fixed), rules, tuple(sorted(facts)))
@@ -219,7 +237,6 @@ class _Driver(asp.PyclingoDriver):
             self.control, calls = self.previous.control, self.previous.calls
 
         with timer.measure("assign"):
-            module = compat.clingo()
             for index, fact in enumerate(program.facts):
                 symbol = module.Function(_GUARD, [module.Number(index)])
                 atom = self.control.symbolic_atoms[symbol]

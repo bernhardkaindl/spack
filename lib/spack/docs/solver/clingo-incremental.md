@@ -1,6 +1,6 @@
 # Clingo 5 and 6: replaying Spack variant edits
 
-## Opt-in edit sessions on legacy 5.5.0 (p332, p334, p335)
+## Opt-in edit sessions on legacy 5.5.0 (p332, p334, p335, p336)
 
 `clingo` remains the default. Select `concretizer:solver:clingo-incremental`
 and retain **one** [factory](../../spack/solver/__init__.py) instance for
@@ -29,8 +29,8 @@ four independent solver programs. The driver replaces each such fact `f` by
 guard is assigned from actual membership in the current input, including
 recipe copies of a literal's facts. No guard appears in the objective. With
 the assignments fixed, projecting away the guards leaves the original
-facts, rules and costs. This does not prove identical choices among tied
-optima.
+facts, rules and costs. **This does not preserve the choice between tied
+optima in general.** Use stock `clingo` when that choice must match.
 
 Each request gets a new selector, setup, callback, spec reconstruction and
 post-processing. The session retains the grounded control, its program
@@ -48,6 +48,28 @@ guarded facts and eight native calls per control. An interrupted solve is
 discarded; a fully diagnosed conflict with an exhausted optimum can be
 followed by another edit. Successful cache entries are published separately
 from stock clingo and only after validation.
+
+### Tied variant choices (p336)
+
+The first guarded solve and subsequent edits have both returned different
+variants and DAG hashes from stock at the **same proven cost**. The
+[p336 reproducer](../../../../dev-log-p336-incremental-ties.md) uses mock
+mpileaks with a conflict between `+shared` and `+static`. Changing `debug`
+or `fortran` exposed the difference. An exhausted `opt` solve reporting
+one optimum does not establish uniqueness.
+
+On a cache miss, any emitted `one_of` group with more than one member
+now forces `fresh` before grounding, even if its condition is inactive.
+This includes `packages.yaml` conflicts, encoded as `one_of` between the
+conflicting spec and `@:`. Single-member groups and `any_of` preferences
+do not by themselves disable edits. The new `clingo-incremental-v2`
+cache namespace excludes old answers that could bypass this check.
+
+This is a conservative exclusion, **not** a general tie detector.
+Recipe conflicts can still produce ties. The
+[regression tests](../../spack/test/concretization/core.py) use `optN`
+only on stock test controls to demonstrate distinct optimal variant maps.
+Production does not enumerate optima or run a second solve to compare.
 
 ### Comparing the actual factory paths
 
