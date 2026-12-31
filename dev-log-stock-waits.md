@@ -197,3 +197,70 @@ limits as above. The parent measured monotonic launch-to-exit wall time
 and collected child user plus system CPU and peak RSS via `getrusage`
 in a fresh launcher for each command. Lock waits, preflights and parity
 checks were outside the timings. Exactly eight measured commands, no retries.
+
+## Follow-up: clingo 5.5.0 versus corrected 6 on the same retained stack
+
+2026-12-31 · Both arms ran clean Spack `f6a31e1c6433`. **Legacy 5.5.0
+finished sooner in all six pairs.** Corrected 6 used less peak memory
+in every pair and shortened the wait *after* the MPI conflict preview,
+but users waited longer for that preview and for the command to exit.
+These are two pairs per workload on a shared host, not a general ranking.
+
+### Launch to exit
+
+Order indicates which binding ran first. Times are seconds, with 5.5
+always listed first in the value columns. The ratio is **5.5 time /
+fixed-6 time** from unrounded measurements; below 1 means 5.5 was faster.
+CPU and peak RSS are external child measurements as above.
+
+| Request | Order | 5.5 wall | Fixed 6 wall | Ratio | CPU (5.5 / 6) | Peak KiB (5.5 / 6) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `m4+sigsegv` | 5→6 | 13.943 | 14.540 | 0.9589 | 13.895 / 14.535 | 1,204,184 / 1,083,496 |
+| HPC100 | 5→6 | 38.620 | 42.135 | 0.9166 | 38.525 / 42.107 | 2,116,420 / 1,977,804 |
+| MPI conflict | 5→6 | 38.940 | 40.682 | 0.9572 | 38.686 / 40.592 | 2,115,856 / 1,977,824 |
+| `m4+sigsegv` | 6→5 | 13.085 | 14.685 | 0.8910 | 13.083 / 14.479 | 1,200,716 / 1,082,284 |
+| HPC100 | 6→5 | 36.264 | 41.569 | 0.8724 | 36.224 / 41.429 | 2,115,196 / 1,977,832 |
+| MPI conflict | 6→5 | 39.535 | 42.221 | 0.9364 | 39.441 / 42.141 | 2,115,240 / 1,977,716 |
+
+Ratios of mean wall times: **0.9248** for M4 (13.514 / 14.613 s),
+**0.8946** for HPC100 (37.442 / 41.852 s) and **0.9466** for the
+conflict (39.237 / 41.452 s).
+
+### Conflict preview to exit
+
+Same external stderr receipt boundary as above. On average, fixed 6
+reached the preview 4.485 s later and then took 2.271 s less to exit,
+leaving 2.214 s more total wait.
+
+| Order | To preview (5.5 / 6) | Ratio | After preview (5.5 / 6) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| 5→6 | 34.264 / 38.556 | 0.8887 | 4.675 / 2.127 | 2.1985 |
+| 6→5 | 35.253 / 39.933 | 0.8828 | 4.282 / 2.288 | 1.8712 |
+| Mean | 34.759 / 39.244 | 0.8857 | 4.478 / 2.207 | 2.0289 |
+
+### Output and controls
+
+* Checked all 24 raw streams and 12 exit codes. The eight successes exited
+  0 with empty stderr. Ordered JSON stdout matched byte for byte per
+  workload: 10,405 bytes for M4 and 8,085,269 for HPC100. Checked ordered
+  root hashes, node records, graph closure, flags, dependency types,
+  virtuals and typed variants against the upstream API graphs. M4 had
+  9 nodes and 29 edges, HPC100 had 395 and 3,102.
+* **Conflict stderr was not byte-identical across bindings.** All four
+  conflicts exited 1 with empty stdout and a 1,950-byte report, identical
+  within each binding. Both fixed-6 runs reproduced the difference in
+  `dev-log-stock-warm-cli.md` at `6ffd06407ace`: in explanation 5,
+  `required because netcdf-c+mpi requested explicitly` moved from line 25
+  to 19, last to first among sibling causes. Every other byte matched.
+  No lines were filtered or sorted.
+* Only `PYTHONPATH` changed between arms. Separate preflights checked
+  the actual modules, mapped objects, versions and effective settings.
+  Fixed 6.0.0 used clingo `5f6132db2438` with clasp `6563e046f523`;
+  checked build IDs and SHA-256 (prefixes `0ac5678463c21c22` for the
+  extension and `880cb353a8ba78df` for `libclingo.so`), not just the
+  version string. Legacy used the pinned 5.5.0 objects above.
+* Same `solve -j` launcher, fixture, per-pair lock and resource limits.
+  One excluded legacy `zlib` warm-up. Compiler and recipe indexes kept
+  their hashes and mtimes. Each run used a fresh source-only CPython
+  3.12.3 process with no bootstrap, answer cache, trace, solver timers
+  or in-process observers. No retries.
