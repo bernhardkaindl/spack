@@ -5,13 +5,17 @@
 """QA only: bin/spack -m python share/spack/qa/check_clingo_optima.py."""
 
 import contextlib
+import pathlib
+import runpy
 import time
 import unittest
+from unittest.mock import patch
 
 import spack.context
 import spack.solver
-from spack.solver import asp, compat
+from spack.solver import asp, compat, incremental
 from spack.spec import Spec
+from spack.util.timer import NullTimer
 
 
 class Declined(RuntimeError):
@@ -37,6 +41,7 @@ class ObservableOptimum:
         if (
             not ctl.enable_enumeration_assumption
             or options.project != "no"
+            or options.enum_mode != "auto"
             or self.limit not in (1, 2)
             or self.optima
         ):
@@ -51,10 +56,16 @@ class ObservableOptimum:
             absent = model.symbols(shown=True, complement=True)
             if any(compat.symbol_name(s) == "error" for s in present):
                 for lit, symbol in self.driver._diagnostic_atoms():
+                    if not lit:
+                        raise RuntimeError(f"unnumbered diagnostic atom: {symbol}")
                     (present if model.is_true(lit) else absent).append(symbol)
             self.optima.append((tuple(model.cost), frozenset(present)))
             if len(self.optima) == 1:
                 self.first_proven = start
+                self.guards = {
+                    a.symbol.arguments[0].number: model.is_true(a.literal)
+                    for a in ctl.symbolic_atoms.by_signature(incremental._GUARD, 1)
+                }
                 on_model(model)
                 # A strict superset is also a different answer. Block both polarities.
                 clause = [(s, False) for s in present] + [(s, True) for s in absent]
@@ -86,6 +97,103 @@ class ObservableOptimum:
         ):
             raise Declined("incomplete proof")
         self.tail_s = time.perf_counter() - self.first_proven
+
+
+def stock_settings(stack):
+    ctx = spack.context.default()
+    for key, value in (
+        ("solver", "clingo"),
+        ("concretization_cache:enable", False),
+        ("reuse", False),
+        ("unify", True),
+        ("duplicates:strategy", "minimal"),
+        ("timeout", 15),
+        ("error_on_timeout", True),
+    ):
+        stack.enter_context(ctx.config.override(f"concretizer:{key}", value))
+    return ctx
+
+
+def aba(first, edit, *, guarded):
+    """Three uncached QA requests. The caller supplies a two-member requirement policy."""
+    if (
+        compat.clingo_flavor() is not compat.ClingoFlavor.LEGACY
+        or compat.clingo().__version__ != "5.5.0"
+    ):
+        raise Declined("requires legacy clingo 5.5.0")
+    qa = runpy.run_path(str(pathlib.Path(__file__).with_name("clingo_incremental.py")))
+    native = previous = requested = None
+    assignments = {}
+    models = []
+    check_errors = asp.ErrorHandler.raise_if_errors
+
+    def observe(handler):
+        models.append(handler.model)
+        return check_errors(handler)
+
+    def prepare(setup, text, paths, timer):
+        nonlocal native, previous, requested
+        with timer.measure("incremental"):
+            # Require a production *decline*. Replay the guarded facts only in this QA run.
+            check = incremental._Driver(solver._conc_cache, None)
+            reason = check._prepare(setup, text, paths, NullTimer())
+            if reason != "multi-member one_of requirement":
+                raise Declined(f"expected the one_of exclusion, got {reason or check.route}")
+            facts, required, forbidden = incremental._edit_facts(setup)
+            lines = text.split("\n")
+            if not required.issubset(lines) or forbidden.intersection(lines):
+                raise Declined("missing or conflicting literal facts")
+            fixed = "\n".join(x for x in qa["statements"](text) if x not in facts)
+            program = incremental._Program(
+                fixed, asp._make_cache_key("", paths), tuple(sorted(facts))
+            )
+            enabled = facts.intersection(lines)
+
+        if native is None:
+            solver.route = "qa-initial"
+            load(setup, program.guarded(), [], timer)
+            native, previous = driver.control, program
+        elif program != previous or requested == required:
+            raise Declined("expected a Boolean edit of the same program")
+        else:
+            solver.route = "reuse"
+            driver.control = native
+        requested = required
+        with timer.measure("assign"):
+            for i, fact in enumerate(program.facts):
+                symbol = compat.clingo().Function(incremental._GUARD, [compat.clingo().Number(i)])
+                atom = native.symbolic_atoms[symbol]
+                if atom is None or not atom.is_external:
+                    raise Declined(f"lost external {symbol}")
+                assignments[i] = fact in enabled
+                native.assign_external(symbol, assignments[i])
+        driver.control = ObservableOptimum(driver)
+
+    with contextlib.ExitStack() as stack:
+        solver = spack.solver.create_solver(context=stock_settings(stack))
+        if type(solver) is not asp.Solver:
+            raise Declined("expected the stock solver")
+        driver = solver.driver
+        load = driver._load_and_ground
+        if guarded:
+            stack.enter_context(patch.object(driver, "_load_and_ground", prepare))
+        stack.enter_context(patch.object(asp.ErrorHandler, "raise_if_errors", observe))
+        rows = []
+        for i, root in enumerate((first, edit, first)):
+            (row,) = qa["factory_request"](solver, [root], i - 1)
+            (model,) = models
+            models.clear()
+            out = row["outcome"]
+            out["model"] = sorted(map(str, model))
+            if guarded:
+                proof = driver.control
+                if proof.guards != assignments or proof.control is not native:
+                    raise Declined("model does not match the assigned guards or control")
+                if proof.optima != [(tuple(out["cost"]), frozenset(model))]:
+                    raise Declined("stock callback did not see the proved optimum")
+                row.update(guards=proof.guards, block=proof.block_size, tail_s=proof.tail_s)
+            rows.append(row)
+        return rows
 
 
 class TestObservableOptimum(unittest.TestCase):
@@ -157,16 +265,8 @@ class TestObservableOptimum(unittest.TestCase):
     def test_mpileaks(self):
         conditional = {"conflict": [{"spec": "+static+shared", "when": "+debug"}]}
         always = {"require": [{"one_of": ["+shared+static", "@:"]}]}
-        ctx = spack.context.default()
         with contextlib.ExitStack() as stack:
-            for key, value in (
-                ("solver", "clingo"),
-                ("concretization_cache:enable", False),
-                ("reuse", False),
-                ("timeout", 10),
-                ("error_on_timeout", True),
-            ):
-                stack.enter_context(ctx.config.override(f"concretizer:{key}", value))
+            ctx = stock_settings(stack)
             for root, policy, tied in (
                 ("mpileaks+debug", conditional, True),
                 ("mpileaks~fortran", always, True),
@@ -207,6 +307,18 @@ class TestObservableOptimum(unittest.TestCase):
                         pairs.add((variants["shared"], variants["static"]))
                     want = {("True", "False"), ("False", "True")} if tied else {("True", "True")}
                     self.assertEqual(pairs, want)
+
+    def test_guarded_conflict_and_restore(self):
+        policy = [{"one_of": ["+shared", "~shared"]}, "~optimize"]
+        with spack.context.default().config.override("packages:zlib:require", policy):
+            stock = aba("zlib~optimize", "zlib+optimize", guarded=False)
+            shots = aba("zlib~optimize", "zlib+optimize", guarded=True)
+        self.assertEqual([r["call"] for r in shots], [0, 1, 2])
+        self.assertEqual([r["outcome"] for r in stock], [r["outcome"] for r in shots])
+        self.assertEqual(shots[0]["outcome"], shots[2]["outcome"])
+        self.assertNotEqual(shots[0]["guards"], shots[1]["guards"])
+        self.assertEqual(shots[0]["guards"], shots[2]["guards"])
+        self.assertIn("required because", shots[1]["outcome"]["diagnostic"])
 
 
 if __name__ == "__main__":

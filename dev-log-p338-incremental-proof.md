@@ -131,3 +131,42 @@ exhausted with just `+shared+static` and was accepted.
 * Ruff lint and formatting and Python 3.8 grammar passed; the editor
   syntax checker timed out. The mock evidence permits one small builtin
   A/B/A. There is **no** production change or evidence of scale yet.
+
+## 2026-12-31 - mock integration at `eab63765f327`
+
+Before the builtin run, checked the actual main callbacks on a guarded
+mock `zlib~optimize` / `zlib+optimize` / restore. Used
+`packages:zlib:require: [{one_of: ["+shared", "~shared"]}, "~optimize"]`.
+Production preflight excluded all three. In a separate QA process used
+`_edit_facts` and `_Program.guarded()` on the generated inputs and
+wrapped the grounded control for **one** `optN` solve per request. No
+ordinary solve in the proof process. The stock callback sees the first
+proved model; a decline raises on leaving the solve handle, before
+diagnosis, caching or DAG reconstruction.
+
+* SAT / diagnosed conflict / SAT; stock calls 0/0/0, QA calls 0/1/2.
+  **3/3 exact matches**, including the entire model sent to
+  `ErrorHandler` (56/579/56 symbols as multisets), all 37 costs,
+  variants, hashes, and **byte-identical** diagnostic text including
+  both cause branches. Checked all ten external truth values in each
+  proved model. Each shot exhausted with one proved model.
+* Block lengths 621/1,358/534. The shown **complement** need not have
+  the same size even on restored A. Recompute it and the diagnostic
+  literals on every shot, never reuse a block or a prior verdict.
+  Measured from entry into the first proved callback to proof return,
+  including callback and statistics: 5.94/36.78/1.93 ms. One noisy
+  check of the integration and diagnostic path, not a speed claim.
+
+The [QA check](share/spack/qa/check_clingo_optima.py) now includes this
+bounded `aba()` replay and a regression for the whole conflict sequence.
+It requires the existing production exclusion, never selects an
+alternative production backend, and compares actual guard truth to the
+current input in the native callback. Guarded `incremental` timing now
+includes the **extra preflight** as well as rebuilding the QA partition.
+The harness aborts the stream on a decline; it does not implement a
+fallback solver. No global installation or cache reads for answers.
+
+Rechecked the mock JSON: eight of ten guards changed, diagnostic 415
+bytes. `bin/spack -m python share/spack/qa/check_clingo_optima.py -v`:
+**4 passed in 2.727 s**, including the expected pair of printed zlib
+conflicts. Ruff check, format check and Python 3.8 grammar passed.
