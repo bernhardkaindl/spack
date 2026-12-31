@@ -61,3 +61,50 @@ dictionaries. Test whether one lookup per package class and variant name
 the same name can have different applicable definitions on another spec,
 and validators can reject different value combinations. No code change
 at this checkpoint.
+
+## 2026-12-31 - private definition lookup trial
+
+Patched the two methods in memory, not the repository. On a non-reserved
+variant, look up `(pkg_cls, variant.name)` in a dictionary owned by that
+`SpecClauseGenerator`. On a miss use the original presence check and
+ordered, override-resolved definitions. On every call use the original
+intersection, validation, error and value-recording logic.
+
+The profile now counted **3,510** presence checks and definition lookups
+each, down 38,416 (91.6%). The keys covered 1,198 package classes; 22
+keys had multiple definitions. Still 41,926 prevalidations, 42,512
+intersections and 42,487 validations. Cumulative prevalidation under
+`cProfile` fell from 1.323 to 0.808 s; this is not an uninstrumented gain.
+
+### Setup seconds, stock / prototype
+
+New solver each time. No profiler in the pairs. Collected garbage before
+each call. Warm: one process after the profile, alternating first arm.
+Fresh: separate interpreters with the private recipe indexes on disk,
+two orders each for A and B. B changes only the first root to `hdf5~mpi`.
+
+| Input | First | Process CPU | Wall |
+| --- | --- | ---: | ---: |
+| Warm A | Stock | 3.510 / 3.356 | 3.530 / 3.359 |
+| Warm A | Prototype | 3.481 / 3.392 | 3.485 / 3.395 |
+| Warm A | Stock | 3.714 / 3.546 | 3.756 / 3.562 |
+| Warm A | Prototype | 3.575 / 3.526 | 3.577 / 3.538 |
+| Fresh A | Stock | 5.919 / 5.680 | 5.952 / 5.713 |
+| Fresh A | Prototype | 5.691 / 5.764 | 5.696 / 5.790 |
+| Fresh B | Stock | 6.022 / 5.950 | 6.155 / 5.976 |
+| Fresh B | Prototype | 5.888 / 5.949 | 6.005 / 5.993 |
+
+All raw and sorted ASP, control files, inventories and key IDs matched
+their respective references exactly. B has 33,014,551 raw / 32,908,620
+sorted bytes and key prefix `25ngkhbyif`. Warm setup improved in all
+four pairs: median paired CPU saving **0.121 s (3.46%)**, wall 0.130 s
+(3.71%). But the second process used less CPU in **every** fresh pair
+regardless of arm. Fresh median CPU reduction was just 0.08% across A
+and B. This does **not** establish a win on independent CLI launches.
+
+Decision gate: compare six alternating A pairs starting each setup from
+the same process snapshot before recipe expansion, still running the
+entire setup and checking both byte streams. Look for at least 0.1 s
+median paired CPU reduction with at least five pairs improving. Otherwise
+stop at evidence. A positive result still needs actual solve and edit
+parity before a production change.
