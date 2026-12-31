@@ -8,6 +8,13 @@ are useful experiments, but neither consistently reduces user wait while
 preserving Spack's answers. A changed variant anywhere in the graph is
 a regression, even at equal cost.
 
+**Production priority: improve the existing clingo path first.**
+The [stock branch series](#stock-clingo-production-series) starts from
+upstream `c43c00b73ec7`, not the experimental solver branch. It begins
+with a private reproducer. Setup work matters even on a hit: the clean
+HPC100 repeat spent **6.616 of 9.885 API seconds** generating ASP.
+Testing another clingo build is useful for native stalls, not those hits.
+
 * **MaxSAT** is the strongest candidate for a new, expensive solve. It
   won on the first 100-root HPC solve and both small M4 requests below.
   But it lost on the large stock cache hit. It still [needs clingo](lib/spack/docs/solver/maxsat-settings.md)
@@ -36,6 +43,34 @@ linked development logs. **Ratio = stock seconds / selected seconds**;
 above 1 is faster. Wait change is `(selected / stock - 1) * 100`.
 Times include fallback when it happened. Do not compare rows from different
 timing boundaries or add speedups across workloads.
+
+### Stock clingo production series
+
+1. [Capture and replay](dev-log-stock-trace.md), `solver/stock-trace`
+   (`5c38de481d1f`): reproduce the actual native input before changing
+   solvers. No new default, solver selection or upload.
+2. `solver/stock-setup`: bisect simple version ranges and share one
+   configured compiler inventory inside each ASP setup. Keep the
+   [setup and driver results](#shared-clingo-setup-and-driver-memory)
+   distinct from full command performance.
+
+[Clean upstream reference](dev-log-stock-measurements.md), clingo 5.5.0,
+launch to answer or fully reported exception: M4 **19.532 / 5.036 s**
+and HPC100 **45.722 / 10.901 s** cold / repeat; HPC100 MPI conflict
+**49.367 s** cold. Both repeats were real hits, the failure a miss
+without a store. These are fresh reference samples, not a comparison
+against the experimental branch's older numbers.
+
+**Try another clingo build, not an unqualified “latest”.** The CI pin
+[spack/spack#53554](https://github.com/spack/spack/pull/53554) is
+`6.0.0.post93`, which *predates* the regression in `.post94` and `.post95`.
+The [potassco/clingo#738 fix](https://github.com/potassco/clasp/commit/6563e046f52319db57576aab4f57e00f85bf9bfd)
+is in clasp, independent of Spack's diagnostic backend fix. Test a
+known build in a separate process against the original saved program.
+Disable the answer cache for both full solves: the cache key does
+**not** distinguish clingo builds. Compare the entire graph and
+diagnostics, not just costs. This is ordinary stock solving, **not**
+the incremental backend.
 
 ### When does the MaxSAT repeat penalty matter?
 
@@ -369,7 +404,7 @@ a current factory speedup. No current builtin edit win is established.
   changes public API equality and CLI output. Stopped before the edit;
   do not use this QA proof to bypass the production guard.
 
-### Shared clingo setup and driver memory
+## Shared clingo setup and driver memory
 
 [P3.56](dev-log-p356-clingo-setup.md) reuses ordered variant definitions
 within one ASP setup. It reduced HPC100 lookups from 41,926 to 3,510,
@@ -405,6 +440,9 @@ does not speed up the first error or establish a faster solve. A faster
 ASP join changed the printed explanation and was rejected.
 
 ## Investigating a slow or stuck solve
+
+For the upstream-based branches, use the [stock instructions](dev-log-stock-trace.md).
+The rest of this section describes the experimental branch.
 
 Use `spack solve --trace-dir NEW-DIR` with the original settings and
 roots. The last event distinguishes setup, grounding, search, fallback

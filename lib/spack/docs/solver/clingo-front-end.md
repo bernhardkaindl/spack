@@ -1,5 +1,19 @@
 # Reducing repeated work in Spack's clingo front end
 
+## Stock-first integration
+
+The production series is based on Spack `c43c00b73ec7`, without either
+experimental backend. [First capture the problem](../../../../dev-log-stock-trace.md)
+and measure [untouched stock](../../../../dev-log-stock-measurements.md).
+Keep instrumentation opt-in. A command-scoped recorder covers serial
+rounds, not parallel jobs. A developer can replay a completed native
+input even if the original load, grounding or search never finishes.
+Replay does not substitute for a full Spack comparison: it intentionally
+omits recipe expansion, Python model callbacks, reconstruction and
+message formatting. Cache hits have no native program to replay.
+
+## Invariants
+
 The inputs to clingo, their order and the optimization policy are unchanged.
 The initial changes addressed three kinds of repeated work:
 

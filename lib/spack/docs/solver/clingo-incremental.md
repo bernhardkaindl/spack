@@ -452,6 +452,27 @@ both clingo and clasp; this does not identify the defective component or
 establish behavior at the untested tip. Do not rely on an in-process Python
 exception handler to recover from a native crash.
 
+### A different build is not an incremental solver
+
+[potassco/clingo#738](https://github.com/potassco/clingo/issues/738)
+reports a preprocessing crash with `#edge` and `#minimize` in `.post94`
+and `.post95`. [Spack's CI pin](https://github.com/spack/spack/pull/53554)
+selects the **earlier** `.post93`, not a build of the
+[clasp correction](https://github.com/potassco/clasp/commit/6563e046f52319db57576aab4f57e00f85bf9bfd).
+That correction defers initial acyclicity propagation. The separate
+[Spack backend lifetime change](https://github.com/spack/spack/pull/53553)
+is required for explanations on newer builds. Neither change establishes
+that every slow request is a crash, or that the original `.post95`
+HPC100 crash had the same cause.
+
+Use the [stock trace and replay workflow](../../../../dev-log-stock-trace.md)
+before changing binaries. Compare one-shot native work in new processes,
+then run stock Spack with isolated caches, identical recipes, configuration
+and inventory. Report the native version **and** wheel build or source
+revisions. A cache hit bypasses clingo entirely; do not attribute one to
+a faster binary. No change to the 5.5-only guarded session follows from
+an improvement on a fresh control.
+
 ## Experiment and correctness boundary
 
 1. Run each request with a fresh [ASP solver](../../spack/solver/asp.py) and
