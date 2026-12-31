@@ -164,6 +164,16 @@ correctly used fresh clingo for **every** request. The historical 52.47 to
   changes public API equality and CLI output. Stopped before the edit;
   do not use this QA proof to bypass the production guard.
 
+### Shared driver memory
+
+[P3.46](dev-log-p346-clingo-models.md) now keeps the first minimum of
+cost and ordered symbols, including hidden diagnostic atoms, and counts
+every callback. This applies to stock, incremental clingo and MaxSAT
+retries. On the ten-root HDF5 failure, the prototype reduced retained
+symbol lists from 33.36 to 4.29 MiB. Peak RSS fell by 19-21 MiB (about
+1%). Neither wall time nor CPU consistently improved. Counting callbacks
+correctly does not make two different searches enumerate the same models.
+
 ## Investigating a slow or stuck solve
 
 Use `spack solve --trace-dir NEW-DIR` with the original settings and

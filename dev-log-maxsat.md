@@ -996,3 +996,14 @@ domain widening, Clang/Fortran and locked edits. The first run included
 a mock-only provider test against builtin by mistake; all five mock
 controls passed with `spack -m python` in 1.318 s. Ruff, scoped formatting,
 Python 3.8 grammar, compilation, targeted mypy and whitespace passed.
+
+### Bounded clingo callback retention
+
+Integrated [P3.46](dev-log-p346-clingo-models.md) through `cefa45c3bd48`.
+The shared driver retains the first minimum (including hidden causes),
+not all losing models. Its separate callback count is per invocation.
+The two ten-root conflict pairs saved about 1% of peak RSS. No consistent
+latency gain or incremental eligibility change. On the merged tree,
+29 tests passed in 27.06 s covering timeouts, retained symbols,
+diagnostics, interrupts, incremental edits, cache and MaxSAT retries.
+Ruff, format, mypy, Python 3.8 grammar, compilation and whitespace passed.
