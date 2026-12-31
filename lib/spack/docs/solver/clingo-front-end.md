@@ -15,9 +15,10 @@ message formatting. Cache hits have no native program to replay.
 The upstream-based series now includes [setup](../../../../dev-log-stock-setup.md),
 [bounded callback retention](../../../../dev-log-stock-models.md) and
 [one-pass explanation indexing](../../../../dev-log-stock-diagnosis.md),
-then [V6 diagnostic display](../../../../dev-log-stock-display.md) and
-[native startup tracing](../../../../dev-log-stock-native-wait.md).
-The combined branch `solver/stock-native-wait` retains stock's full diagnostic
+then [V6 diagnostic display](../../../../dev-log-stock-display.md),
+[native startup tracing](../../../../dev-log-stock-native-wait.md) and
+[cache completion checks](../../../../dev-log-stock-timeout-cache.md).
+The combined branch `solver/stock-timeout-cache` retains stock's full diagnostic
 **input**. It does **not** include the research
 branch's legacy-only fact projection, incremental guards or MaxSAT
 fallback machinery. Separate the effect of these Python changes at fixed
@@ -31,6 +32,16 @@ timeout. A one-second strict timeout on HPC100 spent 5.240 s getting a
 handle before the driver detected expiry. No periodic `clingo.wait` is
 possible during that interval. Keep both boundaries in live traces and
 primary replay; do not infer a hang or a contradiction from a timeout.
+
+With `error_on_timeout: false`, a caller can receive a usable but
+suboptimal model. A `complete` trace event means the operation returned,
+not that clingo proved optimality. The program key does not include a
+deadline. Before accepting **or storing** an answer, require the search
+summary to show exhaustion and zero signal. A missing or incomplete
+summary is a cache miss, including for older entries. Use the stored
+statistics on a hit; do not load a native binding to validate them.
+A completed search can replace a stale entry normally. This protects
+later solves, not an environment lock already written by the caller.
 
 The answer key describes the generated program and rules, **not** the
 clingo build. In the [CLI exposure check](../../../../dev-log-p374-repeat-exposure.md)
@@ -64,7 +75,10 @@ upgrade is transparent. In [deliberately tied mock requests](../../../../dev-log
 the two V6 builds chose the same variants as each other but different
 ones from 5.5.0 in six of eight cases. The same 24 answers matched
 between upstream and the stock series when the binding was held fixed.
-Check the typed graph even when the model counts happen to match.
+On the [builtin openPMD control](../../../../dev-log-stock-real-ties.md),
+all six searches matched on 475 typed variants, 88 nodes and 650 edges
+under two duplicate policies. Neither sample estimates how often choices
+change. Check the typed graph even when the model counts happen to match.
 
 ## Invariants
 
@@ -94,6 +108,13 @@ answers, cache routes and printed failures matched, but cold HPC100 took
 took longer with identical search counts. M4 cache hits and the interval
 after the first conflict message improved in both runs; the large cache
 hit and peak RSS were mixed. This does not establish an overall gain.
+
+In [uninstrumented CLI pairs](../../../../dev-log-stock-waits.md#follow-up-untraced-cli-waits-with-warm-indexes-and-no-answer-cache)
+through `21aa83b84497`, the complete HPC100 JSON, conflict report and
+exit codes matched upstream. With warm indexes and caching off, the
+successful request changed by +0.216 and -0.962 s. The conflict finished
+4.900 and 4.933 s sooner, including 4.338 s less after the preview in
+each pair. This measures the combined changes, not one specific layer.
 
 ### Earlier component measurements
 
@@ -153,16 +174,18 @@ in search or a demonstrated reduction in independent CLI launch times.
 
 ## Repeating a failed request
 
-The answer cache does **not** remember the [HPC100 MPI conflict](../../../../dev-log-p362-clingo-failure.md).
-With shipped defaults, stock took 42.089 / 37.419 s cold / repeat and
-`clingo-incremental` took 42.763 / 38.760 s in fresh processes. The
+The answer cache does **not** remember the [HPC100 MPI conflict](../../../../dev-log-p372-shipped.md#follow-up--three-way-hpc100-conflict-at-the-exception-boundary).
+With shipped defaults at `b4269d15b874`, stock took 40.723 / 37.113 s
+cold / repeat and `clingo-incremental` took 41.792 / 36.345 s from
+launch to catching the exception in fresh processes. The
 repeats read recipe indexes and compiler output, but all four requests
 missed the answer cache. The incremental guard chose `fresh` twice.
 Clingo found an optimal model **with errors**. `ErrorHandler` printed the
 initial conflict, derived the causes on a second control and raised before
 `_run_clingo` could return an `Answer`. Neither cache published anything.
 
-Primary load, ground and solve cost 26.1-26.7 s on repeat. This warrants
+In the [earlier P3.62 check](../../../../dev-log-p362-clingo-failure.md),
+primary load, ground and solve cost 26.1-26.7 s on repeat. This warrants
 checking how often *identical* failures recur. It does not justify treating
 an exception or an existing answer-cache key as proof of a conflict.
 
@@ -301,6 +324,11 @@ of lists. Both cases matched the ordered winning symbols, costs and search
 counts; both diagnostic passes and the successful DAG matched stock.
 These small samples show a retention benefit, **not** faster search.
 See the [P346 measurements](../../../../dev-log-p346-clingo-models.md).
+
+Separately, [releasing temporary buffers earlier](../../../../dev-log-stock-buffer-checks.md)
+saved 1.418% and 1.417% of peak RSS on the HPC100 conflict, below the
+3% target in both orders. A single successful cache hit saved 9.73%.
+The candidate matched all eight requests but is **not** in the series.
 
 ## Testing hidden literals
 

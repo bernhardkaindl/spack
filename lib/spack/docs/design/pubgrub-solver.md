@@ -25,7 +25,10 @@ original workload before testing another binding. [Changing just the
 clingo build](../../../../dev-log-stock-version-ties.md) can change
 optimal variant choices; hold the build fixed when evaluating Spack
 changes. Neither a cache hit nor a different binary demonstrates reuse
-of a grounded control.
+of a grounded control. [Best-effort timeout answers](../../../../dev-log-stock-timeout-cache.md)
+belong to the current request only. The [experimental port](../../../../dev-log-p377-timeout-cache.md)
+applies the same completion check to stock retries and incremental
+cache entries; it does not cache native MaxSAT answers.
 
 ## Original PubGrub hypothesis
 

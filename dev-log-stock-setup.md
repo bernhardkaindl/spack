@@ -33,3 +33,20 @@ records earlier setup-only measurements. Compare the new series with
 [unchanged upstream](dev-log-stock-measurements.md) using identical
 generated programs, recipes and inventory, not a faster cached answer
 from a different build.
+
+## Remaining cold setup work
+
+On `21aa83b84497` profiled the [HPC100 fixture](dev-log-stock-measurements.md)
+offline on CPython 3.12.3. Stopped at the actual cache lookup, before
+loading clingo. Both completed profiles matched the reference: 33,014,549
+bytes raw ASP, 32,908,618 ordered and 33,051,484 including the five
+ordered rule files. The first QA comparison incorrectly sorted physical
+lines of raw output. Statements can span lines; this failed on the
+reference itself. Compared against the saved ordered program and entire
+key instead.
+
+Building cold provider and tag indexes during compiler configuration
+imported 9,232 builtin recipes. The later setup cost was spread over
+package rules, condition and spec clauses, and dependency traversal.
+Profiler overhead and generation-2 collections affected individual
+timings. No additional production change or speedup inferred.

@@ -47,7 +47,10 @@ fresh control. There is a limit of 80
 guarded facts and eight native calls per control. An interrupted solve is
 discarded; a fully diagnosed conflict with an exhausted optimum can be
 followed by another edit. Successful cache entries are published separately
-from stock clingo and only after validation.
+from stock clingo and only after validation. The [shared driver](../../../../dev-log-p377-timeout-cache.md)
+also requires an exhausted, signal-free search to accept an old entry or
+queue a new one for publication. This is not enough to retain a control:
+the call count and reported optimum must still pass the session checks.
 
 ### Tied variant choices (p336)
 
@@ -299,6 +302,12 @@ both cold requests used fresh controls. Identical repeats hit isolated
 answer caches; they did not exercise guard reassignment or avoid setup.
 HPC100 took 42.066 / 10.600 s to specs vs 41.685 / 10.611 s for stock.
 The 11 ms difference between the two hits is not an incremental win.
+
+On the [same-revision HPC100 conflict](../../../../dev-log-p372-shipped.md#follow-up--three-way-hpc100-conflict-at-the-exception-boundary),
+all four clingo requests missed and ran both controls. Incremental chose
+`fresh` twice. Cold plus repeat totaled 78.137 s vs 77.836 s stock to the
+exceptions, with byte-identical reports. Neither a new grounding nor a
+warm recipe index is reuse of a live clingo session.
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and
 store configuration in both processes. The [QA driver](../../../../share/spack/qa/clingo_incremental.py)

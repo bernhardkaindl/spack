@@ -8,6 +8,11 @@ we can reproduce the decision inputs on a new request. A stock retry must
 still see exactly the stock cache and original inputs. This is a blocker
 for a default switch, not a reason to disable caching for the reference.
 
+On a [clingo retry](../../../../dev-log-p377-timeout-cache.md) the shared
+driver rejects old answers without evidence of a completed search and
+does not publish an interrupted incumbent. This applies even if the
+caller accepts a best-effort result. It does not change native eligibility.
+
 The [shipped-cache comparison](../../../../dev-log-p343-default-perf.md)
 found that a second HPC100 request took 24.762 s with MaxSAT vs 11.643 s
 with stock. MaxSAT repeated 53 exchanges and 13 domain restarts. Worker
