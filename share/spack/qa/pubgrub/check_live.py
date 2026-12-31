@@ -7,6 +7,7 @@
 import contextlib
 import functools
 import io
+import json
 import pathlib
 import runpy
 import subprocess
@@ -35,6 +36,7 @@ import spack.traverse
 import spack.variant
 from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
 from spack.main import SpackCommand
+from spack.solver import trace
 from spack.solver.maxsat import adapter as live
 from spack.solver.maxsat import encoding
 from spack.spec import Spec
@@ -1741,6 +1743,85 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertEqual(result.specs, partial.specs)
                 self.assertIn("validate", output.getvalue())
                 self.assertEqual(output.getvalue().count("MaxSAT statistics:"), 2)
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_metadata_trace(self):
+        config = spack.config.CONFIG
+        inputs = [Spec("netcdf-c~shared")]
+        with tempfile.TemporaryDirectory() as tmp, config.override(
+            "concretizer:solver", "maxsat"
+        ), config.override("concretizer:reuse", False), patch.object(
+            asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+        ):
+            path = pathlib.Path(tmp) / "trace"
+            solver = spack.solver.create_solver(context=spack.context.default())
+            expected = solver.solve(inputs).specs
+            with contextlib.redirect_stderr(io.StringIO()) as progress, trace.capture(
+                str(path), dump_inputs=False, config=config, specs=inputs
+            ):
+                result, _, stats = solver.solve_with_stats(inputs)
+            self.assertEqual(result.specs, expected)
+            log = (path / "events.jsonl").read_text()
+            self.assertNotIn("netcdf", log + progress.getvalue())
+            self.assertEqual(list(path.iterdir()), [path / "events.jsonl"])
+            phases = [json.loads(line)["phase"] for line in log.splitlines()]
+            self.assertLess(phases.index("maxsat.inventory"), phases.index("maxsat.start"))
+            self.assertLess(phases.index("maxsat.expand"), phases.index("maxsat.request"))
+            self.assertGreater(stats["restarts"], 0)
+            self.assertEqual(phases.count("maxsat.restart"), stats["restarts"])
+            self.assertEqual(phases.count("maxsat.prepare-request"), stats["rounds"])
+            for i, phase in enumerate(phases):
+                if phase == "maxsat.request":
+                    self.assertEqual(phases[i - 1], "maxsat.prepare-request")
+                elif phase == "maxsat.restart":
+                    self.assertEqual(phases[i + 1], "maxsat.expand")
+            self.assertEqual(
+                phases[-5:],
+                [
+                    "maxsat.reconstruct",
+                    "maxsat.hash",
+                    "maxsat.check-graph",
+                    "maxsat.validate",
+                    "complete",
+                ],
+            )
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_interrupt_during_expansion(self):
+        config = spack.config.CONFIG
+        inputs = [Spec("m4+sigsegv")]
+        expand = live.Metadata.expand
+
+        def interrupt(metadata, key, index):
+            if key == "root":
+                return expand(metadata, key, index)
+            event = json.loads((path / "events.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(event["phase"], "maxsat.expand")
+            self.assertEqual(event["frames"], 1)
+            frontier = worker / f"frontier-{event['frontier']:06d}.json"
+            pending = json.loads(frontier.read_text())
+            self.assertEqual(pending[0], [key, index])
+            self.assertEqual(len(pending), event["pending"])
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp, config.override(
+            "concretizer:solver", "maxsat"
+        ), config.override("concretizer:reuse", False), patch.object(
+            live.Metadata, "expand", interrupt
+        ):
+            path = pathlib.Path(tmp) / "trace"
+            worker = path / "maxsat-0001"
+            solver = spack.solver.create_solver(context=spack.context.default())
+            with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stderr(
+                io.StringIO()
+            ), trace.capture(str(path), dump_inputs=True, config=config, specs=inputs):
+                solver.solve(inputs)
+            log = (path / "events.jsonl").read_text()
+            self.assertNotIn("sigsegv", log)
+            self.assertEqual(json.loads(log.splitlines()[-1])["phase"], "interrupted")
+            self.assertEqual(list(worker.glob("*.jsonl")), [worker / "000001.jsonl"])
+            self.assertTrue(all(not p.stat().st_mode & 0o077 for p in path.rglob("*")))
+            self.assertIsNone(trace.active.get())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_deadline_and_interrupt(self):

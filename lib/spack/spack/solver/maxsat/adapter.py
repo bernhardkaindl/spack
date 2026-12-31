@@ -3076,7 +3076,9 @@ class Metadata:
         spack.repo.freeze_provided_virtuals(roots, repo=self.repo)
         for root in roots:
             spack.spec._inject_patches_variant(root, repo=self.repo)
+        trace.event("maxsat.hash", slots=len(nodes))
         spack.spec.assign_hashes(roots, repo=self.repo)
+        trace.event("maxsat.check-graph")
         self.validate_compilers(roots, nodes)
         scopes = [
             scope
@@ -3690,8 +3692,11 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
     pending = [("root", 0)]
     rounds: List[dict] = []
     sent: Dict[str, List[int]] = {}
+    recorder = trace.active.get() if worker is not None else None
     while True:
         changed = False
+        if recorder is not None and pending:
+            recorder.maxsat_frontier(pending)
         for key, index in pending:
             start = time.perf_counter()
             try:
@@ -3888,6 +3893,12 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
 
         if changed:
             raise DomainChanged
+        if recorder is not None:
+            recorder.event(
+                "maxsat.prepare-request",
+                expanded=len(metadata.requests),
+                domains=len(metadata.domains),
+            )
         if metadata.scoped:
             propagate_scopes(metadata, packages, scope_offsets)
         if engine == "pubgrub":
@@ -4404,7 +4415,9 @@ def solve_round(
         if native and not cache.externals:
             # Filter against the original requests, before stripping compiler
             # constraints or replacing retained roots with their package names.
+            trace.event("maxsat.inventory", retained=len(retained))
             selected = cache.selector.reusable_specs(roots, policy=metadata.recipes.policy)
+            trace.event("maxsat.check-inputs", reusable=len(selected))
             # ASP also extracts all concrete input nodes, not just non-build pins.
             pinned = spack.traverse.traverse_nodes(list(retained.values()))
             metadata.check_compiler_inventory(
@@ -4502,7 +4515,12 @@ def solve_round(
                     break
                 except DomainChanged:
                     restarts += 1
-                    trace.event("maxsat.restart", restarts=restarts, rounds=metadata.rounds)
+                    trace.event(
+                        "maxsat.restart",
+                        restarts=restarts,
+                        rounds=metadata.rounds,
+                        expanded=len(metadata.requests),
+                    )
                     previous = metadata
                     metadata = Metadata(
                         requests, providers, toolchain, previous.cache, partial=previous.partial
@@ -4538,6 +4556,8 @@ def solve_round(
                     seed_versions.setdefault(candidate.fullname, set()).add(candidate.version)
             return {"status": "sat", "wall_s": time.perf_counter() - start}
         if result["status"] == "sat":
+            if native:
+                trace.event("maxsat.reconstruct", rounds=metadata.rounds, restarts=restarts)
             if virtual_roots:
                 metadata.check_virtual_selection(virtual_roots, result["selected"])
             specs, result["reasons"] = metadata.reconstruct(result["selected"])

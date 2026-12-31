@@ -246,10 +246,12 @@ verified contract across all supported clingo bindings.
 ## Investigating a slow or stuck solve
 
 Use `spack solve --trace-dir NEW-DIR` with the original settings and
-roots. The last event distinguishes setup, grounding, search, a worker
-request, fallback or diagnosis, even before a result. Add `--dump-inputs`
-only for a **private** reproducer: it can contain paths, flags and model
-facts. [Replay instructions and limits](lib/spack/docs/developer_guide.rst#tracing-and-replaying-slow-solves)
+roots. The last event distinguishes setup, grounding, search, fallback
+or diagnosis, even before a result. [MaxSAT now separates](dev-log-maxsat.md#p361---tracing-maxsat-metadata-expansion)
+inventory selection, Python recipe expansion, request preparation, worker
+wait, reconstruction, hashing and validation. Add `--dump-inputs` only
+for a **private** reproducer: it can contain paths, flags, candidate
+lists and model facts. [Replay instructions and limits](lib/spack/docs/developer_guide.rst#tracing-and-replaying-slow-solves)
 cover the clingo control, separate explanation and ordered MaxSAT frames.
 For a [locked environment](dev-log-p346-env-trace.md), use
 `spack -e myenv concretize --trace-dir NEW-DIR` on the actual edit.

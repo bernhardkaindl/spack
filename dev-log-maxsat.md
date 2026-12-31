@@ -1224,3 +1224,33 @@ reporting and exit. Do not pool with the earlier pairs across revisions.
 * Nine factory and recipe checks, Ruff lint and changed-range formatting,
   Python 3.8 grammar, compilation, scoped mypy and whitespace passed.
   Whole-file Ruff formatting flags unrelated earlier regions.
+
+## P3.61 - Tracing MaxSAT metadata expansion
+
+2026-12-31, base `3a732b51b9ad`. An interrupt inside the second M4
+expansion previously left `maxsat.reply` as the last visible phase,
+even though Python was already evaluating recipes. Both new trace
+checks failed on base. The [trace](lib/spack/docs/developer_guide.rst#tracing-and-replaying-slow-solves)
+now flushes progress before each nonempty batch and separates inventory,
+input checks, request preparation, reconstruction, hashing and validation.
+No change to worker inputs or solver selection.
+
+* Repeated the interruption inside `Metadata.expand`. Before raising,
+  the test read the current `maxsat.expand` event and the initial
+  candidate list on disk. Only the preceding frame was available for
+  replay. No root strings in progress. Private mode checks passed.
+* Real CLI `netcdf-c~shared`: identical 82,043 stdout bytes with and
+  without capture. 80 events, 18 private lists, two restarts, all 16
+  frames replayed with matching verdicts, SAT calls and cores. FFTW
+  `precision:=quad` with PFFT exited 1 with both root checks and proof
+  visible, no worker session or input frames.
+* HPC100 factory, P3.57 fresh settings: 207 events, 41 lists (18,237
+  bytes), 12 restarts, 48 frames (10,617,983 bytes). Three expansion
+  batches began before the first send. Verified every frame's digest
+  and length against the untraced P3.55 control. Replayed all ordered
+  assignments, costs and 3,376 SAT calls. Matched both archived stock
+  graphs and reuse. Captured timings are **not** benchmarks.
+* Five live tests, five worker transport checks and 13 CLI/environment
+  trace tests passed; the two new live tests passed again after formatting.
+  Ruff initially reported two long lines. Lint, scoped format, mypy,
+  Python 3.8 grammar, compilation and whitespace passed after formatting.

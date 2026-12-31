@@ -3297,6 +3297,23 @@ Python environment. Cache hits, unsupported inputs and pre-search proofs
 need not produce any native inputs. An incomplete trace is not a parity
 certificate. Do not use instrumented waits for release comparisons.
 
+### P3.61: Distinguishing Python work from a MaxSAT worker stall
+
+Report selector, input checking, metadata expansion, request preparation,
+reconstruction, hashing and validation boundaries. Flush **before** the
+potentially slow work. Trace once per nonempty expansion batch, not once
+per recipe: one fresh HPC100 solve made 3,542 expansion attempts but
+needed only 41 batch events. A restart can discard a batch without
+sending a frame, while a cycle cut can require another worker call with
+no new lookups. Number batches separately from worker inputs.
+
+Only `--dump-inputs` saves the ordered initial `(key, candidate ID)`
+lists. Keep them in private `frontier-*.json` files under the same byte
+budget, separate from the replayable `*.jsonl` stream. Candidate IDs
+are local to a domain generation. Replaying the worker cannot recreate
+Python-side delays or subsequent additions to the batch. See the
+[capture and replay check](../../../../dev-log-maxsat.md#p361---tracing-maxsat-metadata-expansion).
+
 ### P3.42-P3.44: Check the production route, not the solver name
 
 See the [rolling report](../../../../solver-improvements-status.md) for

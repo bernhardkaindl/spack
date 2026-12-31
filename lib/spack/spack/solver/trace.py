@@ -12,7 +12,7 @@ import pathlib
 import platform
 import sys
 import time
-from typing import IO, TYPE_CHECKING, Iterable, Iterator, List, Optional, Sequence, Union
+from typing import IO, TYPE_CHECKING, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 import spack
 import spack.error
@@ -45,6 +45,7 @@ class Trace:
         self.events = 0
         self.session = 0
         self.frame = 0
+        self.frontier = 0
         self.folder = directory
 
     def event(self, phase: str, **fields) -> None:
@@ -69,6 +70,7 @@ class Trace:
         """A new native control or worker, not a new shot on a retained control."""
         self.session += 1
         self.frame = 0
+        self.frontier = 0
         self.folder = self.directory / f"{backend}-{self.session:04d}"
         self.event(f"{backend}.start", session=self.session, **fields)
         if self.dump_inputs:
@@ -118,6 +120,16 @@ class Trace:
         self.frame += 1
         self.save(f"{self.frame:06d}.jsonl", frame)
         self.event("maxsat.request", frame=self.frame, bytes=len(frame))
+
+    def maxsat_frontier(self, pending: Sequence[Tuple[str, int]]) -> None:
+        """Record the initial work list before expansion can append cached rules or restart."""
+        # Several frontiers can restart without sending even one worker frame.
+        self.frontier += 1
+        if self.dump_inputs:
+            self.save(f"frontier-{self.frontier:06d}.json", json.dumps(pending).encode())
+        self.event(
+            "maxsat.expand", frontier=self.frontier, frames=self.frame, pending=len(pending)
+        )
 
 
 def event(phase: str, **fields) -> None:

@@ -798,10 +798,19 @@ When nothing is new, ``environment.no-new-specs`` reports that no solve ran.
 Progress goes to stderr and to a flushed JSON line per event, not to the solution on stdout.
 Check the last phase and elapsed time even if the command does not finish.
 For example, ``clingo.ground`` precedes grounding, ``clingo.wait`` reports the model count every five unsuccessful one-second search waits, and ``clingo.diagnostic-ground`` starts grounding the separate explanation.
-MaxSAT reports worker requests and replies, domain restarts and retries through clingo.
-A missing reply can identify a stalled worker; a worker ``unsat`` is **not** a Spack verdict.
 The log includes settings, versions and counters but not spec text, raw models or free-form errors.
 Ordinary output and debug messages can still contain private data.
+
+For MaxSAT, distinguish waiting on Python from waiting on a worker:
+
+* ``maxsat.inventory`` starts reuse selection. ``maxsat.check-inputs`` covers compiler and root checks, including contradictions that may not need search.
+* ``maxsat.expand`` starts a batch of recipe lookups. ``pending`` counts the initial candidates; cached rules can add more during expansion.
+  ``expanded`` in ``maxsat.prepare-request`` and ``maxsat.restart`` counts expansion attempts since the last domain restart.
+  Several batches may restart before the first worker request.
+* ``maxsat.prepare-request`` starts preparing the next solver input.
+  A ``maxsat.request`` without a subsequent ``maxsat.reply`` points to worker communication or search.
+  A worker ``unsat`` is **not** a Spack verdict. Watch for ``maxsat.retry-clingo``.
+* ``maxsat.reconstruct``, ``maxsat.hash``, ``maxsat.check-graph`` and ``maxsat.validate`` distinguish graph construction, hash assignment, graph checks and final result validation.
 
 To reproduce a native stall, add ``--dump-inputs`` to either command (POSIX only).
 For a locked edit, request it on that run: repeating a successful ``concretize`` normally has nothing to solve, and ``--force`` allows locked roots to change.
@@ -825,6 +834,10 @@ Use the captured Spack revision and matching solver builds; the clingo replay ab
 Use an external timeout when reproducing a stall: replay does not enforce Spack's deadline.
 Pick the numbered directory for the control or worker of interest.
 Replay the entire sequence of incremental guards or MaxSAT deltas in order, not just the last edit.
+For an expansion delay, match the ``frontier`` number in ``maxsat.expand`` to ``frontier-NNNNNN.json`` in that worker's directory.
+This private file lists the initial package or slot keys and candidate IDs, not the later additions or the exact point of interruption.
+The ``frames`` counter says how many worker inputs preceded the batch.
+These JSON lists help locate Python work; only the numbered ``.jsonl`` files go to the worker.
 The diagnosis file and its sibling rules exist only when clingo analyzes an error.
 Cache hits and early conflict proofs have no native search to capture.
 If needed, repeat with ``-c concretizer:concretization_cache:enable:false`` before ``solve`` to exercise an uncached path.
