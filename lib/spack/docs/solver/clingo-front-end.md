@@ -82,6 +82,30 @@ counts; both diagnostic passes and the successful DAG matched stock.
 These small samples show a retention benefit, **not** faster search.
 See the [P346 measurements](../../../../dev-log-p346-clingo-models.md).
 
+## Testing hidden literals
+
+In the [P353 experiment](../../../../dev-log-p353-clingo-facts.md) on the
+same ten-root conflict, clingo 5.5.0 LEGACY marked 494,336 of 620,394
+diagnostic atoms as facts. All 3,954,688 corresponding literal tests were
+true across eight models. A private index replaced only these literals
+with an unconditional marker, preserving every symbol's original position
+in the tie-breaker. A non-fact can be true on one model and false on the
+next. Neither truth values nor fact markers can be carried across solves.
+
+Including classification, hidden collection used 0.769 / 0.612 and
+0.672 / 0.568 process CPU seconds (stock / marked) in opposite-order
+pairs. This is less than 1% of request CPU saved. Search wall increased
+slightly in both pairs. The SAT control never built the index. These
+results measure a callback opportunity, not an end-to-end speedup.
+
+**Keep testing every diagnostic literal on each error model.** The private
+filter matched stock on hidden-only ties, changing externals, timeouts,
+interrupts, guarded edits and clingo retries. A new grounding on the same
+control changed an external into a fact, so even its classification had to
+be rebuilt. The ordinary driver accepts more bindings than the guarded
+5.5.0 path. Checking for a Boolean `is_fact` does not establish its meaning
+on all of them, and the measurements do not justify a special case.
+
 ## Reproduce
 
 For the front-end CPU measurements at `6fc58bc69873`, save this as

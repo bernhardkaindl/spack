@@ -197,6 +197,13 @@ symbol lists from 33.36 to 4.29 MiB. Peak RSS fell by 19-21 MiB (about
 1%). Neither wall time nor CPU consistently improved. Counting callbacks
 correctly does not make two different searches enumerate the same models.
 
+[P3.53](dev-log-p353-clingo-facts.md) tested skipping checks of known
+facts among hidden diagnostic atoms. On the same ten-root failure it
+avoided 79.68% of literal lookups but saved just 0.105-0.157 s of CPU
+(0.42-0.60% of request CPU). Search took slightly longer in both pairs.
+Keep the literal checks. There is no demonstrated end-to-end benefit or
+verified contract across all supported clingo bindings.
+
 ## Investigating a slow or stuck solve
 
 Use `spack solve --trace-dir NEW-DIR` with the original settings and

@@ -1092,3 +1092,12 @@ formatting, mypy 1.20.2, Python 3.8 syntax, compilation and whitespace
 passed. The separate OpenPMD hash mismatch on both base and candidate
 is **not** a passing stock comparison. Investigate the factory and
 standalone routes separately.
+
+## P3.53 - Keep per-model diagnostic literal checks
+
+2026-12-31. Reviewed [the 5.5.0 fact experiment](dev-log-p353-clingo-facts.md)
+at `e36a5f6f887f`. All 11 driver and 20 factory comparisons matched,
+including MaxSAT retries, hidden-only ties and guarded edits. Fact
+classification must be redone after grounding. Saving less than 1% of
+request CPU with no observed search speedup does not justify adding a
+binding-specific path. Integrate the evidence only.
