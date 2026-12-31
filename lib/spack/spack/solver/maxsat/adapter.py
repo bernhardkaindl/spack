@@ -8,6 +8,7 @@ import contextlib
 import copy
 import itertools
 import json
+import os
 import subprocess
 import time
 from collections import deque
@@ -256,7 +257,11 @@ def preferred_versions(name, versions, preferences):
     """Expand each packages.yaml range newest first, then keep the recipe order."""
     ordered = []
     for preference in preferences:
-        constraint = spack.version.ver(preference)
+        try:
+            constraint = spack.version.ver(preference)
+        except (ValueError, spack.version.VersionError) as exc:
+            # Only stock knows whether the package is possible for this request.
+            raise Unsupported(f"{name}: invalid version preference {preference}") from exc
         if isinstance(constraint, spack.version.GitVersion):
             raise Unsupported(f"{name}: Git version preference {preference}")
         matches = sorted((v for v in versions if v.satisfies(constraint)), reverse=True)
@@ -265,6 +270,21 @@ def preferred_versions(name, versions, preferences):
             raise Unsupported(f"{name}: no known release matches preference {preference}")
         ordered.extend(matches)
     return tuple(dict.fromkeys([*ordered, *versions]))
+
+
+def guard_recipe_versions(pkg, when, requirements, *, active):
+    """Hard rejection cannot model member order or a change of guard to keep a release."""
+    options = (option for group, _, _ in requirements for option in group)
+    if active:
+        constraints = spack.traverse.traverse_nodes([when, *options])
+    elif when.architecture or when.edges_to_dependencies():
+        return
+    else:
+        # ASP emits local options even under inactive guards. A malformed member
+        # must not be hidden by a proof or by selecting a different variant.
+        constraints = (s for s in options if not s.edges_to_dependencies())
+    if any(s.versions != spack.version.any_version for s in constraints):
+        raise Unsupported(f"{pkg.name}: version validation for recipe requirement")
 
 
 def compiler_families(edges, languages=LANGUAGES):
@@ -397,6 +417,7 @@ class RecipeCache:
     def __init__(self, *, context=None, tests=False):
         self.context = spack.context.default() if context is None else context
         self.tests = tests
+        self.require_checksum = "SPACK_CONCRETIZER_REQUIRE_CHECKSUM" in os.environ
         self.versions = {}
         self.version_preferences = {}
         self.variant_preferences = set()
@@ -417,6 +438,19 @@ class RecipeCache:
         if self.tests is True or (self.tests and package in self.tests):
             return dt.ALL
         return dt.ALL & ~dt.TEST
+
+    def declared_versions(self, pkg):
+        """Filter fresh declarations only, not installed versions or host compilers."""
+        if not self.require_checksum or not pkg.has_code:
+            return pkg.versions
+        from spack.solver.asp import _is_checksummed_version
+
+        return (v for v, _ in filter(_is_checksummed_version, pkg.versions.items()))
+
+    def validate_version(self, pkg, spec):
+        if not any(v.satisfies(spec.versions) for v in self.declared_versions(pkg)):
+            # ASP may know other sources. Never infer an input error from a restricted domain.
+            raise Unsupported(f"{pkg.name}: version validation for {spec}")
 
     def read_package_rules(self):
         from spack.solver.requirements import RequirementParser
@@ -534,6 +568,15 @@ class RecipeCache:
                         )
                     ):
                         raise Unsupported(f"unsupported package policy for {pkg.name}: {spec}")
+            if (
+                rule.kind == RequirementKind.PACKAGE
+                and rule.origin == RequirementOrigin.REQUIRE_YAML
+            ):
+                # ASP checks every member, even of an inactive group. An undeclared exact
+                # member can introduce a new version and change the first matching choice.
+                for option in rule.requirements:
+                    if option.versions != spack.version.any_version:
+                        self.validate_version(pkg, option)
             self.package_rules[pkg.name].append(rule)
 
     def policy_cost(self, spec):
@@ -608,6 +651,7 @@ class RecipeDomains:
         self.preferred = {}
         self.definitions = {}
         self.releases = cache.versions
+        self.declared_versions = cache.declared_versions
         self.version_preferences = cache.version_preferences
         self.variant_preferences = cache.variant_preferences
         self.defaults = {}
@@ -667,7 +711,7 @@ class RecipeDomains:
         rejected = {}
         allowed = []
         deprecations = list(self.permanent_deprecations(pkg))
-        for version in pkg.versions:
+        for version in self.declared_versions(pkg):
             if version not in request.versions:
                 continue
             possible.versions = spack.version.VersionList([version])
@@ -1008,12 +1052,15 @@ class RecipeDomains:
 
     def versions(self, pkg):
         if pkg.fullname not in self.releases:
-            versions = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)
-            if not versions:
-                raise Unsupported(f"{pkg.fullname}: no declared versions")
-            self.releases[pkg.fullname] = preferred_versions(
+            versions = spack.package_base.sort_by_pkg_preference(
+                self.declared_versions(pkg), pkg=pkg
+            )
+            versions = preferred_versions(
                 pkg.name, versions, self.version_preferences.get(pkg.name, ())
             )
+            if not versions:
+                raise Unsupported(f"{pkg.fullname}: version validation found no eligible releases")
+            self.releases[pkg.fullname] = versions
         return self.releases[pkg.fullname]
 
     @staticmethod
@@ -1066,7 +1113,7 @@ class RecipeDomains:
         # Distro compilers can have releases absent from the source recipe.
         # Don't add those releases to the buildable domain of e.g. libllvm.
         versions = spack.package_base.sort_by_pkg_preference(
-            itertools.chain(pkg.versions, (s.version for s in compilers)), pkg=pkg
+            itertools.chain(self.declared_versions(pkg), (s.version for s in compilers)), pkg=pkg
         )
         return preferred_versions(
             pkg.name, versions, self.config.get(f"packages:{pkg.name}:version", [])
@@ -1421,6 +1468,8 @@ class RecipeDomains:
         for when, requirements in pkg.requirements.items():
             if not node.satisfies(when):
                 continue
+            if when.edges_to_dependencies():
+                guard_recipe_versions(pkg, when, requirements, active=True)
             for options, policy, message in requirements:
                 count = sum(node.satisfies(option) for option in options)
                 if not count or (policy == "one_of" and count != 1):
@@ -1662,8 +1711,7 @@ class Metadata:
             or {"build-tools", "compiler", "runtime"}.intersection(getattr(pkg, "tags", ()))
         ):
             raise Unsupported(f"provider, toolchain or duplicate dependency: {request}")
-        if not any(v in request.versions for v in pkg.versions):
-            raise Unsupported(f"outside declared dependency versions: {request}")
+        self.cache.validate_version(pkg, request)
         for name, value in request.variants.items():
             definitions = pkg.variant_definitions(name) if pkg.has_variant(name) else ()
             if (
@@ -2243,7 +2291,9 @@ class Metadata:
                     return []
         if self.recipes:
             for when, requirements in pkg.requirements.items():
-                if when.edges_to_dependencies() or not spec.satisfies(when):
+                active = not when.edges_to_dependencies() and spec.satisfies(when)
+                guard_recipe_versions(pkg, when, requirements, active=active)
+                if not active:
                     continue
                 for options, policy, message in requirements:
                     if any(s.edges_to_dependencies() or s.name for s in options):
@@ -2743,6 +2793,23 @@ class Metadata:
         for spec in spack.traverse.traverse_nodes(reusable):
             historical.setdefault(spec.name, []).append(spec)
         return self._mandatory_conflict(historical)
+
+    def validate_input_versions(self, roots):
+        """Check the original abstract inputs and policy before a proof or worker startup."""
+        # ASP checks possible packages, including dependencies absent from the chosen graph.
+        for name in self.cache.version_preferences:
+            self.recipes.versions(self.repo.get_pkg_class(name))
+        for spec in spack.traverse.traverse_nodes([r for r in roots if not r.concrete]):
+            if self.repo.is_virtual_safe(spec.fullname):
+                if self.cache.require_checksum and spec.versions.concrete is not None:
+                    raise Unsupported(f"virtual version validation: {spec}")
+                continue
+            pkg = self.repo.get_pkg_class(spec.fullname)
+            for when, requirements in pkg.requirements.items():
+                guard_recipe_versions(pkg, when, requirements, active=spec.satisfies(when))
+            # ASP admits ad hoc exact versions by default, but not prefixes or ranges.
+            if self.cache.require_checksum or spec.versions.concrete is None:
+                self.cache.validate_version(pkg, spec)
 
     def validate_root_variants(self, root):
         """Leave input errors to clingo before a proof or candidate coercion can mask them."""
@@ -4503,6 +4570,7 @@ def solve_round(
         if native:
             for root in roots:
                 metadata.validate_root_variants(root)
+            metadata.validate_input_versions(roots)
         context = metadata.cache.context
         config = context.config
         if metadata.dependency_requests and (

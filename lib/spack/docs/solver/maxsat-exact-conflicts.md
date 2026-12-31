@@ -39,6 +39,28 @@ See the [P3.46 controls](../../../../dev-log-maxsat.md#p346---exact-set-conflict
 and [live tests](../../../../share/spack/qa/pubgrub/check_live.py).
 This is not evidence of a faster native UNSAT search.
 
+### Explicit root versions
+
+Before reporting a mandatory conflict **or starting search**, check
+**all** original abstract inputs, including those outside the proof.
+For example, given
+`fftw+mpi precision:=quad` and `m4@99`, stock rejects the unavailable M4
+prefix before solving. In contrast, stock accepts `m4@=99` as an ad hoc
+exact version by default.
+
+Require a declared version satisfying each prefix, range, list or
+unconstrained request. When `SPACK_CONCRETIZER_REQUIRE_CHECKSUM` is
+present, also require this for exact versions and apply [ASP's checksum
+filter](../../spack/solver/asp.py) to packages with code. For instance,
+`lwm2` has a declaration but none survives the filter. Stock diagnoses
+`lwm2` and `lwm2@=torus` with different exceptions.
+
+A missing match is **not** proof of invalid input: reuse, configuration
+or another input can supply versions. Retry stock with the original inputs.
+The [proof-only check](../../../../dev-log-p371-validation.md) now also
+covers [policy and search](../../../../dev-log-p375-stock-validation.md);
+it does not relax the exact release rules below.
+
 ## Local recipe conflicts
 
 `fftw+mpi precision:=quad` presents a different contradiction. The exact
@@ -53,8 +75,8 @@ Like clingo's `conflict_internal` rule, this proof requires a **build**:
 an installed or external FFTW need not obey today's directive. Apply
 the scope and input checks above. Require a buildable, untargeted package,
 plain literals, a message and two variant predicates without dependency
-edges. Keep the requests unversioned except for the [single release
-case](#one-exact-release). Never infer `+mpi` from a default.
+edges. Keep the requests establishing the conflict unversioned except for
+the [single release case](#one-exact-release). Never infer `+mpi` from a default.
 
 ### Two sources for the same build
 

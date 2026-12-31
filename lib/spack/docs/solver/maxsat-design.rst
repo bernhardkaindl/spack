@@ -253,6 +253,19 @@ inputs. Otherwise candidate construction can turn a malformed Boolean
 into a generic value error or omit its package name. Do not revalidate
 concrete inputs against current variant declarations.
 
+Apply the same boundary to version availability. The original abstract
+inputs (including named dependencies) and configured version policies
+must have witnesses before either a proof or a search. A declared release
+is sufficient, not necessary: stock can also see reusable, external or
+ad hoc versions. Retry the original inputs with stock if eligibility is
+unclear; never diagnose missing versions from the bounded domains.
+Without a checksum requirement stock accepts an exact input as ad hoc.
+With ``SPACK_CONCRETIZER_REQUIRE_CHECKSUM`` present, even if empty,
+filter declarations for packages with code using ASP's predicate before
+ranking or constructing fresh candidates at **every** dependency depth.
+Do not filter the concrete inventory as if it were source metadata.
+See ``maxsat-package-preferences.md`` for the policy and recipe guards.
+
 Before a unified search, follow mandatory link/run edges breadth-first
 from explicit roots. Each incoming constraint must imply the next recipe
 guard, not merely intersect it or match the preferred release. Compare

@@ -8,6 +8,7 @@ import contextlib
 import functools
 import io
 import json
+import os
 import pathlib
 import runpy
 import subprocess
@@ -2175,6 +2176,143 @@ class BuiltinRecipes(unittest.TestCase):
                 with self.subTest(roots=roots), self.assertRaises(error):
                     solver.solve(list(map(Spec, roots)))
                 self.assertIn("validation", solver.fallback_reason)
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_preserves_version_validation(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("worker")
+        ), patch.object(
+            asp.PyclingoDriver, "_run_clingo", side_effect=AssertionError("search")
+        ), patch.dict(os.environ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+
+            def check(roots, error, reason="version validation"):
+                with self.subTest(roots=roots):
+                    with self.assertRaises(error) as stock:
+                        reference(roots, duplicates="minimal")
+                    with self.assertRaises(error) as native:
+                        solver.solve(list(map(Spec, roots)))
+                    self.assertIs(type(native.exception), type(stock.exception))
+                    self.assertEqual(str(native.exception), str(stock.exception))
+                    self.assertIn(reason, solver.fallback_reason)
+
+            os.environ.pop("SPACK_CONCRETIZER_REQUIRE_CHECKSUM", None)
+            check(["fftw+mpi precision:=quad", "m4@99"], asp.InvalidVersionError)
+            check(["m4@99"], asp.InvalidVersionError)
+            with config.override("packages:m4:require", ["@99"]):
+                check(["m4", "fftw+mpi precision:=quad"], spack.error.ConfigError)
+            # Stock also checks possible dependencies and every member of a choice.
+            with config.override("packages:libsigsegv:require", [{"any_of": ["@2", "@99"]}]):
+                check(["m4~sigsegv"], spack.error.ConfigError)
+            with config.override("packages:libsigsegv:version", ["2", "99"]):
+                check(["m4~sigsegv"], spack.error.ConfigError, "preference")
+            pkg = spack.repo.PATH.get_pkg_class("m4")
+            options = (Spec("@1.4.20+unknown"), Spec("@1.4.21"))
+            for guard in (Spec(), Spec("~sigsegv")):
+                with patch.object(pkg, "requirements", {guard: [(options, "one_of", None)]}):
+                    check(["fftw+mpi precision:=quad", "m4+sigsegv"], RuntimeError)
+            os.environ["SPACK_CONCRETIZER_REQUIRE_CHECKSUM"] = ""
+            check(["hdf5~mpi", "netcdf-c+mpi", "m4@=99"], asp.UnsatisfiableSpecError)
+            check(["cmake@master", "fftw+mpi precision:=quad"], asp.InvalidVersionError)
+            check(["lwm2@=torus"], asp.UnsatisfiableSpecError)
+            check(["lwm2"], asp.InvalidVersionError)
+            check(["fftw+mpi precision:=quad", "lwm2"], asp.InvalidVersionError)
+            with config.override("packages:cmake:version", ["master"]):
+                check(["cmake", "fftw+mpi precision:=quad"], spack.error.ConfigError, "preference")
+            with config.override("packages:lwm2:version", ["torus"]):
+                check(["lwm2"], spack.error.ConfigError, "preference")
+            dep = spack.repo.PATH.get_pkg_class("libsigsegv")
+            with patch.dict(dep.versions, {Spec("@=2.16").version: {"revision": "moving"}}):
+                check(["m4 ^libsigsegv@=2.16"], asp.UnsatisfiableSpecError)
+                check(["m4 ^libsigsegv@2.16"], asp.InvalidVersionError)
+                with config.override("packages:libsigsegv:require", ["@2.16"]):
+                    check(["m4"], spack.error.ConfigError)
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_checksum_dependencies(self):
+        pkg = spack.repo.PATH.get_pkg_class("libsigsegv")
+        preferred = spack.package_base.sort_by_pkg_preference(pkg.versions, pkg=pkg)[0]
+        with patch.dict(pkg.versions, {preferred: {"revision": "moving"}}), patch.dict(
+            os.environ, {"SPACK_CONCRETIZER_REQUIRE_CHECKSUM": ""}
+        ):
+            root, _ = self.check_native_preferences("m4+sigsegv", {})
+            self.assertNotEqual(root["libsigsegv"].version, preferred)
+            with patch.object(pkg, "has_code", False):
+                root, _ = self.check_native_preferences("m4+sigsegv", {})
+                self.assertEqual(root["libsigsegv"].version, preferred)
+            del os.environ["SPACK_CONCRETIZER_REQUIRE_CHECKSUM"]
+            root, _ = self.check_native_preferences("m4+sigsegv", {})
+            self.assertEqual(root["libsigsegv"].version, preferred)
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_version_policy_retry(self):
+        config = spack.config.CONFIG
+        pkg = spack.repo.PATH.get_pkg_class("m4")
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), patch.dict(
+            os.environ
+        ):
+            os.environ.pop("SPACK_CONCRETIZER_REQUIRE_CHECKSUM", None)
+
+            def check(request, constraint, reason="version validation"):
+                expected = reference([request], duplicates="minimal")
+                solver = spack.solver.create_solver(context=spack.context.default())
+                actual = solver.solve([Spec(request)]).specs
+                self.assertIn(reason, solver.fallback_reason)
+                self.assert_variant_parity(expected, actual)
+                self.assertEqual(expected[0].dag_hash(), actual[0].dag_hash())
+                self.assertTrue(actual[0].satisfies(constraint))
+
+            # Stock never parses preferences on an unrelated package.
+            with config.override("packages:lwm2:version", ["1?"]):
+                check("m4~sigsegv", "~sigsegv", "preference")
+            # Only stock can add the first member to the version inventory.
+            with config.override(
+                "packages:m4:require", [{"one_of": ["@=1.4.22~sigsegv", "@1.4.21+sigsegv"]}]
+            ):
+                check("m4", "~sigsegv")
+            # Recipe order outranks release order. A guard can also be disabled
+            # to keep a newer release rather than downgrading with the default.
+            options = (Spec("@1.4.20~sigsegv"), Spec("@1.4.21+sigsegv"))
+            with patch.object(pkg, "requirements", {Spec(): [(options, "one_of", None)]}):
+                check("m4", "~sigsegv")
+            dep = spack.repo.PATH.get_pkg_class("libsigsegv")
+            options = (Spec("@2.15"), Spec("@2.16"))
+            with patch.object(dep, "requirements", {Spec(): [(options, "one_of", None)]}):
+                check("m4+sigsegv", "^libsigsegv@2.15")
+            os.environ["SPACK_CONCRETIZER_REQUIRE_CHECKSUM"] = ""
+            rules = {Spec("+sigsegv"): [((Spec("@1.4.19"),), "one_of", None)]}
+            with patch.dict(
+                pkg.versions, {Spec("@=1.4.21").version: {"revision": "moving"}}
+            ), patch.object(pkg, "requirements", rules):
+                check("m4", "~sigsegv")
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_proof_with_available_versions(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(
+            asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+        ), patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("search")
+        ), patch.dict(os.environ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            os.environ.pop("SPACK_CONCRETIZER_REQUIRE_CHECKSUM", None)
+            with self.assertRaisesRegex(
+                asp.UnsatisfiableSpecError, "conflicting values for 'hdf5'"
+            ):
+                solver.solve([Spec("hdf5~mpi"), Spec("netcdf-c+mpi"), Spec("m4@=99")])
+            os.environ["SPACK_CONCRETIZER_REQUIRE_CHECKSUM"] = ""
+            for root in ("m4@1.4", "m4@=1.4.20"):
+                with self.subTest(root=root), self.assertRaisesRegex(
+                    asp.UnsatisfiableSpecError, "Quad precision is not supported in MPI"
+                ):
+                    solver.solve([Spec("fftw+mpi precision:=quad"), Spec(root)])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_invalid_variants_before_search(self):
