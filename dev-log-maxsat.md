@@ -1035,3 +1035,41 @@ graphs and actual inventory decisions. The HPC100 MaxSAT repeat took
 on exact ordered matches still took 16.338 s. Do not ship a replay-only
 cache or assume the entire repeat gap is in search. Neither incremental
 request pair reused a control. Timings predate the MPI proxy optimization.
+
+## P3.50 - Two sources for a recipe conflict
+
+2026-12-31. Clingo reported `fftw: Quad precision is not supported in MPI`
+both for two explicit FFTW requests and for an MPI constraint arriving
+from PFFT. The previous native factory failed in restricted search and
+retried both through clingo. The [new proof](lib/spack/docs/solver/maxsat-exact-conflicts.md#two-sources-for-the-same-build)
+uses one explicit root and one other mandatory constraint in its root
+unification set. Neither intersection nor a preferred variant suffices.
+No synthetic merged input appears in the diagnostic.
+
+Offline `paired.trial` controls, builtin `9bf2c8fb3753`, clingo 5.5.0
+LEGACY, unified, minimal duplicates, reuse and answer cache off. Process
+seconds, **single observations, not paired estimates**. The original
+stock and MaxSAT controls preceded the integration of provider matching
+and bounded clingo retention. Rechecked the three routes at `4caa3e23004f`
+before changing the proof, including the version-pinned retry.
+
+| Requests | Stock | Before | After | Final route |
+| --- | ---: | ---: | ---: | --- |
+| `fftw+mpi`, `fftw precision:=quad` | 16.633 | 15.938 | 1.395 | Proof, no worker |
+| `fftw precision:=quad`, `pfft` | 15.397 | 16.255 | 1.499 | Proof, no worker |
+| `fftw precision:=double,float`, `pfft` | 14.443 | 2.054 | 2.034 | Native worker |
+
+Both failures identify the two requests, recipe message and predicates;
+the PFFT case also names the build/link dependency `fftw+mpi+pfft_patches`.
+The control matched both earlier ordered hashes and full typed graphs:
+47 nodes, 317 edges, 162 variant entries, no eligible or reused artifacts.
+These are faster explanations of forced contradictions, not faster
+general UNSAT search.
+
+Before the fix all four orderings hit forbidden worker startup. Twelve
+focused live cases passed in 31.955 s, including partial pricing. Nine
+cases passed in 7.097 s with the final nonbuildable guards. Three passed
+in 1.176 s after adding the shared-variant-name control. Version-pinned
+`fftw@3.3.10+mpi` with the quad root still exercises actual restricted
+search and intact retry. Ruff, scoped formatting, Python 3.8 grammar,
+compilation, targeted mypy and whitespace passed. Pylance timed out.

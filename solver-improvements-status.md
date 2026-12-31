@@ -78,6 +78,14 @@ all ordered roots, 1,876 variant entries and 3,102 typed edges but
 missed the 2x target. Median sampled peak tree PSS was 189.7 MiB vs
 2,049.1 MiB stock. Sampling may miss short peaks.
 
+[Two-source FFTW conflicts](dev-log-maxsat.md#p350---two-sources-for-a-recipe-conflict)
+now avoid both search and retry. Single process observations, **not**
+paired estimates: `fftw precision:=quad` with `fftw+mpi` took 1.395 s
+vs 16.633 s stock, and with `pfft` took 1.499 s vs 15.397 s. The latter
+diagnostic identifies PFFT's mandatory dependency. The compatible
+double/float control still used the worker and matched all 47 nodes,
+317 typed edges and 162 variant entries.
+
 **Restart cost.** [P3.47's separate profile](dev-log-p347-restart-profile.md)
 found 32 domain invalidations in 22 recipes. Four of the 13 restarts
 sent no frame. Sharing MPI matches within each domain epoch saved

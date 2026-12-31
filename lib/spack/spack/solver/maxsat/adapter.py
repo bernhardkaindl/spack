@@ -854,15 +854,16 @@ class RecipeDomains:
                     self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
 
     @staticmethod
-    def local_conflicts(pkg, spec):
+    def local_conflicts(pkg, spec, peer=None):
+        # Each side must be implied in full by one request, without merging variant sets.
+        pairs = ((spec, spec),) if peer is None else ((spec, peer), (peer, spec))
         return [
             (trigger, constraint, message)
             for trigger, conflicts in pkg.conflicts.items()
             for constraint, message in conflicts
             if not trigger.edges_to_dependencies()
             and not constraint.edges_to_dependencies()
-            and spec.satisfies(trigger)
-            and spec.satisfies(constraint)
+            and any(a.satisfies(trigger) and b.satisfies(constraint) for a, b in pairs)
         ]
 
     def competing_variant_edge(self, domains, roots, pkg, when, required, *, partial):
@@ -2632,16 +2633,27 @@ class Metadata:
 
             # Roots and their mandatory link/run closures share a single slot per
             # real package. Keep both paths: neither endpoint need itself be a root.
+            fresh = parent.name not in historical
             if parent.variants or parent.versions != spack.version.any_version:
                 requirements = incoming.setdefault(parent.name, [])
                 for other, previous in requirements:
-                    reason = self.root_mismatch(other, parent, fresh=parent.name not in historical)
-                    if not reason or any(
-                        s.satisfies(other) and s.satisfies(parent)
-                        for s in historical.get(parent.name, ())
-                    ):
+                    reason = self.root_mismatch(other, parent, fresh=fresh)
+                    if reason:
+                        if any(
+                            s.satisfies(other) and s.satisfies(parent)
+                            for s in historical.get(parent.name, ())
+                        ):
+                            continue
+                        lines = [f"Cannot unify '{other}' and '{parent}': {reason}."]
+                    elif fresh and not previous and other.variants and parent.variants:
+                        # Breadth-first order puts explicit requests before mandatory edges.
+                        pkg = self.repo.get_pkg_class(parent.fullname)
+                        conflict = self._explicit_variant_conflict(pkg, other, parent)
+                        if not conflict:
+                            continue
+                        lines = [conflict]
+                    else:
                         continue
-                    lines = [f"Cannot unify '{other}' and '{parent}': {reason}."]
                     for endpoint, chain in ((other, previous), (parent, path)):
                         root = chain[0][0] if chain else endpoint
                         lines.append(f"  '{root}' was requested explicitly.")
@@ -2651,7 +2663,7 @@ class Metadata:
                     return "\n".join(lines)
                 requirements.append((parent, path))
 
-            if parent.name in historical or len(path) == 3:
+            if not fresh or parent.name in self.cache.nonbuildable or len(path) == 3:
                 continue
             pkg = self.repo.get_pkg_class(parent.fullname)
             if not path and len(parent.variants) >= 2:
@@ -2669,27 +2681,36 @@ class Metadata:
                         pending.append((required, (*path, (parent, when, required))))
         return None
 
-    def _explicit_variant_conflict(self, pkg, root):
-        """Prove a fresh root violates both sides of a recipe's local conflicts directive."""
-        if (
-            root.versions != spack.version.any_version
-            or root.architecture
-            or root.name in self.cache.nonbuildable
+    def _explicit_variant_conflict(self, pkg, root, peer=None):
+        """Check one root, optionally with a second constraint on the same fresh build."""
+        requests = (root,) if peer is None else (root, peer)
+        if peer is not None and root.variants.keys() & peer.variants.keys():
+            return None
+        if root.name in self.cache.nonbuildable or any(
+            spec.fullname != root.fullname
+            or spec.versions != spack.version.any_version
+            or spec.architecture
+            or spec.concrete
+            or spec.external
+            or spec.edges_to_dependencies()
+            or spec.propagated_variants
+            or spec.compiler_flags
+            or spec.abstract_hash
+            for spec in requests
         ):
             return None
-        for when, constraint, message in RecipeDomains.local_conflicts(pkg, root):
+        for when, constraint, message in RecipeDomains.local_conflicts(pkg, root, peer):
             if not message or not when.variants or not constraint.variants:
                 continue
             if all(
                 self._plain_variant(pkg, value)
-                for spec in (root, when, constraint)
+                for spec in (*requests, when, constraint)
                 for value in spec.variants.values()
             ):
-                return (
-                    f"{message}\n"
-                    f"  '{root}' was requested explicitly.\n"
-                    f"  '{pkg.name}' conflicts with '{constraint}' when '{when}'."
-                )
+                cause = f"  '{pkg.name}' conflicts with '{constraint}' when '{when}'."
+                if peer is not None:
+                    return f"{message}\n{cause}"
+                return f"{message}\n  '{root}' was requested explicitly.\n{cause}"
         return None
 
     @staticmethod

@@ -1901,6 +1901,10 @@ class BuiltinRecipes(unittest.TestCase):
                 (["hdf5~mpi", "netcdf-c+mpi", "m4+unknown"], spack.variant.UnknownVariantError),
                 (["fftw+mpi precision:=quad", "m4+unknown"], spack.variant.UnknownVariantError),
                 (
+                    ["pfft", "fftw precision:=quad", "m4+unknown"],
+                    spack.variant.UnknownVariantError,
+                ),
+                (
                     ["fftw precision:=double", "libemos", "fftw precision=invalid"],
                     spack.variant.InvalidVariantValueError,
                 ),
@@ -1953,6 +1957,57 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertIn(f"'{roots[-1]}' was requested explicitly", message)
                 self.assertIn("'fftw' conflicts with 'precision=quad' when '+mpi'", message)
                 self.assertNotIn("m4", message)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_split_recipe_conflict(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(
+            asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+        ), patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for imposed in ("fftw+mpi", "pfft"):
+                pair = ["fftw precision:=quad", imposed]
+                for roots in (pair, pair[::-1]):
+                    with self.subTest(roots=roots):
+                        with self.assertRaises(asp.UnsatisfiableSpecError) as raised:
+                            solver.solve([Spec("m4"), *map(Spec, roots)])
+                        message = str(raised.exception)
+                        self.assertIn("fftw: Quad precision is not supported in MPI", message)
+                        self.assertIn(
+                            "'fftw' conflicts with 'precision=quad' when '+mpi'", message
+                        )
+                        for root in roots:
+                            self.assertIn(f"'{root}' was requested explicitly", message)
+                        if imposed == "pfft":
+                            self.assertIn("'pfft' requires 'fftw+mpi+pfft_patches'", message)
+                            self.assertNotIn("'fftw+mpi+pfft_patches' was requested", message)
+                        self.assertNotIn("m4", message)
+
+    def test_split_recipe_proof_boundaries(self):
+        quad = "fftw precision:=quad"
+        for roots in (
+            [quad, "fftw"],
+            [quad, "fftw~mpi"],
+            [quad, "fftw@3.3.10+mpi"],
+            ["fftw+pfft_patches precision:=quad", "pfft"],
+            ["fftw precision=*", "pfft"],
+            ["fftw precision:=double,float", "pfft"],
+        ):
+            with self.subTest(roots=roots):
+                self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+        roots = [quad, "pfft"]
+        self.assertIsNone(live.Metadata(roots, None, None, partial=True).proven_root_conflict([]))
+        for name in ("pfft", "fftw"):
+            old = spack.externals.external_spec(
+                {"spec": f"{name}@1", "prefix": "/opt/old"}, repo=spack.repo.PATH
+            )
+            self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([old]))
+            metadata = live.Metadata(roots, None, None)
+            metadata.cache.nonbuildable.add(name)
+            self.assertIsNone(metadata.proven_root_conflict([]))
 
     def test_explicit_recipe_proof_boundaries(self):
         for root in (
@@ -2067,8 +2122,8 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_conflict_uses_clingo_diagnostic(self):
-        # Neither root alone forces the recipe conflict; no sets disagree.
-        inputs = [Spec("fftw+mpi"), Spec("fftw precision:=quad")]
+        # Version-pinned requests are outside the local recipe proof.
+        inputs = [Spec("fftw@3.3.10+mpi"), Spec("fftw precision:=quad")]
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"
         ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(

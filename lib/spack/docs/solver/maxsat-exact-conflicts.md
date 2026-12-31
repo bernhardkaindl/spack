@@ -51,11 +51,30 @@ Report the recipe's message, the explicit root and the two predicates.
 
 Like clingo's `conflict_internal` rule, this proof requires a **build**:
 an installed or external FFTW need not obey today's directive. Apply
-the scope and input checks above and require a buildable, unversioned,
-untargeted root with at least two explicit variants. Both sides must
-contain variants, have no dependency edges and match that same root.
-Require plain literals on the root and on both sides and a recipe message.
-Do not combine separate requests or infer `+mpi` from defaults.
+the scope and input checks above. Require a buildable, unversioned,
+untargeted package, plain literals, a message and two variant predicates
+without dependency edges. Never infer `+mpi` from a default.
+
+### Two sources for the same build
+
+One input can imply both predicates, or each can follow independently
+from a different constraint on the **same** root-unification slot.
+For the latter require an explicit root plus either another explicit
+root or a mandatory link/run path. The variant names on the two requests
+must be disjoint. Check both orientations of the recipe directive using
+`satisfies` on the individual constraints. Do not merge partial variant
+sets, reclassify an edge as an explicit request or follow a nonbuildable
+or historical parent's current recipe.
+
+* `fftw+mpi` and `fftw precision:=quad` force different sides directly.
+* With `fftw precision:=quad` and `pfft`, only PFFT's mandatory
+  build/link dependency `fftw+mpi+pfft_patches` forces `+mpi`. Show
+  that edge and both user requests.
+* With `fftw precision:=double,float` and `pfft`, search still runs.
+  A version pin such as `fftw@3.3.10+mpi` also remains outside this
+  proof; a restricted search failure must still retry stock.
+
+See the [factory controls](../../../../dev-log-maxsat.md#p350---two-sources-for-a-recipe-conflict).
 
 ## Large factory checks
 

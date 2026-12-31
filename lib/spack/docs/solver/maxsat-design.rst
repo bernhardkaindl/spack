@@ -251,10 +251,14 @@ do not prove a conflict. Skip wildcards and custom validators. Report
 both explicit requests and each mandatory edge leading to that package.
 Either path can be empty when the user requested the package directly.
 
-A single fresh root can also force a recipe conflict. Require that the
-explicit variant constraints imply both sides of the local directive
-without defaults. Report the recipe message and the requested values.
-Do not apply today's recipe conflicts to historical candidates.
+A fresh root can also force a local recipe conflict. Check that both
+predicates are implied without defaults, either by that root alone or
+one each by the root and a second constraint on the same build. The
+second can be another root or a mandatory link/run path. Require
+disjoint variant names in the two-source case; do not merge partial
+value sets. Report the recipe message, explicit inputs and actual path.
+Do not apply today's recipe conflicts to historical candidates or
+follow recipe edges of nonbuildable parents.
 
 Stop after three edges per path or 512 distinct constraints. These bounds
 limit proof discovery, not the solver's search. Do not follow build-only
