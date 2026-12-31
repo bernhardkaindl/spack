@@ -131,6 +131,15 @@ after P3.57 and P3.56 reproduced both causes without search (37.462 vs
 48 requests, 12 restarts). Do not combine these single observations
 with the earlier medians.
 
+[One exact release](dev-log-p364-version-build.md) now admits the
+variant-only FFTW contradiction in a fresh unified build with reuse
+off. Single API observations: `fftw@=3.3.10+mpi precision:=quad`
+took 0.963 s vs 14.719 s stock (15.28x), down from 21.943 s with
+retry. With MPI imposed by PFFT it took 0.904 s vs 16.128 s (17.84x).
+Neither started a worker. The compatible PFFT case needed search and
+matched all 47 nodes. This does not cover a version prefix, unrelated
+roots or the shipped `reuse: true` setting.
+
 **Restart cost.** [P3.47's separate profile](dev-log-p347-restart-profile.md)
 found 32 domain invalidations in 22 recipes. Four of the 13 restarts
 sent no frame. Sharing MPI matches within each domain epoch saved

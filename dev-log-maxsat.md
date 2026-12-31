@@ -1322,3 +1322,16 @@ stock comparison or a cache hit. Six builtin and six mock checks passed
 including renumbered candidates, wheel bootstrap and cold vs live deltas.
 Ruff, changed-range formatting, mypy 1.20.2, Python 3.8 grammar,
 compilation and whitespace passed.
+
+## P3.64 - Exact release conflicts
+
+2026-12-31. Integrated `91af42c133f8` with P3.63. The [release check](lib/spack/docs/solver/maxsat-exact-conflicts.md#one-exact-release)
+admits one declared archive pin on an otherwise mandatory variant
+conflict. It does not infer a conflict from the version or from a
+restricted search. `@3.3.10` is a range, not `@=3.3.10`.
+The [fresh FFTW trials](dev-log-p364-version-build.md) avoided a
+worker and retry, preserving the direct and PFFT causes. The compatible
+47-node result matched stock. Seventeen integrated builtin tests passed,
+including release exclusions, input validation, retries and bootstrap.
+Ruff, scoped format, mypy 1.20.2, Python 3.8 grammar, compilation and
+whitespace passed.
