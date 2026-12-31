@@ -461,3 +461,27 @@ saved-deployment, partial splice, rollback and hash-root tests passed in
 151.304 s. The comparisons check deployed and build hashes, typed graphs,
 selected inventories and input immutability. Ruff, adapter formatting,
 targeted mypy and whitespace checks passed. No automatic splice selection.
+
+## P3.36 - Compiler versions and runtime scope
+
+The old partial test checked two GCC versions but not their graphs. Both
+new graph comparisons failed before the fix: the second `zlib-ng` and
+`m4` were rebuilding tools instead of reusing the previous round's
+GCC 14 builds. A single global runtime bound was more restrictive than
+stock's `runtime_bound_in_set`.
+
+Check a reused node's lower bound along the selected root and sibling
+build paths. Removing the global bound fixed `zlib-ng` alone. For `m4`
+the build-plus-link edge to `libsigsegv` puts that dependency in **both**
+sets. Allowing the existing GCC/Clang choices on encountering a bound
+conflict recovered stock's Clang-built `libsigsegv` (`xkof2fb`) alongside
+reused GCC 14 tools and fresh GCC 12 `m4`.
+
+GCC 12.4.0 and 14.2.0, minimal duplicates, installed reuse and answer
+cache off, legacy 5.5.0, `PYTHONHASHSEED=0`. Ordered hashes now match
+`mqegxjy` / `y34pg2e` and `5gxbsef` / `jqytvco`. Five live checks passed
+in 221.826 s with no retry on the compiler comparisons; seven targeted
+stock runtime tests passed in 2.41 s. Ruff, scoped formatting, targeted
+mypy and whitespace checks passed. This fixes repeated requests for the
+**same** root, not the two distinct clients needing different releases
+in one round.

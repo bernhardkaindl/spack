@@ -76,6 +76,16 @@ active providers again after reconstruction. A separate `llvm` package
 limit below two rules out the adapter's simultaneous external compiler
 and built library roles; retry that case with clingo.
 
+A reused node's `gcc-runtime` imposes a lower bound only on a fresh
+runtime in the **same unification set**. Check both the root closure
+and each set of sibling build dependencies with its non-build closure.
+For example, a GCC 12 build of `zlib-ng` can use a GCC 14 `gmake` from a
+previous round without changing either runtime. An edge that is both
+build and link, such as `m4` to `libsigsegv`, puts the child in both
+sets. When a bound conflicts in a compiler-constrained partial round,
+allow a fresh C/C++ sibling to choose Clang if available. This can keep
+the old tools without linking a too-old runtime in their build set.
+
 For example, with `compiler_mixing: [libsigsegv]`, `m4 %llvm` and
 `libsigsegv %gcc` can share the same GCC-built `libsigsegv`. With
 `compiler_mixing: [zlib-ng]`, `m4 %llvm` and `zlib-ng %gcc` instead
@@ -101,6 +111,7 @@ on the native parity cases:
 bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_compiler_unmixing \
   BuiltinRecipes.test_native_unified_mixed_compilers \
+  BuiltinRecipes.test_native_partial_compilers \
   BuiltinRecipes.test_native_partial_compiler_limits \
   BuiltinRecipes.test_native_compiler_policy_guards \
   BuiltinRecipes.test_native_mixed_compiler_guards

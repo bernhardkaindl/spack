@@ -1542,6 +1542,7 @@ class Metadata:
         self.externals = self.cache.externals
         self.inventory: Dict[str, List[Spec]] = {}
         self.compiler_prices: Dict[Tuple[str, int], int] = {}
+        self.runtime_bounds = {}
         self.reuse_pins = {}
         self.reused = {}
         self.packages = {}
@@ -1916,9 +1917,6 @@ class Metadata:
                             "libgfortran",
                         } or not all(runtime.satisfies(s) for s in required.values()):
                             raise Unsupported(f"unmodeled GCC Fortran ABI for {runtime}")
-                if self.inventory:
-                    # A projection can constrain a fresh runtime without requiring one.
-                    self.new_domains["@runtime"] = list(range(len(self.domains[key]) + 1))
             elif self.recipes:
                 for scope in self.scopes if self.scoped else (self.propagated,):
                     for name, values in scope.items():
@@ -2147,19 +2145,17 @@ class Metadata:
         # rather than applying the current request's test selector to the artifact.
         for edge in spec.edges_to_dependencies(depflag=NON_BUILD):
             dep = edge.spec
+            if dep.fullname == "builtin.gcc-runtime":
+                # A historical runtime constrains a fresh one only in the same
+                # unification set. It does not require a fresh runtime by itself.
+                self.runtime_bounds[key, index] = dep.version
+                continue
             child = self.domain(Spec(dep.name))
             if child != dep.fullname:
                 raise Unsupported(f"installed dependency resolves to another package: {dep}")
             domain = self.domains[child]
             origin = f"{spec} requires {dep}"
-            if dep.fullname == "builtin.gcc-runtime":
-                allowed = {i for i, s in enumerate(domain) if s.version >= dep.version}
-                if len(allowed) != len(domain):
-                    # The final ID is available only when no fresh runtime is selected.
-                    requires["@runtime"] = allowed | {len(domain)}
-                    self.origins[key, index, "@runtime"] = [origin]
-                continue
-            elif "libc" in edge.virtuals:
+            if "libc" in edge.virtuals:
                 allowed = {i for i, s in enumerate(domain) if libc_is_compatible(s, dep)}
             else:
                 digest = dep.dag_hash()
@@ -2399,9 +2395,6 @@ class Metadata:
                             for value in variant.values:
                                 source_key = (slot, (name, value))
                                 self.imposed.setdefault(source_key, set()).add((source, choice))
-        if key == "builtin.gcc-runtime" and self.inventory:
-            requires["@runtime"] = {index}
-            self.origins[key, index, "@runtime"] = [f"fresh runtime {self.domains[key][index]}"]
         return {
             "domains": self.new_domains,
             "requires": [(k, sorted(ids)) for k, ids in requires.items()],
@@ -2945,6 +2938,28 @@ def unification_problem(metadata, selected, nodes=None):
             )
         if not metadata.recipes:
             continue
+        if metadata.runtime_bounds and "builtin.gcc-runtime" in seen:
+            runtime, previous = seen["builtin.gcc-runtime"]
+            domain = metadata.domains[runtime]
+            for slot, path in seen.values():
+                bound = metadata.runtime_bounds.get((slot, selected[slot]))
+                if bound is not None and domain[selected[runtime]].version < bound:
+                    if (
+                        metadata.partial
+                        and metadata.compiler_requests
+                        and CLANG in metadata.externals
+                        and not metadata.recipes.shared_families
+                    ):
+                        # A fresh sibling can use Clang and avoid introducing a
+                        # GCC runtime into this build set. Rebuild candidate IDs.
+                        metadata.recipes.shared_families = ("gcc", "llvm")
+                        metadata.recipes.cached.clear()
+                        metadata.recipes.matches_cache.clear()
+                        metadata.recipes.rules_cache.clear()
+                        raise DomainChanged
+                    keys = {k: [selected[k]] for k in previous + path + (slot,)}
+                    keys[runtime] = [i for i, s in enumerate(domain) if s.version < bound]
+                    return f"{parent}: reused {slot} requires gcc-runtime@{bound}:", keys
         if parent == "root" and metadata.compiler_exceptions is not None and nodes is None:
             metadata.unmix_clients(seen, selected)
         for child, (slot, path) in seen.items():
@@ -3252,7 +3267,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             rank = metadata.providers.index(name)
                             if rank:
                                 requirement_costs[child, entry["id"]] = rank
-                elif child == "@runtime" or child.startswith(("@compiler:", "@input:")):
+                elif child.startswith(("@compiler:", "@input:")):
                     for entry in packages[child]:
                         choice = metadata.choices.get((child, entry["id"]))
                         entry["requires"] = [(choice[0], sorted(choice[1]))] if choice else []

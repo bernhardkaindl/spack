@@ -1053,6 +1053,21 @@ class BuiltinRecipes(unittest.TestCase):
             roots = [f"m4 %gcc@={gcc[0]}", f"zlib-ng %gcc@={gcc[-1]}"]
             self.assertEqual(resolve(roots, duplicates="minimal")["status"], "unsupported")
 
+    def assert_compiler_round_parity(self, requests):
+        context = spack.context.default()
+        inputs = list(map(Spec, requests))
+        expected = list(asp.Solver(context=context).solve_in_rounds(inputs))
+        with patch.object(asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")):
+            actual = list(spack.solver.create_solver(context=context).solve_in_rounds(inputs))
+        self.assertEqual(len(actual), len(expected))
+        for left, right in zip(expected, actual):
+            self.assertEqual(list(left.specs_by_input), list(right.specs_by_input))
+            self.assert_variant_parity(left.specs, right.specs)
+            self.assertEqual(
+                [s.dag_hash() for s in left.specs], [s.dag_hash() for s in right.specs]
+            )
+        return actual
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_compilers(self):
         externals = live.host_toolchain(spack.context.default())
@@ -1060,19 +1075,27 @@ class BuiltinRecipes(unittest.TestCase):
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]
         if len(gcc) < 2:
             self.skipTest("requires two configured GCC versions")
-        with spack.config.CONFIG.override(
-            "concretizer:solver", "maxsat"
-        ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
-            asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "concretizer:duplicates:strategy", "minimal"
         ):
-            solver = spack.solver.create_solver(context=spack.context.default())
-            inputs = [Spec(f"zlib-ng %c=gcc@={v}") for v in (gcc[0], gcc[-1])]
-            rounds = list(solver.solve_in_rounds(inputs))
-            self.assertEqual([len(r.specs) for r in rounds], [1, 1])
-            self.assertCountEqual([r.specs[0]["c"].version for r in rounds], [gcc[0], gcc[-1]])
+            for client in ("zlib-ng %c=gcc", "m4 %gcc"):
+                with self.subTest(client=client):
+                    rounds = self.assert_compiler_round_parity(
+                        [f"{client}@={v}" for v in (gcc[0], gcc[-1])]
+                    )
+                    first, second = (r.specs[0] for r in rounds)
+                    self.assertCountEqual(
+                        [first["c"].version, second["c"].version], [gcc[0], gcc[-1]]
+                    )
+                    if client.startswith("zlib-ng"):
+                        self.assertEqual(first["gmake"].dag_hash(), second["gmake"].dag_hash())
             if clang:
-                inputs = [Spec(f"m4 %gcc@={gcc[-1]}"), Spec(f"zlib-ng %llvm@={clang[0]}")]
-                (result,) = solver.solve_in_rounds(inputs)
+                (result,) = self.assert_compiler_round_parity(
+                    [f"m4 %gcc@={gcc[-1]}", f"zlib-ng %llvm@={clang[0]}"]
+                )
                 self.assertEqual(result.specs[0]["c"].name, "gcc")
                 self.assertEqual(result.specs[1]["c"].name, "llvm")
 
@@ -1099,21 +1122,7 @@ class BuiltinRecipes(unittest.TestCase):
                 with self.subTest(setting=setting), config.override(
                     f"concretizer:duplicates:{setting}", value
                 ):
-                    context = spack.context.default()
-                    inputs = list(map(Spec, requests))
-                    expected = list(asp.Solver(context=context).solve_in_rounds(inputs))
-                    with patch.object(
-                        asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
-                    ):
-                        solver = spack.solver.create_solver(context=context)
-                        actual = list(solver.solve_in_rounds(inputs))
-                    self.assertEqual(len(actual), len(expected))
-                    for left, right in zip(expected, actual):
-                        self.assertEqual(list(left.specs_by_input), list(right.specs_by_input))
-                        self.assert_variant_parity(left.specs, right.specs)
-                        self.assertEqual(
-                            [s.dag_hash() for s in left.specs], [s.dag_hash() for s in right.specs]
-                        )
+                    actual = self.assert_compiler_round_parity(requests)
                     if setting == "strategy":
                         self.assertEqual(len(actual), 1)
                     else:
