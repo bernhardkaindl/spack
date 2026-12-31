@@ -5867,6 +5867,46 @@ def injected_context(mutable_config, mock_packages, mock_packages_repo):
     return spack.context.from_config(mutable_config)
 
 
+def test_clingo_releases_temporary_buffers(injected_context, monkeypatch):
+    """The primary and diagnostic controls should not overlap their input scratch space."""
+    asp = spack.solver.asp
+    refs = {}
+    released = {}
+
+    class Line(str):
+        """A weak-referenceable line in both the raw and sorted programs."""
+
+    class Index(list):
+        """A weak-referenceable list of diagnostic literals and symbols."""
+
+    class Builder(asp.ProblemInstanceBuilder):
+        def __init__(self):
+            super().__init__()
+            line = Line("% temporary input")
+            self.append(line)
+            refs["clingo.load"] = weakref.ref(line)
+
+    diagnostic_atoms = asp.PyclingoDriver._diagnostic_atoms
+
+    def collect(driver):
+        index = Index(diagnostic_atoms(driver))
+        refs["clingo.diagnose"] = weakref.ref(index)
+        return index
+
+    def observe(phase, **kwargs):
+        if phase in refs:
+            gc.collect()
+            released[phase] = refs[phase]() is None
+
+    monkeypatch.setattr(asp, "ProblemInstanceBuilder", Builder)
+    monkeypatch.setattr(asp.PyclingoDriver, "_diagnostic_atoms", collect)
+    monkeypatch.setattr(asp.trace, "event", observe)
+    with injected_context.config.override("concretizer:concretization_cache:enable", False):
+        with pytest.raises(asp.UnsatisfiableSpecError, match="quantum-espresso depends on fftw"):
+            asp.Solver(context=injected_context).solve([Spec("quantum-espresso+invino ^fftw~mpi")])
+    assert released == {"clingo.load": True, "clingo.diagnose": True}
+
+
 def test_clingo_retains_only_the_first_minimum_on_timeout(injected_context, monkeypatch, tmp_path):
     """A partial answer keeps the first tied minimum but counts every callback."""
 

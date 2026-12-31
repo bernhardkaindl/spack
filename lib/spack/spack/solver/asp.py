@@ -853,6 +853,8 @@ class PyclingoDriver:
                 handle.cancel()
 
             solve_result = handle.get()
+        # The winning model owns its true symbols. Drop the lookup table before diagnosis.
+        diagnostics = None
         timer.stop("solve")
         trace.event("clingo.search-end", models=nmodels, finished=finished)
 
@@ -966,6 +968,10 @@ class PyclingoDriver:
         else:
             problem.sort()
         problem_str = "\n".join(problem)
+        # Only the joined text is needed during grounding. Each setup builds a fresh program.
+        del problem
+        problem_builder.asp_problem.clear()
+        problem_builder.quoted.clear()
         timer.stop("ordering")
 
         timer.start("cache-check")
