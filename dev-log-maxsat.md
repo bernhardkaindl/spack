@@ -324,3 +324,26 @@ Seven live tests passed in 160.320 s, including competing families,
 dual LLVM roles, partial reuse and late rollback. The intentional worker
 failure exercised the retry test. Ruff lint, formatting of the adapter
 and edited QA ranges, targeted mypy and whitespace checks passed.
+
+## P3.35 - Measuring and reducing the cost of conflict explanations
+
+Integrated the [diagnostic branch](dev-log-p335-diagnostic-qa.md) through
+`142a7af3c24b`. On legacy clingo 5.5.0 the secondary error program can
+omit package facts whose nested functors cannot match its rules. Inspect
+the actual rules and keep the complete input for unrecognized syntax,
+small models or other bindings. The primary search and model are unchanged.
+
+Repeated `python3 -IB share/spack/qa/check_clingo_diagnostics.py` with
+the mock matrix and separately with `--builtin`. Six forced mock
+projections matched exactly but cost more CPU; production bypasses these
+small inputs. On one fresh `hdf5~mpi netcdf-c+mpi` model, the production
+gate reduced the secondary input from 249,464 to 149,213 atoms. Every
+ordered output matched: 2 errors, 19,880 reasons and 1,059 causal edges,
+including the formatted text, output streams and exception details.
+
+Four alternating full/projected CPU pairs in seconds: 1.056/0.789,
+0.907/0.751, 0.990/0.755 and 1.014/0.908. Median paired saving **20.4%**
+for explanation only, including filtering, versus 16.5% in the branch
+run. These are replays of one model, not independent solve timings.
+Also passed 47 focused error and incremental tests (15.85 s), Ruff,
+formatting, targeted mypy and whitespace checks.
