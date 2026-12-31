@@ -165,8 +165,11 @@ compressed went on the wire. The conflict's size is unknown.
 The [packet checks](../../../../dev-log-p343-incremental-packet.md)
 keep the **128 KiB wire limit** for every message. Requests, progress,
 refusals and all results that fit remain ordinary compact JSON. The
-default still refuses larger results. Only an explicit opt-in on both
-ends permits a final result with **131,073 to 262,144 decoded bytes**:
+default still refuses larger results. In the QA harness,
+`WorkerSession(compress_replies=True)` opts in on the supervisor and
+on each child exec, including fresh stock fallback. This is not a
+concretizer option or a field in a request. Only this opt-in permits a
+final result with **131,073 to 262,144 decoded bytes**:
 
 * Stage at most the selected JSON budget. Count escaped bytes, not
   Python characters or nodes. For larger-than-wire results, send `SPZ1`,
@@ -182,8 +185,23 @@ ends permits a final result with **131,073 to 262,144 decoded bytes**:
   graph or an individual escaped token allocated by the JSON library.
   The worker's 2 GiB address limit and original deadlines still matter.
 
+Encoding, receipt, inflation and validation share the existing request
+deadline. A blocked encoder can be killed in the worker. The supervisor
+checks the previous deadline after decoding, before accepting the row
+or changing phase; this rejects a late decoder, not a hard preemption
+of Python in the supervisor. Corruption, timeout and size refusals
+retire the worker without publishing even a partial result. Only a
+guarded error model can request fresh diagnosis, not a transport error.
+
 Direct socket checks included an exact 131,072-byte compressed packet
-and rejection of a 131,073-byte packet. This is not a builtin retry.
+and rejection of a 131,073-byte packet. With a long compiler flag in the
+small mock FFTW fixture, initial success, a reused Boolean edit and a
+fresh conflict diagnosis all matched independent stock. A **225,460-byte**
+diagnosis used 16,189 wire bytes. A longer flag produced a **277,683-byte**
+diagnosis, correctly refused even with the opt-in. Both workers were
+reaped and restoration grounded anew. These deliberately repetitive
+inputs test transport and discard, not representative compression or
+speed. No builtin retry: the P342 conflict still needs separate review.
 
 ### Comparing the actual factory paths
 

@@ -81,3 +81,100 @@ Ruff 0.17.5 lint passed; applied one formatter blank line and rechecked
 formatting and whitespace. Python 3.8 grammar passed. The editor syntax
 tool did not recognize the isolated file. Next: verify explicit worker
 opt-in, deadlines, retirement and strict small mock comparisons.
+
+## 2026-12-31 - supervised mock gate after `b0a367bed29c`
+
+**3/3 matched independent stock, including the full diagnosis.**
+`WorkerSession(compress_replies=True)` enables the codec at both ends
+by passing `--compress-replies` to each child, not through the requests
+or a global setting. Stock receives the same option, including when
+it starts after discarding a guarded error model. The worker and
+supervisor retain the original deadlines (35 s including startup and
+any fallback, 15 s solve, 2 s block) and the 2 GiB per-process limit.
+The opt-in changes neither the proof nor the production solver.
+
+### One locked comparison
+
+Same private configuration and limits as above. The ordered mock roots
+were `mpi@2:`, `fftw+mpi`, `quantum-espresso+invino` and `mpich` with
+the ordered flags `-g`, `-O1` and `-DQA_PACKET=` followed by 7,168
+copies of `x`. Change the third root to `quantum-espresso~invino`.
+Then use `fftw~mpi` with the original `quantum-espresso+invino`.
+All requests still encoded to 7,254 bytes using the original serializer.
+The last input conflicts with the recipe's FFTW dependency.
+
+One 70 s private check measured frames at the parent and verified
+byte-for-byte compact JSON after inflation. All six returned rows,
+even without the enclosing metadata, exceeded the old wire limit.
+Counts include the full envelope on the wire. Times are one sample
+with extra validation, not a benchmark.
+
+| Attempt | Native call | Decoded bytes | Wire bytes | Parent wall s |
+| --- | ---: | ---: | ---: | ---: |
+| Guarded initial | 0 | 162,560 | 8,503 | 0.696788 |
+| Guarded edit | 1 | 162,506 | 8,459 | 0.125412 |
+| Guarded conflict refusal | 2 | 185 | 185 | 0.137753 |
+| Fresh stock diagnosis | 0 | 225,460 | 16,189 | 0.677471 |
+| Initial reference | 0 | 160,738 | 8,108 | 0.702653 |
+| Edit reference | 0 | 160,742 | 8,113 | 0.799564 |
+| Conflict reference | 0 | 225,458 | 16,190 | 0.762696 |
+
+* One initial ground, real call 1 without grounding and different
+  guard assignments, then unexhausted call 2 with **no row**, only
+  the plain error-model refusal. Reaped the guarded worker before
+  fresh diagnosis on the same absolute deadline. Last request
+  0.815242 s including both attempts. Sum of charged request walls
+  1.637442 s vs 2.264913 s for three independent stock workers.
+  The six inflations alone took 0.181-0.383 ms each. Repetition makes
+  this an unusually compressible input; do not infer a speedup.
+* Matched the complete outcome and all 284 sorted model symbols on
+  each success: 10 nodes, 18 variant entries, 23 ordered typed edges,
+  provider and root order, full hashes, flags, spec dictionaries and
+  37 costs. `invino` true then false. Only the third root hash changed
+  (`wprd5bnppe` to `2jowebtmts`, prefixes). The diagnosis matched all
+  1,685 symbols including hidden causes, 37 costs, 9,481 exception
+  bytes, empty stdout and 9,570 stderr bytes in order. No relaxed
+  comparison. All five processes reaped.
+
+### Negative checks and deadlines
+
+* Without opt-in the same initial input refused a 162,559-byte reply.
+  Only 183 bytes of counts and refusal metadata crossed the socket;
+  no diagnosis, no second attempt. Exact lengths vary with timing digits.
+* With opt-in and **10,240** copies of `x`, A fit (208,640 to 9,489
+  bytes). The guarded conflict on call 1 requested fresh stock. Its
+  **277,683-byte** diagnosis exceeded the decoded limit (model alone
+  241,439 bytes). Only a 177-byte plain size refusal came back.
+  Explicit failure after 0.886459 s including both attempts and
+  retirement; no verdict. Both workers reaped. A fresh process,
+  ground and call 0 restored the exact original outcome and model.
+* A separate 35 s fault injection stalled the child inside the
+  level-1 compression call on the second 162,505-byte result. Shortened
+  the parent request to 2 s. It timed out, killed and reaped the
+  worker in 2.016988 s including cleanup. The retry used a different
+  process and grounded at call 0 with `invino=False`. No worker
+  alarm, socket timeout or fallback grants extra acceptance time.
+* The regression test separately appended junk to the reused frame
+  and delayed return after inflation by 2 s on a 2 s request. Both
+  failed before acceptance, retired the old process and restored
+  the **edited** result on a new call 0. Checked `waitpid`, process
+  group absence and cleared channels. Parent-side decoding is bounded
+  and checked for lateness, not asynchronously preempted.
+
+### Validation and limit of this gate
+
+Under the same shared lock, `bin/spack -m python
+share/spack/qa/check_clingo_worker.py -v`:
+
+* `TestWorker.test_compressed_edit_and_stock_diagnosis` and
+  `TestWorker.test_bad_or_late_compressed_edit_retires_worker`:
+  **2 passed** in 9.100 s (75 s cap).
+* Final whole worker suite, including the oversized stock regression:
+  **14 passed** in 25.695 s (115 s cap, 12.251 s lock wait excluded).
+  Five packet and nine worker tests. Ruff lint, format, Python 3.8
+  grammar and whitespace checks passed. No solver test failures.
+
+Stop at small controls. No builtin solve, scale run or production
+opt-in. Review this gate separately before attempting P342 again.
+In particular, the size of that fixture's **stock conflict** is still
+unknown and cannot be inferred from the successful model.
