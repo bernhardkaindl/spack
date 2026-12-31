@@ -615,6 +615,9 @@ class RecipeDomains:
         self.unmixed_family = None
         self.checked_roots = False
         self.costs = {}
+        # A restart can activate another definition of the same name. Keep only
+        # the immutable recipe values, not preferences or candidate penalties.
+        self._price_defaults: Dict[spack.variant.Variant, spack.variant.ValueType] = {}
         self.changed_variants = {}
         self.optional_guards = {}
         self.imposer_guards = {}
@@ -983,12 +986,16 @@ class RecipeDomains:
         return self.releases[pkg.fullname]
 
     @staticmethod
-    def variant_costs(spec, active, preferred=None):
+    def variant_costs(spec, active, preferred=None, *, default_cache=None):
         for name, definition in active.items():
             if name not in spec.variants:
                 continue
             values = spec.variants[name].values
-            recipe_defaults = definition.make_default().values
+            recipe_defaults = default_cache.get(definition) if default_cache is not None else None
+            if recipe_defaults is None:
+                recipe_defaults = definition.make_default().values
+                if default_cache is not None:
+                    default_cache[definition] = recipe_defaults
             defaults = preferred.get(name, recipe_defaults) if preferred else recipe_defaults
             if values == defaults:
                 continue
@@ -1005,8 +1012,10 @@ class RecipeDomains:
                     weight = order.index(value) + 1 if value in order else 100
                     yield (name, value), weight, False
 
-    def variant_changes(self, spec, active):
-        changes = tuple(self.variant_costs(spec, active, self.defaults.get(spec.name)))
+    def variant_changes(self, spec, active, *, fresh=False):
+        default_cache = self._price_defaults if fresh else None
+        preferred = self.defaults.get(spec.name)
+        changes = tuple(self.variant_costs(spec, active, preferred, default_cache=default_cache))
         rules = self.package_rules.get(spec.name)
         if not changes or not rules:
             return changes
@@ -1224,7 +1233,7 @@ class RecipeDomains:
                             raise Unsupported(f"{key}: conditional value budget exceeded")
                         pending.extend({**choices, invalid: (v,)} for v in options)
                     continue
-                changes = self.variant_changes(node, active)
+                changes = self.variant_changes(node, active, fresh=True)
                 groups = {}
                 for when, predicate in guarded:
                     if node.satisfies(when, deps=False):
