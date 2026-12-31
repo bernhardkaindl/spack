@@ -1826,6 +1826,58 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertIs(parent["glibc"], parent["libsigsegv"]["glibc"])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_reuse_environment_path_filters(self):
+        measure = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["measure"]
+        config = spack.config.CONFIG
+        roots = ["m4", "libsigsegv"]
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            pathlib.Path(directory) / "store"
+        ) as store, config.override("concretizer:concretization_cache:enable", False):
+            (artifact,) = reference(["m4~sigsegv"], duplicates="minimal")
+            env = ev.create_in_dir(pathlib.Path(directory) / "source", with_view=False)
+            env.add("m4~sigsegv")
+            env.add_concrete_spec(Spec("m4~sigsegv"), artifact)
+            env.write(regenerate=False)
+            lock = pathlib.Path(env.lock_path).read_bytes()
+            source = {"type": "environment", "path": env.path}
+            # Both global filters reject m4; the source replaces both, even with an empty list.
+            allow = {
+                "include": ["libsigsegv"],
+                "exclude": ["m4"],
+                "from": [dict(source, include=["m4"], exclude=[])],
+            }
+            deny = {"include": ["m4"], "from": [dict(source, exclude=["m4"])]}
+            for policy, reuse in ((allow, True), (deny, False)):
+                with self.subTest(policy=policy), config.override("concretizer:reuse", policy):
+                    with config.override("concretizer:solver", "clingo"):
+                        stock = measure(roots)
+                    with config.override("concretizer:solver", "maxsat"), patch.object(
+                        asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                    ):
+                        native = measure(roots)
+                    self.assertEqual(stock["backend"], "clingo")
+                    self.assertEqual(native["backend"], "maxsat")
+                    self.assertGreater(native["ipc_bytes"], 0)
+                    expected = [artifact.dag_hash()] if reuse else []
+                    for result in (stock, native):
+                        self.assertEqual(result["status"], "sat", result)
+                        self.assertEqual(result["eligible_hashes"], expected)
+                        self.assertEqual(result["reused_hashes"], expected)
+                    self.assertEqual(native["root_hashes"], stock["root_hashes"])
+                    self.assertEqual(native["nodes"], stock["nodes"])
+                    nodes = native["nodes"]
+                    m4, lib = native["root_hashes"]
+                    self.assertEqual([nodes[m4]["package"], nodes[lib]["package"]], roots)
+                    self.assertIs(nodes[m4]["variants"]["sigsegv"], not reuse)
+                    self.assertEqual(lib in {h for h, _, _ in nodes[m4]["edges"]}, not reuse)
+                    if reuse:
+                        self.assertEqual(m4, artifact.dag_hash())
+                    else:
+                        self.assertNotIn(artifact.dag_hash(), nodes)
+                    self.assertEqual(pathlib.Path(env.lock_path).read_bytes(), lock)
+            self.assertFalse(store.db.query_local())
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_external_compiler_filter(self):
         compilers = live.host_toolchain(spack.context.default())["builtin.gcc"]
         versions = sorted({s.version for s in compilers if s.satisfies("cxx")})
