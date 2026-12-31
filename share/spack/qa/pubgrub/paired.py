@@ -52,6 +52,8 @@ HPC["target-10"] = 10
 HPC["target-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
 ENGINES = ("clingo", "pubgrub")
+# The standalone adapter and Spack render the same concrete spec differently.
+NODE_FIELDS = ("package", "version", "target", "external", "variants", "edges")
 
 
 def rust_rss(pid):
@@ -325,7 +327,10 @@ def same_dag(clingo, pubgrub):
         return "different reuse decisions"
     if clingo["root_hashes"] != pubgrub["root_hashes"]:
         return "different roots"
-    graphs = [{h: n["edges"] for h, n in r["nodes"].items()} for r in (clingo, pubgrub)]
+    graphs = [
+        {h: tuple(node[k] for k in NODE_FIELDS) for h, node in r["nodes"].items()}
+        for r in (clingo, pubgrub)
+    ]
     return "same DAG" if graphs[0] == graphs[1] else "different graphs"
 
 
@@ -420,6 +425,25 @@ def compare_quality(reference, candidate):
     return "inferior" if max(deltas) > 0 else "equivalent"
 
 
+def complete_graph(graph):
+    """Require exactly the transitive closure of the reported roots."""
+    nodes = graph.get("nodes", {})
+    pending = list(graph["root_hashes"])
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        node = nodes.get(key)
+        if not node or any(k not in node for k in NODE_FIELDS):
+            return False
+        if not isinstance(node["variants"], dict):
+            return False
+        seen.add(key)
+        pending.extend(h for h, _, _ in node["edges"])
+    return len(seen) == len(nodes)
+
+
 def factory_problem(record, backend):
     """One backend per solve, one graph and reuse trace per successful round."""
     for step in record.get("results", [record]):
@@ -435,13 +459,11 @@ def factory_problem(record, backend):
             count = (
                 len(graph.get("indices", record["roots"])) if record["settings"]["unify"] else 1
             )
-            nodes = graph.get("nodes", {})
             if (
                 not count
                 or len(graph.get("root_hashes", ())) != count
-                or not all(h in nodes for h in graph["root_hashes"])
                 or "reused_hashes" not in graph
-                or any(not isinstance(n.get("variants"), dict) for n in nodes.values())
+                or not complete_graph(graph)
             ):
                 return f"incomplete {backend} evidence"
     return None

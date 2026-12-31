@@ -671,3 +671,45 @@ provider and variant ties. Eight integrated mock checks passed in 7.177 s
 with expected zlib and mpileaks diagnostics. Ruff, formatting and
 whitespace passed. This is a second search after stock, not a performance
 comparison or a change to incremental solver eligibility.
+
+## P3.40 - Large factory replay
+
+At `b33a33da41f5`, ran two fresh-process pairs per case, reversing
+backend order for the second pair. Linux Ubuntu 24.04 Zen 2, Python
+3.12.3, clingo 5.5.0 LEGACY, builtin recipes `9bf2c8fb3753`, hash
+seed 0, minimal duplicates, unified inputs and answer cache disabled.
+The host was shared and other tests ran concurrently. Times below are
+process wall seconds, including startup; each cell lists both samples
+in pair order, clingo / MaxSAT.
+
+| Workload | clingo | MaxSAT | Evidence |
+| --- | --- | --- | --- |
+| Fresh HPC100 | 34.656, 33.795 | 18.377, 19.193 | 395 nodes, 3,102 edges, 1,876 variants |
+| Serial HDF5 conflict 100 | 36.823, 36.663 | 1.572, 1.558 | Both requests and conflicting MPI edge |
+| Shared HDF5 conflict 100 | 36.777, 36.192 | 1.517, 1.524 | Both mandatory dependency paths |
+| JupyterLab control 101 | 34.937, 33.948 | 21.321, 19.390 | 395 nodes, 3,102 edges, 1,876 variants |
+| JupyterLab conflict 101 | 36.215, 36.511 | 1.673, 1.607 | Both requests and transitive conflict path |
+| Frozen reuse HPC100 | 37.933, 39.107 | 20.722, 21.634 | 403 nodes, 3,160 edges, 1,935 variants; 64 reused |
+| Frozen reuse serial HDF5 100 | 42.521, 45.071 | 1.954, 2.168 | Same 81 eligible hashes and conflicting MPI edge |
+
+All successful pairs had identical ordered root hashes, complete node
+payloads, typed edges, variant values and reuse decisions; all conflict
+pairs had the same checked causes. No MaxSAT run retried clingo. These
+conflicts are proved by mandatory-edge analysis before worker startup,
+not expensive native UNSAT searches. The frozen inventory had 92 records
+and SHA-256 `087cac8b2f36ef02ed31098c0a18d72eca73e2eabe5097b33d5596d7311403ff`.
+The 120-second search timeout was enabled. This is exploratory evidence,
+not proof of general parity or performance under shipped defaults: reuse
+was explicitly controlled and answer caching was disabled. Parent RSS
+and sampled worker RSS were recorded separately, not as simultaneous
+process-tree peak memory.
+
+The original comparison accepted a changed external/build marker under
+the same hash and crashed on a missing transitive node. The strengthened
+QA gate checks the complete reachable closure and compares package,
+version, target, external status, typed variants and edges. The new
+external-marker regression failed before that change. Five focused QA
+checks passed, as did Ruff, scoped formatting, compilation, targeted
+mypy and whitespace. Pylance was unavailable. Replayed all 14 recorded
+pairs and earlier independent, partial and reuse records through the
+stricter gate; the reported agreements remain unchanged.

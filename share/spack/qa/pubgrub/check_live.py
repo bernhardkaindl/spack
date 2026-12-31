@@ -2472,6 +2472,17 @@ class BuiltinRecipes(unittest.TestCase):
     def test_factory_agreement_requires_native_evidence(self):
         paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
         agreement = paired["agreement"]
+        root = dict(
+            package="m4",
+            version="1.4.20",
+            target="zen2",
+            external=False,
+            edges=[("b", dt.BUILD, ["c"])],
+            variants={"sigsegv": True},
+        )
+        compiler = dict(
+            package="gcc", version="14.2.0", target="x86_64", external=True, edges=[], variants={}
+        )
         reference = dict(
             status="sat",
             backend="clingo",
@@ -2485,10 +2496,15 @@ class BuiltinRecipes(unittest.TestCase):
             arch="test",
             clingo="test",
             root_hashes=["a"],
-            nodes={"a": dict(package="m4", edges=[], variants={"sigsegv": True})},
+            nodes={"a": root, "b": compiler},
         )
         candidate = dict(reference, engine="maxsat-factory", backend="maxsat")
         self.assertEqual(agreement("m4", reference, candidate), "same DAG")
+        rebuilt = dict(candidate, nodes={"a": root, "b": dict(compiler, external=False)})
+        self.assertEqual(agreement("m4", reference, rebuilt), "different graphs")
+        for nodes in ({"a": root}, {"a": root, "b": compiler, "c": compiler}):
+            incomplete = dict(candidate, nodes=nodes)
+            self.assertEqual(agreement("m4", reference, incomplete), "incomplete maxsat evidence")
         for field in ("eligible_hashes", "reused_hashes", "root_hashes"):
             incomplete = candidate.copy()
             del incomplete[field]
