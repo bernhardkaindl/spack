@@ -200,14 +200,19 @@ refinements. Expiration stops concretization without retrying. Requests
 for a best-effort answer on timeout use clingo from the outset.
 
 A missing worker, unsupported metadata or a negative result from the
-restricted search causes a retry
-with clingo. For unified solves, MaxSAT can diagnose disjoint versions or
-conflicting Boolean or single-valued variants along mandatory link/run
-dependencies. For example, ``cuda@11.3`` requires ``ncurses abi=5`` and
-cannot share a fresh ncurses build with ``ncurses abi=6``. Similarly,
+restricted search causes a retry with clingo. For unified solves, MaxSAT
+can diagnose disjoint versions or conflicting variant requests along
+mandatory link/run dependencies. For example, ``cuda@11.3`` requires
+``ncurses abi=5`` and cannot share a fresh ncurses build with
+``ncurses abi=6``. Similarly,
 ``libsplash~mpi netcdf-c+mpi`` requires both serial and parallel HDF5
 when both consumers must be built from source. The diagnostic shows how
 each request constrains HDF5, even without an explicit HDF5 root.
+An exact multi-valued request such as ``fftw precision:=double`` can also
+exclude a value required by another package. A single request can force
+a recipe conflict: ``fftw+mpi precision:=quad`` requires quad precision
+and MPI together, which the FFTW recipe forbids for a fresh build.
+
 Use ``-d`` to see which backend answered an ordinary solve.
 ``spack solve --timers --stats`` reports the selected solver's own
 measurements. For MaxSAT, ``maxsat`` includes metadata expansion, worker

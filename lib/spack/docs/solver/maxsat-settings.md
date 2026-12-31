@@ -27,7 +27,7 @@ An equal objective, valid DAG or faster solve is not an exception.
   an executable release worker and a supported host toolchain. ASP output
   or setup-only requests, `develop`, unsupported inputs or metadata, worker
   failures, restricted UNSAT and rejected result mappings retry the **original**
-  request through stock ASP. A proven mandatory link/run conflict, hard
+  request through stock ASP. A proven [root conflict](maxsat-exact-conflicts.md), hard
   timeout or internal error raises instead. Setup-only and ASP cache hits
   need not run clingo.
   Check `fallback_reason`, `-d` or `solve --timers --stats`, not just SAT.

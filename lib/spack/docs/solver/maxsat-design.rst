@@ -221,10 +221,17 @@ version ranges or different values of an exclusive variant with a single
 active definition prove a conflict. Each side must specify exactly one
 listed value. Do not infer exclusivity from abstract variant intersection,
 or from a current recipe if a historical candidate satisfies both requests.
-Skip wildcard, multi-valued and validator-defined choices. Report both
-explicit requests and each mandatory edge leading to that package.
-Either path can be empty
-when the user requested the conflicting package directly.
+For a fresh unconditional multi-valued variant, an exact request can
+exclude a required extra value. Two different additive requests alone
+do not prove a conflict. Skip wildcards and custom validators. Report
+both explicit requests and each mandatory edge leading to that package.
+Either path can be empty when the user requested the package directly.
+
+A single fresh root can also force a recipe conflict. Require that the
+explicit variant constraints imply both sides of the local directive
+without defaults. Report the recipe message and the requested values.
+Do not apply today's recipe conflicts to historical candidates. Validate
+variant names and values on all roots before reporting either proof.
 
 Stop after three edges per path or 512 distinct constraints. These bounds
 limit proof discovery, not the solver's search. Do not follow build-only

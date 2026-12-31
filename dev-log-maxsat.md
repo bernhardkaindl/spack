@@ -882,3 +882,35 @@ historical packages, conditional definitions, input validation, and
 the separate `fftw+mpi` and `fftw precision:=quad` requests still
 retrying the original inputs. Ruff, scoped format, Python 3.8 grammar,
 compilation, targeted mypy and whitespace passed. Pylance timed out.
+
+### Unified environment tracing and incremental QA
+
+Merged [environment tracing](dev-log-p346-env-trace.md) through
+`39abf40612f1` as `859c19075f4d`. On the integrated tree 27 command,
+environment and solver-context tests passed, as did Ruff and whitespace
+checks. A real `concretize` can update the lock; trace completion covers
+the solve, not the write. No captured inputs are checked in.
+
+The [P344 incremental QA refusal](dev-log-p344-incremental-builtin-packet.md)
+through `d0b933a7964f` delivered the initial SAT row but could not deliver
+the fresh stock diagnosis. Its 15,176,962 decoded bytes far exceed the
+256 KiB ceiling. No complete sequence, no parity or speedup claim. Neither
+the packet bounds nor the production eligibility guard changed.
+
+## P3.47 - Explicit recipe conflicts
+
+2026-12-31. [P3.44](dev-log-p344-search-pairs.md) paid for restricted
+search and a full stock retry on the 100-root FFTW MPI/quad conflict.
+The stock single-root control shows that `fftw+mpi precision:=quad`
+alone forces both `+mpi` and `precision=quad`. The [new rule](lib/spack/docs/solver/maxsat-exact-conflicts.md#local-recipe-conflicts)
+reports the recipe's actual message and the explicit request, not the
+redundant branches of clingo's explanation. It does not infer a verdict
+from the restricted domains.
+
+On builtin `9bf2c8fb3753`, clingo 5.5.0 LEGACY, 11 focused live tests
+passed in 41.259 s. No worker startup or fallback was permitted on the
+three positive cases. Covered additive and exact values, invalid inputs,
+historical and nonbuildable packages, compatible values, partial ambiguity,
+transitive proofs and the separate-root clingo retry. Ruff, scoped format,
+Python 3.8 grammar, compilation, targeted mypy and whitespace passed;
+Pylance timed out. These are behavior checks, not performance numbers.

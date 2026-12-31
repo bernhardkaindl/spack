@@ -856,9 +856,9 @@ class RecipeDomains:
     @staticmethod
     def local_conflicts(pkg, spec):
         return [
-            (trigger, constraint)
+            (trigger, constraint, message)
             for trigger, conflicts in pkg.conflicts.items()
-            for constraint, _ in conflicts
+            for constraint, message in conflicts
             if not trigger.edges_to_dependencies()
             and not constraint.edges_to_dependencies()
             and spec.satisfies(trigger)
@@ -879,13 +879,13 @@ class RecipeDomains:
         )
         repairs = {
             (name, not value.values[0])
-            for pair in conflicts
-            for predicate in pair
+            for trigger, constraint, _ in conflicts
+            for predicate in (trigger, constraint)
             for name, value in predicate.variants.items()
             if name not in required.variants and value.values in ((True,), (False,))
         }
         mandatory = None
-        trigger, constraint = conflicts[0]
+        trigger, constraint, _ = conflicts[0]
         reason = (
             f"{pkg.name} when {when} imposes {required}; "
             f"{target.name} conflicts({constraint}) when {trigger}"
@@ -2559,7 +2559,7 @@ class Metadata:
                         yield i, j, when, dep.spec
 
     def proven_root_conflict(self, reusable):
-        """Follow only mandatory link/run edges, never a preferred candidate."""
+        """Use only explicit requests and mandatory edges, never a preferred candidate."""
         if (
             self.partial
             or self.requires_fresh_builds
@@ -2567,7 +2567,7 @@ class Metadata:
             or self.compiler_requests
             or self.dependency_requests
             or any(self.scopes)
-            or len(self.roots) < 2
+            or (len(self.roots) == 1 and len(self.roots[0].variants) < 2)
             or self.cache.context.config.get("concretizer:splice:explicit")
         ):
             return None
@@ -2632,6 +2632,12 @@ class Metadata:
             if parent.name in historical or len(path) == 3:
                 continue
             pkg = self.repo.get_pkg_class(parent.fullname)
+            if not path and len(parent.variants) >= 2:
+                conflict = self._explicit_variant_conflict(pkg, parent)
+                if conflict:
+                    return conflict
+            if len(self.roots) == 1:
+                continue
             for when, deps in pkg.dependencies.items():
                 if when.edges_to_dependencies() or not parent.satisfies(when):
                     continue
@@ -2639,6 +2645,29 @@ class Metadata:
                     required = dep.spec
                     if dep.depflag & (dt.LINK | dt.RUN) and required not in seen:
                         pending.append((required, (*path, (parent, when, required))))
+        return None
+
+    def _explicit_variant_conflict(self, pkg, root):
+        """Prove a fresh root violates both sides of a recipe's local conflicts directive."""
+        if (
+            root.versions != spack.version.any_version
+            or root.architecture
+            or root.name in self.cache.nonbuildable
+        ):
+            return None
+        for when, constraint, message in RecipeDomains.local_conflicts(pkg, root):
+            if not message or not when.variants or not constraint.variants:
+                continue
+            if all(
+                self._plain_variant(pkg, value)
+                for spec in (root, when, constraint)
+                for value in spec.variants.values()
+            ):
+                return (
+                    f"{message}\n"
+                    f"  '{root}' was requested explicitly.\n"
+                    f"  '{pkg.name}' conflicts with '{constraint}' when '{when}'."
+                )
         return None
 
     @staticmethod

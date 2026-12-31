@@ -1,4 +1,4 @@
-# MaxSAT proofs for exact multi-valued requests
+# MaxSAT proofs for explicit variant conflicts
 
 ## Decision
 
@@ -38,3 +38,21 @@ in **both** directions if both requests are exact.
 See the [P3.46 controls](../../../../dev-log-maxsat.md#p346---exact-set-conflicts)
 and [live tests](../../../../share/spack/qa/pubgrub/check_live.py).
 This is not evidence of a faster native UNSAT search.
+
+## Local recipe conflicts
+
+`fftw+mpi precision:=quad` presents a different contradiction. The exact
+set is valid on its own. The FFTW recipe forbids `precision=quad` when
+`+mpi`. The explicit request implies **both** sides of that directive,
+so no release or default choice can repair it. This also holds for
+`precision=quad` (an additive request), not for `precision=*`. Use
+`Spec.satisfies`, not intersection or the current preferred candidate.
+Report the recipe's message, the explicit root and the two predicates.
+
+Like clingo's `conflict_internal` rule, this proof requires a **build**:
+an installed or external FFTW need not obey today's directive. Apply
+the scope and input checks above and require a buildable, unversioned,
+untargeted root with at least two explicit variants. Both sides must
+contain variants, have no dependency edges and match that same root.
+Require plain literals on the root and on both sides and a recipe message.
+Do not combine separate requests or infer `+mpi` from defaults.

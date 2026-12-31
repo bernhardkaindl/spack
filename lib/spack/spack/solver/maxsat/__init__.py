@@ -351,7 +351,7 @@ class Solver(asp.Solver):
             else:
                 if model["status"] == "proven_conflict":
                     trace.event("maxsat.proven-conflict")
-                    tty.debug("MaxSAT proved a root link/run conflict without search")
+                    tty.debug("MaxSAT proved a root conflict without search")
                     raise asp.UnsatisfiableSpecError(model["diagnostic"])
                 if model["status"] == "sat":
                     with timer.measure("validate"):
