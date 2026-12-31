@@ -2735,6 +2735,35 @@ class BuiltinRecipes(unittest.TestCase):
         candidate["diagnostic"] += " 'libsplash~mpi' requires 'hdf5@1.8.6:~mpi' when ~mpi."
         self.assertEqual(agreement("shared-hdf5", reference, candidate), "same conflict")
 
+    def test_factory_fftw_conflict_evidence(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+        check = paired["same_factory_conflict"]
+        for case, roots, reference, missing in (
+            (
+                "fftw-quad",
+                ["fftw+mpi precision:=quad"],
+                "fftw: Quad precision is not supported in MPI\n"
+                "conflict constraint +mpi\nconflict is triggered when precision=quad\n"
+                "fftw+mpi precision:=quad requested explicitly",
+                "when '+mpi'",
+            ),
+            (
+                "fftw-exact",
+                ["fftw precision:=double", "libemos"],
+                "The variant precision in package NodeId(id='0', pkg='fftw') "
+                "specified as := has the extra value float",
+                "'libemos' requires",
+            ),
+        ):
+            with self.subTest(case=case):
+                proof = live.Metadata(roots, None, None).proven_root_conflict([])
+                stock = dict(status="unsat", roots=roots, diagnostic=reference)
+                native = dict(stock, diagnostic=proof)
+                self.assertTrue(check(case, stock, native))
+                self.assertFalse(check(case, dict(stock, diagnostic="unrelated"), native))
+                incomplete = dict(native, diagnostic=proof.replace(missing, ""))
+                self.assertFalse(check(case, stock, incomplete))
+
     def test_factory_reports_process_failure(self):
         paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
         with patch.object(subprocess, "Popen") as start:

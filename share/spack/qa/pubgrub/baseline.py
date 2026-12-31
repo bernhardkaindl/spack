@@ -503,6 +503,11 @@ def main():
         choices=("control", "conflict"),
         help="pin JupyterLab 4.6 and add a compatible or incompatible JSON Schema root",
     )
+    twins.add_argument(
+        "--fftw",
+        choices=("control", "quad", "exact"),
+        help="pin FFTW precision for the HPC100 control, MPI/quad or libemos conflict",
+    )
     twins.add_argument("--mixed-targets", action="store_true", help="pin HDF5 to the CPU family")
     parser.add_argument("--timeout", type=int, default=120, help="clingo search limit in seconds")
     parser.add_argument("--duplicates", choices=("none", "minimal"), default="minimal")
@@ -549,6 +554,15 @@ def main():
         roots[roots.index("py-jupyterlab")] = "py-jupyterlab@4.6"
         flag = "+" if args.jupyter == "control" else "~"
         roots.append(f"py-jsonschema{flag}format-nongpl")
+    if args.fftw:
+        if args.roots or args.size != 100:
+            parser.error("--fftw requires the 100-root prefix")
+        if args.fftw == "exact":
+            roots[roots.index("fftw")] = "fftw precision:=double"
+            roots.append("libemos")
+        else:
+            precision = "quad" if args.fftw == "quad" else "double,float"
+            roots[roots.index("fftw")] = f"fftw+mpi precision:={precision}"
     if args.timeout < 0:
         parser.error("--timeout must be non-negative")
     unify = {"true": True, "false": False, "when_possible": "when_possible"}[args.unify]

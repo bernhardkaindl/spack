@@ -914,3 +914,21 @@ historical and nonbuildable packages, compatible values, partial ambiguity,
 transitive proofs and the separate-root clingo retry. Ruff, scoped format,
 Python 3.8 grammar, compilation, targeted mypy and whitespace passed;
 Pylance timed out. These are behavior checks, not performance numbers.
+
+### Reproducible FFTW controls
+
+Added [paired factory cases](lib/spack/docs/solver/maxsat-exact-conflicts.md#large-factory-checks)
+for the 100-root MPI/quad contradiction, its compatible control and a
+101-root exact-set mismatch through `libemos`. Checked the two failing
+native input lists against the ordered HPC prefix and the key causes
+against the earlier small stock diagnostics. Both returned a proof; this
+was not a paired timing or an assertion of full diagnostic text equality.
+Four agreement and coverage tests passed, including rejection of unrelated
+errors and incomplete proofs. Three invalid comparison modes were refused.
+Ruff, scoped format, compilation, Python 3.8 grammar, targeted mypy and
+whitespace passed.
+
+Merged [P345](dev-log-p345-incremental-sat-edit.md) as `79e664db5165`.
+The QA witness matched the stock graph and all 762 model symbols, but
+one callback instead of four changed `Result.nmodels` and CLI output.
+First request only, no edit amortization. No change to production routing.

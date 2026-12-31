@@ -56,3 +56,21 @@ untargeted root with at least two explicit variants. Both sides must
 contain variants, have no dependency edges and match that same root.
 Require plain literals on the root and on both sides and a recipe message.
 Do not combine separate requests or infer `+mpi` from defaults.
+
+## Large factory checks
+
+Run each case separately with a warmed provider index, fixed compiler
+inventory and `PYTHONHASHSEED=0`:
+
+```console
+python3 share/spack/qa/pubgrub/paired.py --factory --duplicates minimal \
+    --unify true --reuse false --pairs 2 --case fftw-quad
+```
+
+`fftw-quad` replaces the FFTW root in HPC100 with the MPI/quad request.
+`fftw-control` instead uses `fftw+mpi precision:=double,float` and checks
+the entire successful graph. `fftw-exact` pins `fftw precision:=double`
+and adds `libemos` as root 101. For the latter, require the excluded
+`float` on both sides and the imposing edge in the native proof; stock
+reports the extra value without its path. Both failure checks reject a
+clingo retry or an unrelated contradiction.

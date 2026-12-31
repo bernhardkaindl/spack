@@ -51,6 +51,7 @@ HPC["shared-hdf5-100"] = 100
 HPC["target-10"] = 10
 HPC["target-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
+HPC["fftw-control"] = HPC["fftw-quad"] = HPC["fftw-exact"] = 100
 ENGINES = ("clingo", "pubgrub")
 # The standalone adapter and Spack render the same concrete spec differently.
 NODE_FIELDS = ("package", "version", "target", "external", "variants", "edges")
@@ -142,6 +143,8 @@ def trial(
             command.append("--mixed-targets")
         elif case.startswith("jupyter-"):
             command.extend(("--jupyter", case.split("-")[1]))
+        elif case.startswith("fftw-"):
+            command.extend(("--fftw", case.split("-")[1]))
     else:
         command.extend(("--roots", *CASES[case]))
     # Trials run serially. Include the Spack interpreter and its reaped worker
@@ -255,6 +258,36 @@ def same_factory_conflict(case, clingo, native):
     """Require the actual contradiction, not just two UNSAT exceptions."""
     if clingo["status"] != "unsat" or native["status"] != "unsat":
         return False
+    reference, proof = clingo.get("diagnostic", ""), native.get("diagnostic", "")
+    if case == "fftw-quad":
+        root = "fftw+mpi precision:=quad"
+        message = "fftw: Quad precision is not supported in MPI"
+        return (
+            root in clingo["roots"]
+            and message in reference
+            and message in proof
+            and f"{root} requested explicitly" in reference
+            and "conflict constraint +mpi" in reference
+            and "conflict is triggered when precision=quad" in reference
+            and f"'{root}' was requested explicitly" in proof
+            and "'fftw' conflicts with 'precision=quad' when '+mpi'" in proof
+        )
+    if case == "fftw-exact":
+        # Stock names the excluded value but does not print its dependency path.
+        return (
+            all(
+                root in clingo["roots"] and f"'{root}' was requested explicitly" in proof
+                for root in ("fftw precision:=double", "libemos")
+            )
+            and any(
+                "variant precision" in line
+                and "pkg='fftw'" in line
+                and "specified as := has the extra value float" in line
+                for line in reference.splitlines()
+            )
+            and "'precision:=double' excludes the extra value float" in proof
+            and "'libemos' requires 'fftw precision=double,float'" in proof
+        )
     if case.startswith("serial-hdf5"):
         parent, root = "netcdf-c+mpi", "hdf5~mpi"
         chain = [(parent, "hdf5+mpi")]
@@ -270,7 +303,6 @@ def same_factory_conflict(case, clingo, native):
         ]
     else:
         return False
-    reference, proof = clingo.get("diagnostic", ""), native.get("diagnostic", "")
     for source, required in chain:
         name = source.split("@")[0].split("+")[0].split("~")[0]
         if (
@@ -533,7 +565,9 @@ def agreement(case, clingo, pubgrub):
                 if check != "same DAG":
                     return f"root {i} ({left['root']}): {check}"
             return "same DAG"
-    if factory and "unsat" in (clingo["status"], pubgrub["status"]):
+    if factory and (
+        "unsat" in (clingo["status"], pubgrub["status"]) or case in ("fftw-quad", "fftw-exact")
+    ):
         if same_factory_conflict(case, clingo, pubgrub):
             return "same conflict"
         return "unexpected conflict result"
@@ -663,6 +697,10 @@ def main():
         not args.factory or args.unify != "true"
     ):
         parser.error("shared HDF5 cases require --factory --unify true")
+    if any(c.startswith("fftw-") for c in args.case or ()) and (
+        not args.factory or args.unify != "true" or args.duplicates != "minimal"
+    ):
+        parser.error("FFTW cases require --factory --unify true --duplicates minimal")
     if os.environ.get("SPACK_ENV"):
         parser.error("deactivate the Spack environment before benchmarking")
     engines = ENGINES + (("maxsat", "maxsat-cold") if args.maxsat else ())
