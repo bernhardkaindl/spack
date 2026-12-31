@@ -115,6 +115,23 @@ an exception or an existing answer-cache key as proof of a conflict.
   `set(causes)` and this sample fixed the seed. Do not replay raw terminal
   text or invent trace events for work that did not run.
 
+### Recomputing the report, not replaying text
+
+In [P365's private QA check](../../../../dev-log-p365-clingo-diagnostic-replay.md),
+two fresh mock FFTW failures had identical input, ASP, rules and decoded
+diagnostic data. Changing `PYTHONHASHSEED` from 0 to 1 reversed the order
+of two cause trees. The same 538-byte record reproduced **each** live
+report by letting the current `ErrorHandler` traverse the causes. A
+two-label deprecation also matched, including the no-additions stdout path.
+
+Keep initial and secondary error arguments in order, before merging or
+formatting. Follow the `startcauses` pairs transitively, retaining reasons
+by condition and edges by `(condition, set_id)` in secondary model order.
+Use reachability only as a filter: each traversal still needs its own
+visited set. Rebuild the indexes and format with current specs and the
+current deprecation table. This checks reporting for a known failure; it
+does not prove that skipping either solve is generally safe.
+
 ## Memory at the model callback
 
 `PyclingoDriver._run_clingo` needs the first minimum of **both** cost and
