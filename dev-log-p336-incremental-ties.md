@@ -57,3 +57,32 @@ variant assignment. No new evidence yet.
   cases. All 18 complete factory comparisons matched (stock 0/0/0,
   selected 0/1/2). These tests only had two competing Boolean defaults
   on one leaf. Next check a choice with more alternatives or dependencies.
+
+## 2026-12-31 - production parity blocker at `a5bcad81e783`
+
+* Twelve further mock sequences agreed: conditional pair or triple
+  conflicts on dep-with-variants, parent-foo-bar-fee, manyvariants,
+  splice-h and boost; two symmetric one-of groups on zlib with and
+  without an extra condition; four overlapping pairwise conflict cases
+  on splice-h; and zlib as both a root and a link dependency. Each
+  had two or three optimal graphs on A. These are not a parity guarantee.
+* **Counterexample:** mock `mpileaks+debug`, `mpileaks~debug`, restore.
+  Set `packages:mpileaks:conflict` to a single entry
+  `{spec: "+static+shared", when: "+debug"}`. The edit activates or
+  deactivates a conflict between two defaults of equal weight.
+* `optN` on the captured stock A exhausted 16 proven models but only
+  **two distinct graphs**. On B, eight proven models gave one graph.
+  All 37 costs agreed with stock on each input. With caches disabled:
+
+| Request | Stock (fresh, call 0) | Selected (native call) |
+| --- | --- | --- |
+| A | `~shared+static` (`2tbhjkz`) | `+shared~static` (`ilajl3f`, initial 0) |
+| B | `+shared+static` (`pzzfypp`) | `+shared+static` (`pzzfypp`, reuse 1) |
+| A | `~shared+static` (`2tbhjkz`) | `~shared+static` (`2tbhjkz`, reuse 2) |
+
+The initial guard rewrite alone can change the chosen variants and
+root hash. The same control can then return a different A after B.
+Forgetting a control **only after** the first request cannot fix this.
+Next verify with separate processes and look for a pre-solve boundary.
+The inline `-c` parser rejected the nested YAML before solving; use a
+temporary `-C` scope instead.
