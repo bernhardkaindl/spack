@@ -44,3 +44,23 @@ No 100-root run or performance extrapolation.
   passes true atoms of 22 unshown diagnostic signatures to error
   causation. A proof must account for those inputs or decline errors.
   No Spack tie or real edit verdict yet.
+
+## 2026-12-31 - step-local blocking probe
+
+* Kept projection **off**. In the first `optimality_proven` callback of
+  `optN`, used `model.context.add_clause` with the **inverse** of the
+  entire observable truth assignment. Include positive literals for
+  absent shown atoms as well as negative literals for present ones.
+  On errors also invert the truth of each grounded diagnostic atom.
+  The clause asks for at least one difference at the proven cost and
+  applies only to this solve. Cap at two proven models.
+* With seven hidden bits (128 completions per answer), the hash probe on
+  one grounding, switch false/true/false/true, gave **1/2/1/2** proven
+  callbacks, exhausted only on calls 0 and 2. The diagnostic probe gave
+  the same pattern. In particular the second answer on call 1 **added**
+  `condition_holds(1,root)` without losing any true atom. A block of
+  just the first answer's positive atoms would have hidden this tie.
+* `models=1` gave a single proven callback but **not exhausted** on all
+  four calls. Interrupting during the first proven callback likewise
+  left one proven model, signal 65 and incomplete search. Both must
+  decline. Next check the real P336 ties and ordinary Spack callbacks.
