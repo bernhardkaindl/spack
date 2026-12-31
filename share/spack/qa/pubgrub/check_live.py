@@ -2029,6 +2029,94 @@ class BuiltinRecipes(unittest.TestCase):
             result = solver.solve([Spec("zlib-ng")])
             self.assertNotEqual(result.specs[0]["gcc"].version, versions[-1])
 
+    @contextlib.contextmanager
+    def non_external_gcc(self):
+        config = spack.config.CONFIG
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            directory
+        ), config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "packages:gcc:prefer", ["@15"]
+        ):
+            context = spack.context.default()
+            hosts = live.host_toolchain(context)
+            if not hosts.get("builtin.gcc") or any(
+                s.satisfies("@15") for s in hosts["builtin.gcc"]
+            ):
+                self.skipTest("requires configured GCC without a competing GCC 15")
+            (libc,) = hosts["builtin.glibc"]
+            gcc = Spec("gcc@=15.2.0 languages=c,c++")
+            spack.externals.complete_variants_and_architecture(gcc, context.repo)
+            gcc.add_dependency_edge(libc, depflag=dt.LINK, virtuals=("libc",))
+            spack.repo.freeze_provided_virtuals([gcc], repo=context.repo)
+            spack.spec.assign_hashes([gcc], repo=context.repo)
+
+            def factory(is_usable, configuration):
+                return [spack.spec_filter.SpecFilter(lambda: [gcc], is_usable)]
+
+            yield context, gcc, factory
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_non_external_compiler_inventory(self):
+        inputs = [Spec("zlib-ng")]
+        with self.non_external_gcc() as (context, gcc, factory):
+            for source in (factory, None):
+                with self.subTest(installed=source is None):
+                    if source is None:
+                        context.store.layout.create_install_directory(gcc)
+                        context.store.db.add(gcc)
+                    solver = spack.solver.create_solver(context=context, specs_factory=source)
+                    selected = solver.selector.reusable_specs(inputs)
+                    self.assertEqual(gcc in selected, source is not None)
+                    stock = asp.Solver(context=context, specs_factory=source)
+                    (expected,) = stock.solve(inputs).specs
+                    self.assertEqual(expected["c"].dag_hash(), gcc.dag_hash())
+                    (actual,) = solver.solve(inputs).specs
+                    self.assertEqual(actual.dag_hash(), expected.dag_hash())
+                    self.assertIn("non-external compiler", solver.fallback_reason)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_non_external_compiler_rounds(self):
+        inputs = [Spec("zlib-ng+shared"), Spec("zlib-ng~shared")]
+        with self.non_external_gcc() as (context, gcc, factory), patch.object(
+            asp.Solver, "solve_in_rounds", autospec=True, side_effect=asp.Solver.solve_in_rounds
+        ) as retry:
+            solver = spack.solver.create_solver(context=context, specs_factory=factory)
+            rounds = list(solver.solve_in_rounds(inputs, tests=iter(["zlib-ng"])))
+            self.assertEqual(retry.call_count, 1)
+            self.assertIs(retry.call_args.args[1], inputs)
+            self.assertEqual(retry.call_args.kwargs["tests"], ("zlib-ng",))
+            self.assertEqual(len(rounds), 2)
+            self.assertCountEqual([s for r in rounds for s in r.specs_by_input], inputs)
+            for result in rounds:
+                self.assertEqual(result.specs[0]["c"].dag_hash(), gcc.dag_hash())
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_library_only_llvm_inventory(self):
+        with self.non_external_gcc() as (context, gcc, _):
+            library = Spec("llvm@=18.1.8~clang~flang")
+            spack.externals.complete_variants_and_architecture(library, context.repo)
+            spack.repo.freeze_provided_virtuals([library], repo=context.repo)
+            spack.spec.assign_hashes([library], repo=context.repo)
+            context.store.layout.create_install_directory(library)
+            context.store.db.add(library)
+
+            def factory(is_usable, configuration):
+                offered = [gcc, library]
+                return [spack.spec_filter.SpecFilter(lambda: offered, is_usable, exclude=["gcc"])]
+
+            inputs = [Spec("zlib-ng")]
+            solver = spack.solver.create_solver(context=context, specs_factory=factory)
+            selected = solver.selector.reusable_specs(inputs)
+            self.assertIn(library, selected)
+            self.assertNotIn(gcc, selected)
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ):
+                (actual,) = solver.solve(inputs).specs
+            self.assertTrue(actual["c"].external)
+
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_test_dependencies(self):
         with spack.config.CONFIG.override(
