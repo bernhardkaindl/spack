@@ -211,12 +211,15 @@ def _concretize_separately(
         if not abstract.concrete
     ]
     ret = [(i, abstract) for i, abstract in enumerate(to_concretize) if abstract.concrete]
-    try:
-        # Ensure we don't try to bootstrap clingo in parallel
-        importlib.import_module("clingo")
-    except ImportError:
-        with ensure_bootstrap_configuration():
-            ensure_clingo_importable_or_raise()
+    # imap_unordered can start children even with processes=1. Only in-process MaxSAT
+    # solves can safely leave clingo loading to a possible fallback.
+    uses_pool = spack.util.parallel.ENABLE_PARALLELISM and len(args) > 1
+    if uses_pool or spack.config.CONFIG.get("concretizer:solver", "clingo") != "maxsat":
+        try:
+            importlib.import_module("clingo")
+        except ImportError:
+            with ensure_bootstrap_configuration():
+                ensure_clingo_importable_or_raise()
 
     # ensure we don't try to detect winsdk in parallel
     if sys.platform == "win32":

@@ -415,3 +415,16 @@ and `precision:=double`: stock rejects both extra values, unlike the
 additive requests above. Six conflict tests passed in 7.430 s, including
 the restricted-domain reason, original retry inputs and no redundant
 PubGrub replay. Ruff and whitespace checks passed.
+
+### Serial independent MaxSAT solves
+
+Integrated [the isolated bootstrap checks](dev-log-p335-independent-qa.md)
+through `207fcd7c2346`. With no importable clingo module the agent verified
+12 live cases, including native solves, missing and lost workers, disabled
+bootstrap, and the parent preparing the binding for real pools. Two tasks
+can start two workers even with `jobs=1`. Only the in-process MaxSAT path
+defers loading clingo until a retry.
+
+On the combined tree 19 independent, progress and MaxSAT tests passed in
+8.09 s with one Python 3.12 multi-threaded fork warning in the existing
+parallel test. Ruff, formatting, targeted mypy and whitespace checks passed.

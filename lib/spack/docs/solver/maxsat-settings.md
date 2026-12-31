@@ -50,7 +50,7 @@ reference behavior; neither those nor adapter tests prove native routing.
 | --- | --- | --- |
 | `solver: clingo` | **Support**: `maxsat` opts in. `clingo-incremental` is a separate clingo backend: legacy 5.5.0 for session reuse, stock rounds. | `test_native_injected_context`, `test_native_solver_guards`; C `test_incremental_changed_inputs_and_rounds`, `test_maxsat_fallback_preserves_inputs` |
 | `force: false` (schema; absent from YAML) | **Support**: off when omitted. `true`/`--force` clears environment pins instead of syncing; it does not disable reuse. An explicit API argument wins. | `test_native_incremental_environment` covers retention; add forced re-solve and unchanged lock on failure. |
-| `unify: true` | **Support**: joint solve. `false` solves per root. **GAP**: `_concretize_separately` imports or bootstraps clingo before parallel work even for MaxSAT. The `solve` CLI's serial loop does not. | `test_native_solver_and_environment`; A `test_independent_roots`; E `test_environment_concretizer_scheme_used` |
+| `unify: true` | **Support**: joint solve. `false` solves per root. Serial MaxSAT defers clingo loading until fallback. **Guard**: [actual process pools](maxsat-independent-bootstrap.md) still prepare clingo in the parent, even with `jobs=1`. | `test_native_solver_and_environment`; A `test_independent_roots`; E `test_environment_concretizer_scheme_used`; [independent dispatch tests](../../spack/test/concretization/independent.py) |
 | `unify: when_possible` | **Support**: maximize coverage per round in bounded domains; carry validated deployments. **Guard**: buffer all rounds and retry from scratch on a late refusal, including ambiguous partial variant choices. | `test_native_partial_rounds`, `test_native_late_round_fallback`, `test_partial_variant_imposers`, `test_jupyter_variant_parity` |
 | `reuse: true` | **Support**: [selector](../../spack/solver/reuse.py) includes local and buildcache candidates. `false`/`--fresh` still allows configured externals, group `needs` and retained pins. `dependencies`/`--reuse-deps` filters out root matches. **Guard**: named `^` constraints require `false`. **GAP**: inventory below. | `test_native_reuse_sources` (mocked store/mirror), `test_native_group_needs`, `test_native_reused_variant_parity` |
 | `reuse` mapping: `roots: true`, `include: []`, `exclude: []`, `from` defaults to local + buildcache | **Support**: `roots: false` is dependency-only. `from[].type` selects `local`, `buildcache`, `external` or `environment` (optional `path`; without it use the environment factory). Per-source `include`/`exclude` replace global filters. Omitted external source adds unfiltered externals; explicit includes also admit implicit libcs. | `test_native_external_compiler_filter`; A `test_included_environment_filters_and_pins`; C `test_selecting_reused_sources`. Add factory path/filter combinations. |
@@ -89,9 +89,8 @@ reference behavior; neither those nor adapter tests prove native routing.
    [variant ties](maxsat-verification.md).
 4. **Separate configuration errors from retries.** Each `reuse.from` entry
    requires `type` in the shared schema. Reject `reuse.from: [{}]` before
-   constructing a selector, not as a solver refusal. For clingo-free
-   independent solves, address the parent-process bootstrap without racing
-   worker retries.
+   constructing a selector, not as a solver refusal. Deferring bootstrap
+   in process pools will require coordinating worker retries.
 
 For each parity case fix inputs, merged settings, recipes and inventory;
 forbid fallback and compare input mapping, round coverage, typed variant maps,
