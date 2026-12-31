@@ -70,6 +70,11 @@ An external Clang compiler occupies a different slot from a built LLVM
 library. Reusing a package preserves its historical build dependencies
 without forcing a new client to use those same build tools.
 
+The selector can offer an already spliced artifact even when no new
+splicing is requested. Reuse the deployment hash and check its non-build
+dependencies against the selected inventory. Do not substitute the old
+build graph or add its nodes as extra candidates.
+
 An existing concrete root is mandatory, not just a reuse preference.
 For a root-only ``/hash`` reference, use the shared Spack lookup with the
 solver's context. Match all constraints in the request and key the result
@@ -160,8 +165,7 @@ clingo without publishing two different answers for an input.
 Explicit splices run during result construction. Offer the **validated**
 roots to the next round, including any replacement dependencies, never
 the worker's pre-splice graph. Keep the original build graph attached
-for provenance, not as an extra source of reuse candidates. This exception
-for spliced parents applies only to previous results of this call. If a
+for provenance, not as an extra source of reuse candidates. If a carried
 deployment lies outside the next round's architecture domain, abandon
 the staged plan. Automatic splicing still requires clingo.
 

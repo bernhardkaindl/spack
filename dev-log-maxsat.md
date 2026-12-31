@@ -445,3 +445,19 @@ The external libsigsegv (`d2vy2od`) and new m4 (`pagrtt4`) matched stock
 without retry. The read-only local store control also mapped the anonymous
 pin to `sfb3i4e` beside `ydjvsjx`. Seventeen focused pytest cases passed
 in 9.81 s, as did Ruff, scoped formatting, targeted mypy and whitespace.
+
+### Reuse of saved spliced deployments
+
+Integrated [the saved-splice fix](dev-log-p335-reuse-splices.md) through
+`c1d8bbcde330`. Before the fix both selectors offered a deployed
+`grep+pcre` with `pcre2+jit`, but MaxSAT silently returned fresh
+`grep~pcre`. This was a variant regression. Reuse the deployed DAG and
+keep the original build as provenance only. With dependency-only reuse
+or the replacement excluded by source filters, both solvers chose fresh
+`grep~pcre` instead.
+
+The isolated branch passed five live checks. On the merged tree, four
+saved-deployment, partial splice, rollback and hash-root tests passed in
+151.304 s. The comparisons check deployed and build hashes, typed graphs,
+selected inventories and input immutability. Ruff, adapter formatting,
+targeted mypy and whitespace checks passed. No automatic splice selection.

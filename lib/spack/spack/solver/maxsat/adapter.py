@@ -1794,12 +1794,13 @@ class Metadata:
             if (
                 spec.architecture.platform != arch.platform
                 or (check_os and spec.architecture.os != arch.os)
-                or (spec.spliced and not from_round)
                 or spec.architecture.target not in self.recipes.target_rank
             ):
                 if from_round:
                     raise Unsupported(f"previous round outside the target domain: {spec}")
                 continue
+            # A selected splice is reusable as deployed. impose_reuse pins its actual
+            # dependencies; build_spec is provenance, not another reuse candidate.
             self.inventory.setdefault(spec.fullname, []).append(spec)
 
     def reusable_candidates(self, key):

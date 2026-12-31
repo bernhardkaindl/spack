@@ -2335,6 +2335,66 @@ class BuiltinRecipes(unittest.TestCase):
                     spack.concretize.concretize_one(roots[0])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_reuse_spliced_environment(self):
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        config = spack.config.CONFIG
+        build, original = reference(["grep+pcre", "pcre2~jit"], duplicates="minimal")
+        (replacement,) = reference(["pcre2+jit"], duplicates="minimal")
+        deployed = build.splice(replacement)
+        with tempfile.TemporaryDirectory() as directory, config.override(
+            "concretizer:concretization_cache:enable", False
+        ):
+            env = ev.create_in_dir(directory, with_view=False)
+            env.add("grep+pcre")
+            env.add_concrete_spec(Spec("grep+pcre"), deployed)
+            env.write()
+            env = ev.Environment(directory)
+            (locked,) = env.concrete_roots()
+            before = locked.to_dict()
+            factory = ReusableSpecsFactory(env=env, group=DEFAULT_USER_SPEC_GROUP)
+            context = spack.context.default()
+            source = {"type": "environment"}
+            parent, child = deployed.dag_hash(), replacement.dag_hash()
+            for policy, offered, reuse in (
+                ({"from": [source]}, {parent, child}, True),
+                ({"roots": False, "from": [source]}, {child}, False),
+                # The parent cannot impose a deployment dependency excluded by the selector.
+                ({"from": [dict(source, include=["grep"])]}, {parent}, False),
+            ):
+                with self.subTest(policy=policy), config.override("concretizer:reuse", policy):
+                    with config.override("concretizer:solver", "clingo"):
+                        stock = spack.solver.create_solver(context=context, specs_factory=factory)
+                        (expected,) = stock.solve([Spec("grep")]).specs
+                    self.assertEqual(expected.spliced, reuse)
+                    self.assertTrue(expected.satisfies("+pcre" if reuse else "~pcre"))
+                    inputs = [Spec("grep")]
+                    with config.override("concretizer:solver", "maxsat"), patch.object(
+                        asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                    ):
+                        solver = spack.solver.create_solver(context=context, specs_factory=factory)
+                        selected = solver.selector.reusable_specs(inputs)
+                        self.assertEqual(
+                            {s.dag_hash() for s in selected if s.name in ("grep", "pcre2")},
+                            offered,
+                        )
+                        result, _, stats = solver.solve_with_stats(inputs)
+                    self.assertEqual(inputs, [Spec("grep")])
+                    self.assertEqual(locked.to_dict(), before)
+                    actual = result.specs_by_input[inputs[0]]
+                    self.assertEqual(
+                        {parent, child}.intersection(stats["reused_hashes"]),
+                        {parent, child} if reuse else set(),
+                    )
+                    self.assertEqual(graph([actual]), graph([expected]))
+                    if reuse:
+                        self.assertEqual(actual.dag_hash(), parent)
+                        self.assertEqual(graph([actual.build_spec]), graph([build]))
+                        self.assertEqual(actual["pcre2"].dag_hash(), child)
+                        self.assertEqual(
+                            actual.build_spec["pcre2"].dag_hash(), original.dag_hash()
+                        )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_partial_splices(self):
         qa = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))
         config = spack.config.CONFIG
@@ -2360,11 +2420,9 @@ class BuiltinRecipes(unittest.TestCase):
                 ), config.override("concretizer:solver", "maxsat"):
                     expected = list(asp.Solver(context=context).solve_in_rounds(inputs))
                     solver = spack.solver.create_solver(context=context)
-                    driver = qa["TrialDriver"]()
-                    driver.attach(solver)
                     with patch.object(
                         asp.Solver, "solve_in_rounds", side_effect=AssertionError("fallback")
-                    ):
+                    ), patch.object(solver, "_run_round", wraps=solver._run_round) as run:
                         actual = list(solver.solve_in_rounds(inputs))
                     first, second = (r.specs[0] for r in actual)
                     self.assertTrue(first.spliced)
@@ -2374,10 +2432,12 @@ class BuiltinRecipes(unittest.TestCase):
                         second.build_spec["libsigsegv"].dag_hash(), replacement.dag_hash()
                     )
                     self.assertEqual(second["libsigsegv"].dag_hash(), replacement.dag_hash())
-                    offered = driver.native_steps[1]["eligible_hashes"]
-                    self.assertIn(first.dag_hash(), offered)
-                    self.assertNotIn(first.build_spec.dag_hash(), offered)
-                    self.assertNotIn(first.build_spec["libsigsegv"].dag_hash(), offered)
+                    # Check what the second round admitted, not just what it was offered.
+                    inventory = run.call_args.args[2]
+                    admitted = {s.dag_hash() for specs in inventory.values() for s in specs}
+                    self.assertIn(first.dag_hash(), admitted)
+                    self.assertNotIn(first.build_spec.dag_hash(), admitted)
+                    self.assertNotIn(first.build_spec["libsigsegv"].dag_hash(), admitted)
                     self.assertEqual(len(expected), len(actual))
                     for ref, result in zip(expected, actual):
                         self.assertEqual(list(ref.specs_by_input), list(result.specs_by_input))
