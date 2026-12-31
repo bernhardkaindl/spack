@@ -87,6 +87,18 @@ Check store deprecations and the ordered input-to-root mapping before
 returning a Spack ``Result``. The solver retries restricted-domain
 failures with clingo instead of publishing a partial graph.
 
+There is a separate pre-search check for a unified pair: one retained
+concrete root and one explicit Boolean edit of its direct link/run
+dependency. The concrete input literal imposes the child's exact hash,
+even for a build/link edge. With one slot for that real package, the
+opposite Boolean cannot satisfy the edit. Report the explicit request,
+retained root and actual pinned child with their hashes and edge type.
+Neither an offered reuse candidate nor today's recipe can supply this
+edge. Check input validity before reporting a conflict. Leave malformed
+variants to clingo, and skip this proof for ambiguous or conditional
+variants, additional constraints, duplicate slots, providers, toolchains,
+splices and partial rounds.
+
 The adapter uses Spack's requirement parser for local version and Boolean
 constraints. It loads ``all`` defaults on demand, respecting per-package
 overrides. An active ``one_of`` group requires exactly one match and

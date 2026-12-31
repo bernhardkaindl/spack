@@ -3939,6 +3939,115 @@ def resolve(
     )
 
 
+def _locked_root_conflict(metadata, roots):
+    """Compare one Boolean edit with a direct hash imposed by a concrete input literal."""
+    from spack.error import SpecError
+
+    cache = metadata.cache
+    config = cache.context.config
+    if (
+        metadata.partial
+        or len(roots) != 2
+        or len(metadata.root_pins) != 1
+        or config.get("concretizer:unify") is not True
+        or config.get("concretizer:splice:explicit")
+        or config.get("concretizer:splice:automatic")
+        or cache.tests
+        or cache.package_rules
+        or cache.default_rules
+        or cache.virtual_providers
+        or cache.version_preferences
+        or cache.variant_preferences
+    ):
+        return None
+
+    (i,) = metadata.root_pins
+    parent, request = roots[i], roots[1 - i]
+    edges = parent.edges_to_dependencies(request.name)
+    if len(edges) != 1 or not request.variants:
+        return None
+    edge = edges[0]
+    if (
+        not edge.depflag & (dt.LINK | dt.RUN)
+        or edge.virtuals
+        or edge.when != spack.spec.EMPTY_SPEC
+        or edge.propagation != PropagationPolicy.NONE
+    ):
+        return None
+
+    # Let clingo report malformed edits before domain expansion coerces Boolean values.
+    repo = metadata.repo
+    pkg = repo.get_pkg_class(request.name)
+    try:
+        for value in request.variants.values():
+            if value.values:
+                spack.variant.prevalidate_variant_value(pkg, value, request)
+    except (SpecError, ValueError) as exc:
+        raise Unsupported(str(exc)) from exc
+
+    pin = edge.spec
+    name, wanted = next(iter(request.variants.items()))
+    actual = pin.variants.get(name)
+    if (
+        len(request.variants) != 1
+        or name in spack.variant.RESERVED_NAMES
+        or wanted.type != spack.variant.VariantType.BOOL
+        or actual is None
+        or actual.type != spack.variant.VariantType.BOOL
+        or actual.values == wanted.values
+        or request.external
+        # Compare the original request, before Metadata strips compiler and other constraints.
+        or request != Spec(f"{request.name}{wanted}")
+    ):
+        return None
+
+    # Let stock validate the entire input, including old nodes not used in the proof.
+    policy = metadata.recipes.policy
+    if policy.disallowed(request) or cache.nonbuildable.intersection((parent.name, pin.name)):
+        raise Unsupported("package policy on a locked edit")
+    for nodes in parent.index().values():
+        node = nodes[0]
+        if (
+            len(nodes) != 1
+            or not node.concrete
+            or node.spliced
+            or node.namespace != "builtin"
+            or any(node.compiler_flags.values())
+            or not repo.exists(node.name)
+            or repo.is_virtual(node.name)
+            or policy.disallowed(node)
+        ):
+            raise Unsupported(f"unverified retained dependency: {node.name}")
+    for node in (parent, pin):
+        endpoint = repo.get_pkg_class(node.fullname)
+        if (
+            node.external
+            or node.name in ("gcc", "llvm", "gcc-runtime", "glibc", "compiler-wrapper")
+            or metadata.max_dupes(node.name) != 1
+            or node.provided_virtuals
+            or endpoint.provided
+            or {"compiler", "runtime", "build-tools"}.intersection(getattr(endpoint, "tags", ()))
+        ):
+            return None
+    definitions = pkg.variant_definitions(name)
+    if (
+        len(definitions) != 1
+        or str(definitions[0][0])
+        or definitions[0][1].variant_type != spack.variant.VariantType.BOOL
+        or definitions[0][1].group_validator
+    ):
+        return None
+
+    inputs = ", ".join(f"`{s}`" for s in roots)
+    types = "/".join(dt.flag_to_tuple(edge.depflag))
+    return (
+        f"failed to concretize {inputs} for the following reasons:\n"
+        f"       1. '{request.name}' is already concrete, and does not satisfy '{wanted}'\n"
+        f"          '{request}' was requested explicitly, but retained root '{parent}'\n"
+        f"          pins '{pin.name}{actual}' ({pin}) on its {types} edge"
+    )
+
+
 def solve_round(
     roots,
     providers,
@@ -4095,7 +4204,11 @@ def solve_round(
                 itertools.chain(selected, pinned), include_store=True
             )
             if not virtual_roots and not cache.virtual_preferences:
-                conflict = metadata.proven_root_conflict(selected)
+                conflict = (
+                    _locked_root_conflict(metadata, roots)
+                    if retained
+                    else metadata.proven_root_conflict(selected)
+                )
                 if conflict:
                     return {"status": "proven_conflict", "diagnostic": conflict}
                 metadata.add_inventory(selected)
