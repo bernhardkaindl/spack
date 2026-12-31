@@ -47,6 +47,57 @@ pairs, not the ratio of medians. This is **not** end-to-end solve time.
 The fixed cost of parsing the LP outweighs the savings in all six tiny
 models. Do not project these inputs in production.
 
-Status: QA only. Local builtin inputs preflighted without a solve. Next:
-one shared HDF5 conflict and a decision on whether a guarded large-model
-path is justified. No other clingo releases in scope.
+At `abe3961bac4c` this was QA only. Local builtin inputs were preflighted
+without a solve. No other clingo releases are in scope.
+
+## 2026-12-31 — one shared HDF5 conflict and decision
+
+```sh
+nice -n 15 python3 -IB share/spack/qa/check_clingo_diagnostics.py --builtin
+```
+
+This mode runs **instead of** the mock matrix. Linux, same Python and
+binding, local builtin recipes, private copies of the compiler and
+repository configuration (six compiler entries), minimal duplicates,
+empty private store. Ran once, with a 60 s search timeout and 180 s outer
+limit. One primary solve of `hdf5~mpi netcdf-c+mpi`; no primary retries.
+The full arm returned the original list at the new `_error_facts` hook.
+The other arm ran the actual candidate production code with its normal
+size gate and a fresh rule parse each time. The comparison ran after timing.
+
+All ten reports, including warm-up, agreed exactly. Projection reduced
+secondary insertions **249,464 → 149,213** (−40.2%). All **20,941** shown
+symbols matched in order: 2 errors, 19,880 reasons and 1,059 cause edges.
+
+| Pair | First | Full CPU s | Projected CPU s | Saved |
+| --- | --- | ---: | ---: | ---: |
+| 1 | projected | 0.990814 | 0.786697 | 20.6% |
+| 2 | full | 0.991503 | 0.931192 | 6.1% |
+| 3 | projected | 1.035435 | 0.884956 | 14.5% |
+| 4 | full | 1.064967 | 0.868163 | 18.5% |
+| Median | | 1.013469 | 0.876559 | **16.5%** |
+
+**Decision: keep the guarded projection.** It saved CPU in every large
+pair, including analysis and filtering. This is one model on one machine,
+not a prediction for other graphs, wall time or overall solver speed.
+The 50,000-input-atom floor is a conservative heuristic between the small
+losses and the large gain, not a measured crossover.
+
+Only `asp.py` changes in production. Keep the full primary model and
+initial report untouched. Only on legacy clingo 5.5.0 and large error
+models, inspect clingo's AST of the actual `error_messages.lp` before
+secondary insertion. Retain all `pkg_fact/2` terms with a nested function
+name used in a simple rule (including negated literals), and all other
+atoms in original order. No manual functor list, regex or cached policy.
+Unknown shapes, wildcards, aggregates, pools, a displayed `pkg_fact` or
+missing explicit display rules leave the full model in use.
+
+**Complete.** The six mock cases passed again with the production
+projection forced below its size gate. The guard checks verified the
+small-input bypass, positive and negative uses, changing a rule at the
+same path, and conservative fallbacks. Separate ordinary SAT and UNSAT
+mock solves passed. Two negative controls swapping the first two reasons
+or causes *after* formatting failed comparison as intended despite
+unchanged text. Ruff lint/format, Python 3.8 grammar and git diff checks
+passed. The editor syntax service timed out and no pytest was installed;
+the offline checks need neither. No installations or other solver changes.

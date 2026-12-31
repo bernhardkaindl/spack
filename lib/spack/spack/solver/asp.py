@@ -74,7 +74,15 @@ from spack.util.lang import elide_list
 from spack.util.spack_yaml import source_location
 
 from .clauses import SpecClauseGenerator
-from .compat import default_clingo_control, make_error_control, symbol_name, symbol_string
+from .compat import (
+    ClingoFlavor,
+    clingo,
+    clingo_flavor,
+    default_clingo_control,
+    make_error_control,
+    symbol_name,
+    symbol_string,
+)
 from .core import (
     AspFunction,
     AspVar,
@@ -489,6 +497,64 @@ def _spec_with_default_name(spec_str, name):
     return spec
 
 
+# Parsing the diagnostic rules costs more than reinserting facts on small inputs.
+_MIN_FACTS_FOR_PROJECTION = 50_000
+
+
+def _error_facts(model: List[Any], rules: pathlib.Path) -> List[Any]:
+    """Skip pkg_fact/2 terms that cannot match the secondary program, in model order."""
+    if (
+        len(model) < _MIN_FACTS_FOR_PROJECTION
+        or clingo_flavor() is not ClingoFlavor.LEGACY
+        or getattr(clingo(), "__version__", None) != "5.5.0"
+    ):
+        return model
+
+    # Only handle simple rules with explicit #show and fixed nested functors. Fall back
+    # to the entire model on e.g. a variable payload, aggregate or new statement type.
+    ast = clingo().ast.ASTType
+    statements: List[Any] = []
+    clingo().parse_files([str(rules)], statements.append)
+    needed = set()
+    shown = False
+    for stmt in statements:
+        if stmt.type in (ast.Program, ast.Defined):
+            continue
+        if stmt.type == ast.ShowSignature:
+            if not stmt.name or stmt.name == "pkg_fact":
+                return model
+            shown = True
+            continue
+        if stmt.type != ast.Rule:
+            return model
+        for literal in [stmt.head, *stmt.body]:
+            if literal.type != ast.Literal:
+                return model
+            atom = literal.atom
+            if atom.type == ast.Comparison:
+                continue
+            if atom.type != ast.SymbolicAtom:
+                return model
+            if atom.term.type != ast.Function or atom.term.external:
+                return model
+            if atom.term.name != "pkg_fact":
+                continue
+            args = atom.term.arguments
+            if len(args) != 2 or args[1].type != ast.Function or args[1].external:
+                return model
+            needed.add(args[1].name)
+    if not shown or not needed:
+        return model
+    result = []
+    for atom in model:
+        if atom.name == "pkg_fact":
+            args = atom.arguments
+            if len(args) == 2 and args[1].name not in needed:
+                continue
+        result.append(atom)
+    return result
+
+
 class ErrorHandler:
     def __init__(
         self,
@@ -642,7 +708,7 @@ class ErrorHandler:
             self.full_model = model.symbols(shown=True, terms=True)
 
         with error_causation.backend() as backend:
-            for atom in self.model:
+            for atom in _error_facts(self.model, errors_lp):
                 atom_id = backend.add_atom(atom)
                 backend.add_rule([atom_id], [], choice=False)
 

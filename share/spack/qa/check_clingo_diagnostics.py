@@ -4,8 +4,9 @@
 
 """Offline: nice -n 15 python3 -IB share/spack/qa/check_clingo_diagnostics.py [--builtin]
 
-Run the mock matrix by default. --builtin instead captures just the shared HDF5 conflict.
-Both modes use the cached clingo 5.5.0 extension and an empty, private store.
+Run the mock matrix by default, forcing the projection even on small inputs. --builtin
+instead captures just the shared HDF5 conflict with the production size gate. Both modes
+use the cached Linux clingo 5.5.0 extension and an empty, private store.
 """
 
 import argparse
@@ -37,51 +38,38 @@ MOCKS = (
 BUILTIN = (("hdf5~mpi", "netcdf-c+mpi"), "'hdf5' requires conflicting variant values")
 
 
-def projected(model, rules):
-    """Only project simple rules with explicit #show and fixed pkg_fact functors."""
+def check_guards(rules):
     import clingo
 
-    ast = clingo.ast.ASTType
-    statements = []
-    clingo.parse_files([str(rules)], statements.append)
-    needed = set()
-    shown = False
-    for stmt in statements:
-        if stmt.type in (ast.Program, ast.Defined):
-            continue
-        if stmt.type == ast.ShowSignature:
-            if not stmt.name or stmt.name == "pkg_fact":
-                return model
-            shown = True
-            continue
-        if stmt.type != ast.Rule:
-            return model
-        for literal in [stmt.head, *stmt.body]:
-            if literal.type != ast.Literal:
-                return model
-            atom = literal.atom
-            if atom.type == ast.Comparison:
-                continue
-            if atom.type != ast.SymbolicAtom:
-                return model
-            if atom.term.type != ast.Function or atom.term.external:
-                return model
-            if atom.term.name != "pkg_fact":
-                continue
-            args = atom.term.arguments
-            if len(args) != 2 or args[1].type != ast.Function or args[1].external:
-                return model
-            needed.add(args[1].name)
-    if not shown or not needed:
-        return model
-    result = []
-    for atom in model:
-        if atom.name == "pkg_fact":
-            args = atom.arguments
-            if len(args) == 2 and args[1].name not in needed:
-                continue
-        result.append(atom)
-    return result
+    import spack.solver.asp as asp
+
+    model = [
+        clingo.parse_term(s)
+        for s in (
+            "pkg_fact(p,new_rule(1))",
+            "pkg_fact(p,unused(1))",
+            "condition_reason(1,r)",
+            "pkg_fact(p,disabled(1))",
+        )
+    ]
+    require(asp._error_facts(model, rules) is model, "small models should skip analysis")
+    with patch.object(asp, "_MIN_FACTS_FOR_PROJECTION", 0):
+        rule = "error(P,X) :- pkg_fact(P,new_rule(X)), not pkg_fact(P,disabled(X)).\n"
+        simple = rule + "#show error/2.\n"
+        rules.write_text(simple)
+        require(asp._error_facts(model, rules) == [model[0], *model[2:]], "wrong projection")
+        rules.write_text(simple + "error(P,X) :- pkg_fact(P,unused(X)).")
+        require(asp._error_facts(model, rules) == model, "stale projection after rule change")
+        for program in (
+            rule,
+            simple + "#show pkg_fact/2.",
+            simple + "error(P,X) :- pkg_fact(P,X).",
+            simple + "error(P,X) :- pkg_fact(P,(hidden(X);new_rule(X))).",
+            simple + "found :- 1 { pkg_fact(P,X) }.",
+        ):
+            rules.write_text(program)
+            require(asp._error_facts(model, rules) is model, f"unsafe projection: {program}")
+    print("PASS: small input, positive/negative functors, changed and unsupported rules")
 
 
 def capture(roots):
@@ -115,19 +103,25 @@ def replay(args, project):
     import spack.solver.asp as asp
 
     messages = []
+    sizes = []
+    production = asp._error_facts
+
+    def facts(model, rules):
+        selected = production(model, rules) if project else model
+        sizes.append(len(selected))
+        return selected
 
     class RecordingHandler(asp.ErrorHandler):
         def error_messages(self, error_args):
             messages.append(super().error_messages(error_args))
-            if project and self.full_model is None:
-                rules = Path(asp.__file__).with_name("error_messages.lp")
-                self.model = projected(self.model, rules)
             return messages[-1]
 
     handler = RecordingHandler(*args)
     out, err = io.StringIO(), io.StringIO()
     gc.collect()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    with patch.object(asp, "_error_facts", facts), contextlib.redirect_stdout(
+        out
+    ), contextlib.redirect_stderr(err):
         start = time.process_time()
         try:
             handler.raise_if_errors()
@@ -136,9 +130,9 @@ def replay(args, project):
             require(exc.printed, "missing printed flag")
         else:
             raise RuntimeError("expected a diagnostic exception")
-        size, model = len(handler.model), handler.full_model
-        del handler
         cpu = time.process_time() - start
+    (size,) = sizes
+    model = handler.full_model
     require(len(messages) == 2 and all(messages) and model, "missing final report")
     result = {
         "ordered model": model,
@@ -171,7 +165,8 @@ def compare(roots, expected):
             if pair:
                 samples[project].append(elapsed)
     counts = collections.Counter(atom.name for atom in reference["ordered model"])
-    require(counts["condition_reason"] and counts["error"], "incomplete secondary model")
+    for name in ("error", "condition_reason", "condition_cause"):
+        require(counts[name], f"missing {name} in secondary model")
     print(f"  PASS {size} -> {kept}; shown: {dict(counts)}")
     savings = []
     for full, subset in zip(*samples):
@@ -179,7 +174,6 @@ def compare(roots, expected):
         print(f"  CPU s {full:.6f} / {subset:.6f} ({savings[-1]:+.1%} saved)")
     full, subset = map(statistics.median, samples)
     print(f"  medians {full:.6f} / {subset:.6f}; paired {statistics.median(savings):+.1%} saved")
-    return counts["condition_cause"]
 
 
 def run(base, builtin):
@@ -208,6 +202,7 @@ def run(base, builtin):
     import spack.paths
     import spack.platforms
     import spack.repo
+    import spack.solver.asp as asp
     import spack.solver.compat as compat
     import spack.store
 
@@ -245,13 +240,16 @@ def run(base, builtin):
         require(compilers, "no preconfigured compiler")
         print("clingo", clingo.__version__, compat.clingo_flavor().name, flush=True)
         if builtin:
-            causes = compare(*BUILTIN)
+            compare(*BUILTIN)
         else:
-            causes = sum(compare(*case) for case in MOCKS)
-            policy = [{"spec": "%clang", "message": "must be compiled with clang"}]
-            with cfg.override("packages:libelf:require", policy):
-                causes += compare(("mpileaks ^libelf%gcc",), policy[0]["message"])
-        require(causes, "no condition_cause atoms exercised")
+            check_guards(base / "test.lp")
+            # Exercise the production projection even on tiny models, not a no-op comparison.
+            with patch.object(asp, "_MIN_FACTS_FOR_PROJECTION", 0):
+                for case in MOCKS:
+                    compare(*case)
+                policy = [{"spec": "%clang", "message": "must be compiled with clang"}]
+                with cfg.override("packages:libelf:require", policy):
+                    compare(("mpileaks ^libelf%gcc",), policy[0]["message"])
 
 
 if __name__ == "__main__":
