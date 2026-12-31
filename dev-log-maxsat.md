@@ -1113,3 +1113,58 @@ cycle witnesses changed numbering. Stopped without running the optional
 continuation. The original solve's 9.366 s remaining on entry to its
 last epoch depended on earlier work, not a usable cache key. No solver
 or cache change. Investigate discovery of simultaneous current demands.
+
+## P3.57 - Batch active Boolean repairs
+
+2026-12-31. On `8de4d6e71568`, discovering the conflicts of Trilinos
+`~tpetra` one at a time repeatedly rebuilt its domain. After the first
+conflicting predicate invalidates the domain, offer the other currently
+active, plain Boolean alternatives under the **same** guard. Do not
+select them, infer them from another candidate or batch partial rounds
+or compiler conflicts. Try changing the guard itself first. See the
+[restart design](lib/spack/docs/solver/maxsat-design-considerations.rst).
+
+Production `maxsat-factory`, fresh processes, `baseline.measure` API
+seconds including compiler discovery, not startup or reporting. Private
+offline store, warm recipe indexes, Python 3.12.3, hash seed 0,
+clingo 5.5.0 LEGACY, builtin `9bf2c8fb3753`, same release worker,
+unified, minimal duplicates, reuse and answer cache off except for the
+frozen inventory. Search cap 120 s, serialized on the P3.42 lock.
+The observer recorded epoch lengths, request byte counts and SHA-256,
+ordered choices, costs and SAT calls. Not a comparison to timed clingo.
+
+| Fresh HPC100 | Base | Batched |
+| --- | ---: | ---: |
+| API wall s, base first | 20.918 | 18.700 |
+| API wall s, batched first | 20.473 | 19.856 |
+| Python CPU s, same orders | 12.978, 13.024 | 11.653, 12.588 |
+| Frames / restarts | 53 / 13 | 48 / 12 |
+| SAT calls / metadata expansions | 3,799 / 4,066 | 3,376 / 3,542 |
+| Request bytes | 11,920,883 | 10,617,983 |
+
+Median API wall fell 20.695 to 19.278 s (6.8%) in these two shared-host
+pairs. Both repetitions of each arm matched every observed frame field.
+Across arms only the first 12 frames matched at the same indices.
+**All 1,204 final ordered choices**, axis ordering and costs matched.
+Do not replay old replies after changing demand discovery.
+
+* All four fresh results and the 101-root JupyterLab control (also 53
+  to 48 frames) matched both respective P3.40 stock references: ordered
+  roots, 395 nodes, 3,102 typed edges, 1,876 variants. Frozen HPC100
+  went from 49 to 47 frames and 14 to 13 restarts, matching both stock
+  graphs (403 nodes, 3,160 edges, 1,935 variants, 64 of 81 hashes
+  reused). Final native costs and ordered selections matched the earlier
+  native controls. No clingo retries.
+* `trilinos~tpetra` went from 29 to 24 frames (7 to 5 restarts),
+  `netcdf-c~shared` from 21 to 16 (4 to 2). Both matched fresh stock
+  graphs including all 311 and 208 variant values respectively. M4
+  preserved all five frames and the archived nine-node stock graph.
+  The serial HDF5 conflict at 100 roots still took no worker calls
+  and passed both archived stock cause checks.
+* The one-rebuild regression failed on base. A policy control caught
+  speculative sibling changes in the first implementation: preferring
+  `~shared` must first offer `+shared` without disabling any plugins.
+  After separating trigger and predicate discovery, 11 builtin tests
+  passed in 35.959 s and four mock controls in 0.685 s. Ruff, scoped
+  formatting, mypy 1.20.2, Python 3.8 grammar, compilation and whitespace
+  passed. Pylance timed out.

@@ -223,8 +223,6 @@ def active_conflicts(pkg, spec, compiled, recipes=None):
                 elif not spec.satisfies(local(predicate)):
                     break
             else:
-                if recipes:
-                    recipes.alternatives(pkg, when, constraint)
                 reason = f"{label(spec)} conflicts({constraint}) when {str(when) or 'always'}"
                 yield compiler, message or reason, when, constraint
 
@@ -853,11 +851,10 @@ class RecipeDomains:
             self.rules_cache.pop(key, None)
             raise DomainChanged(key)
 
-    def alternatives(self, pkg, *predicates):
-        for predicate in predicates:
-            for name, value in predicate.variants.items():
-                if len(value.values) == 1 and isinstance(value.values[0], bool):
-                    self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
+    def alternatives(self, pkg, predicate):
+        for name, value in predicate.variants.items():
+            if len(value.values) == 1 and isinstance(value.values[0], bool):
+                self.request(pkg, Spec(("~" if value.values[0] else "+") + name))
 
     @staticmethod
     def local_conflicts(pkg, spec, peer=None):
@@ -2090,6 +2087,20 @@ class Metadata:
                 if not candidate.concrete and candidate.satisfies(when):
                     self.rejected[key, i] = f"{label(candidate)} deprecated when {when}"
 
+    def _collect_conflict_repairs(self, pkg, spec, when):
+        """Collect independent Boolean conflicts under the same active guard."""
+        for other, _ in pkg.conflicts[when]:
+            if len(other.variants) != 1:
+                continue
+            (value,) = other.variants.values()
+            if (
+                value.type == spack.variant.VariantType.BOOL
+                and self._plain_variant(pkg, value)
+                and other == Spec(str(value))
+                and spec.satisfies(other)
+            ):
+                self.recipes.alternatives(pkg, other)
+
     def active_rules(self, key, index):
         if key == "root":
             rules = [Rule(s, dt.NONE, f"root {i}: {s}") for i, s in enumerate(self.roots)]
@@ -2184,8 +2195,18 @@ class Metadata:
         for compiler, reason, when, constraint in active_conflicts(
             pkg, spec, compiled, self.recipes
         ):
+            if self.recipes:
+                # Changing the guard itself can avoid every conflict in the group.
+                self.recipes.alternatives(pkg, when)
+                try:
+                    self.recipes.alternatives(pkg, constraint)
+                except DomainChanged:
+                    # The domain is already invalidated. Learn the other repairs
+                    # before rebuilding it, without selecting any of them.
+                    if compiler is None and not self.partial and len(pkg.conflicts[when]) > 1:
+                        self._collect_conflict_repairs(pkg, spec, when)
+                    raise
             if compiler is None:
-                # active_conflicts has already requested any Boolean escapes.
                 # Only this node-local predicate, not a compiler exclusion, generalizes.
                 if self.recipes:
                     for i, candidate in enumerate(self.domains[key]):

@@ -3854,6 +3854,42 @@ class BuiltinRecipes(unittest.TestCase):
         node = Spec(trial["nodes"][trial["roots"][0]]["spec"])
         self.assertTrue(node.satisfies("~shared~blosc~szip~zstd"))
 
+    def test_one_rebuild_repairs_simultaneous_boolean_conflicts(self):
+        metadata = live.Metadata(["trilinos~tpetra"], None, None)
+        key = metadata.domain(metadata.roots[0])
+        index, selected = next(
+            (i, spec)
+            for i, spec in enumerate(metadata.domains[key])
+            if spec.satisfies("@17:~tpetra+amesos2+ifpack2+muelu~shylu")
+        )
+        with self.assertRaises(live.DomainChanged):
+            metadata.expand(key, index)
+
+        rebuilt = metadata.recipes.domain(metadata.packages[key])
+        same_release = [s for s in rebuilt if s.version == selected.version]
+        self.assertTrue(any(s.satisfies("~tpetra~amesos2~ifpack2~muelu") for s in same_release))
+        self.assertTrue(any(s.satisfies("+tpetra+amesos2+ifpack2+muelu") for s in same_release))
+        # +shylu is also forbidden by ~tpetra, but was not active on this candidate.
+        self.assertFalse(any(s.satisfies("+shylu") for s in same_release))
+
+    def test_conflict_guard_can_change_before_repairing_siblings(self):
+        with spack.config.CONFIG.override("packages:netcdf-c:variants", "~shared"):
+            cache = live.RecipeCache()
+            cache.read_package_rules()
+            metadata = live.Metadata(["netcdf-c"], None, None, cache)
+            key = metadata.domain(metadata.roots[0])
+            index = next(
+                i
+                for i, s in enumerate(metadata.domains[key])
+                if s.satisfies("@4.9:~shared+szip+blosc+zstd")
+            )
+            with self.assertRaises(live.DomainChanged):
+                metadata.expand(key, index)
+            # Changing the shared-library guard can resolve all three conflicts.
+            rebuilt = metadata.recipes.domain(metadata.packages[key])
+            self.assertTrue(any(s.satisfies("@4.9:+shared") for s in rebuilt))
+            self.assertTrue(all(s.satisfies("+szip+blosc+zstd") for s in rebuilt))
+
     def test_mixed_roots_and_unresolved_provenance(self):
         for root in ("netcdf-c@main", "h5bench@develop"):
             with self.subTest(root=root):

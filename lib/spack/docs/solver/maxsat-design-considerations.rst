@@ -83,6 +83,19 @@ P3.47, four of the 13 HPC100 restarts followed no worker call in that
 epoch. Earlier proposals still informed later expansion; treating all
 32 calls before the final epoch as removable would be incorrect.
 
+One rejected candidate can expose several repairs. First try changing
+the recipe's ``when`` guard: one change can avoid the entire group.
+If a conflicting predicate instead invalidates the domain, collect
+other **currently true** Boolean conflicts under that same guard before
+rebuilding. For example, Trilinos ``~tpetra`` conflicts with enabled
+``amesos2``, ``ifpack2`` and ``muelu``. Only expose the opposite values
+as choices; do not turn them into requirements or change the defaults.
+Skip this batching for compiler conflicts and partial solves. A sibling
+must be a single Boolean with an unconditional definition, not a version
+range, dependency predicate or compound constraint. Changing discovery
+order can change intermediate prices and choices, so compare the final
+graph, costs and reuse rather than assuming identical worker traffic.
+
 For a virtual proxy, share the matching candidate IDs for each request
 only within that ``Metadata`` object. The proxy lists candidates from
 its providers in order. Widening even one provider can shift the IDs,

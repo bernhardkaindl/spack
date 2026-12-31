@@ -106,6 +106,13 @@ fewer restarts and only one showed a shorter end-to-end wait. The
 standalone `hdf5~mpi openpmd-api` comparison **failed** on both revisions;
 matching the earlier native result does not resolve the stock mismatch.
 
+[Collecting simultaneous local repairs](dev-log-maxsat.md#p357---batch-active-boolean-repairs)
+cut fresh HPC100 from 53 to 48 worker requests and from 13 to 12 domain
+restarts. The frozen-reuse case went from 49 to 47 requests and 14 to
+13 restarts. Both still matched both archived stock graphs, including
+all 64 reused hashes in the frozen case. This changes intermediate
+search, not just CPU per request. It is not a repeat-answer cache.
+
 ### Additional controls
 
 [P3.40 samples](dev-log-maxsat.md#p340---large-factory-replay), `b33a33da41f5`:
