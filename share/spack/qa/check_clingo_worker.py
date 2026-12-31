@@ -5,6 +5,7 @@
 """Linux QA only: bin/spack -m python share/spack/qa/check_clingo_worker.py -v.
 
 Use private configuration, cache and store, bootstrap disabled and cached legacy 5.5.0.
+WorkerSession(builtin=True) requires a local builtin checkout instead of mock packages.
 """
 
 import contextlib
@@ -34,10 +35,30 @@ MAX_PACKET = 128 * 1024
 MAX_AS = 2 * 1024**3
 
 
+class PacketTooLarge(ValueError):
+    """The complete packet was refused before sending any bytes."""
+
+
+def encode(message):
+    return json.dumps(message, allow_nan=False, separators=(",", ":")).encode()
+
+
 def send(channel, message):
-    data = json.dumps(message, allow_nan=False, separators=(",", ":")).encode()
-    if len(data) > MAX_PACKET or channel.send(data) != len(data):
-        raise ValueError("oversized or incomplete worker packet")
+    data = encode(message)
+    if len(data) > MAX_PACKET:
+        raise PacketTooLarge(f"worker packet needs {len(data)} bytes, limit {MAX_PACKET}")
+    if channel.send(data) != len(data):
+        raise ValueError("incomplete worker packet")
+
+
+def size_refusal(row, error):
+    """Report byte counts, not a truncated model, graph or diagnosis."""
+    outcome = row["outcome"]
+    sizes = [f"model={len(encode(row['model']))}", f"outcome={len(encode(outcome))}"]
+    for key in ("by_input", "nodes", "ordered_edges", "diagnostic", "stdout", "stderr"):
+        if key in outcome:
+            sizes.append(f"{key}={len(encode(outcome[key]))}")
+    return {"reason": f"{error} ({', '.join(sizes)})", "diagnose": False}
 
 
 def receive(channel):
@@ -87,7 +108,7 @@ def stall_after_staging(watch):
     return patch.object(cls, "_on_proven", stall)
 
 
-def serve(channel, mode):
+def serve(channel, mode, *, builtin=False):
     channel.set_inheritable(False)
     channel.settimeout(MAX_REQUEST_S)
 
@@ -96,8 +117,15 @@ def serve(channel, mode):
 
     with contextlib.ExitStack() as stack:
         ctx = guarded["oracle"]["stock_settings"](stack)
-        if ctx.config.get("bootstrap:enable") or set(ctx.config.get("repos")) != {"builtin_mock"}:
-            raise RuntimeError("requires mock packages and disabled bootstrap")
+        repo = "builtin" if builtin else "builtin_mock"
+        repos = ctx.config.get("repos")
+        if ctx.config.get("bootstrap:enable") or set(repos) != {repo}:
+            raise RuntimeError(f"requires only {repo} packages and disabled bootstrap")
+        if builtin:
+            path = repos[repo]
+            if not isinstance(path, str) or not (pathlib.Path(path) / "repo.yaml").is_file():
+                raise RuntimeError("requires a local builtin checkout")
+            stack.enter_context(ctx.config.override("packages:mpi:require", "mpi-serial"))
         policy = [{"one_of": ["+mpi", "~mpi"]}]
         stack.enter_context(ctx.config.override("packages:fftw:require", policy))
         if mode == "stall":
@@ -127,8 +155,15 @@ def serve(channel, mode):
                 work_s=time.monotonic() - start,
                 peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             )
-            send(channel, reply)
-            signal.alarm(0)
+            try:
+                send(channel, reply)
+            except PacketTooLarge as exc:
+                if "row" not in reply:
+                    raise
+                send(channel, {"step": step, "declined": size_refusal(reply["row"], exc)})
+                return
+            finally:
+                signal.alarm(0)
             if session is None or "declined" in reply:
                 return
 
@@ -143,10 +178,11 @@ def remaining(deadline, phase):
 class WorkerSession(contextlib.AbstractContextManager):
     """Serial requests. Keep a process only across fully accepted guarded shots."""
 
-    def __init__(self, mode="guarded"):
+    def __init__(self, mode="guarded", *, builtin=False):
         if mode not in ("guarded", "stock", "stall"):
             raise ValueError(f"unknown worker mode: {mode}")
         self.mode = mode
+        self.builtin = builtin
         self.process = None
         self.channel = None
         self.requests = 0
@@ -167,10 +203,10 @@ class WorkerSession(contextlib.AbstractContextManager):
                 "--",
                 sys.executable,
                 spack.paths.spack_script,
-                "-m",
+                *([] if self.builtin else ["-m"]),
                 "python",
                 str(SCRIPT),
-                "--worker",
+                "--builtin-worker" if self.builtin else "--worker",
                 mode,
                 str(child.fileno()),
             ]
@@ -230,7 +266,7 @@ class WorkerSession(contextlib.AbstractContextManager):
             if reply["row"]["call"] != self.step or reply["row"]["route"] != route:
                 raise ValueError("unexpected native call or route")
         elif mode == "stock":
-            raise ValueError("stock worker refused to diagnose")
+            raise ValueError(f"stock worker refused to diagnose: {reply['declined']['reason']}")
         self.step += 1
         if mode == "stock" or "declined" in reply or self.requests == MAX_SHOTS:
             self.channel.close()
@@ -330,6 +366,29 @@ class TestWorker(unittest.TestCase):
                 stream.shot(SAT)
             self.assert_reaped(stream, child)
 
+    def test_oversized_reply_stops_at_size_refusal(self):
+        # JSON escaping alone pushes this field over the wire budget.
+        outcome = {"status": "sat", "by_input": ["\n" * (MAX_PACKET // 2)]}
+        row = {"outcome": outcome, "model": ["private"]}
+        client, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with client, worker, patch.object(
+            guarded["GuardedSession"], "shot", return_value=row
+        ) as shot:
+            send(client, SAT)
+            send(client, EDIT)
+            client.shutdown(socket.SHUT_WR)
+            serve(worker, "guarded")
+            worker.shutdown(socket.SHUT_WR)
+            reply = receive(client)
+            with self.assertRaises(EOFError):
+                receive(client)
+        shot.assert_called_once_with(SAT)
+        self.assertEqual(set(reply), {"step", "declined"})
+        failure = reply["declined"]
+        self.assertFalse(failure["diagnose"])
+        self.assertNotIn("private", failure["reason"])
+        self.assertIn(f"by_input={MAX_PACKET + 4}", failure["reason"])
+
     def test_stopped_fallback_shares_request_deadline(self):
         with WorkerSession() as stream:
             stream.shot(SAT)
@@ -405,8 +464,8 @@ class TestWorker(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--worker"]:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--worker", "--builtin-worker"):
         with socket.socket(fileno=int(sys.argv[3])) as channel:
-            serve(channel, sys.argv[2])
+            serve(channel, sys.argv[2], builtin=sys.argv[1] == "--builtin-worker")
     else:
         unittest.main()
