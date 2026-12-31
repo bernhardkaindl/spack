@@ -54,6 +54,16 @@ control. Reusing old lower bounds without proof is unsafe. Revalidating
 unit-cost cores reduced build-count SAT calls from 13,598 to 608 in the
 P3.2 HPC experiment. That is a call count, not a wall-time ratio.
 
+When pricing a new package domain, Python resolves the recipe's
+``pkg.fullname`` once, not for every candidate. Duplicate build slots
+can share this recipe key for version costs, variant changes and guards.
+They still have distinct worker keys and prices. Recompute the key on
+each declaration, including after a restart; do not carry candidate IDs
+or decisions across domains. In two fresh HPC100 factory pairs (P3.44),
+median Python CPU for snapshot assembly fell from 1.025 to 0.549 seconds
+with byte-identical worker requests. These assembly times exclude recipe
+expansion, worker calls, cycle and unification cuts, and compiler tie checks.
+
 P3.5 improved policy fidelity but the 100-root serial HDF5 median rose
 from 16.45 to 21.26 seconds without local reuse. This comparison does
 not isolate pricing from other changes. Optimize the representation,

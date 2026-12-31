@@ -3517,6 +3517,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             objectives[-1][child, entry["id"]] = penalty
                 else:
                     pkg = metadata.packages[child]
+                    recipe_key = pkg.fullname
                     if price_targets and child not in metadata.externals:
                         for i, candidate in enumerate(metadata.domains[child]):
                             weight = metadata.recipes.target_rank[candidate.architecture.target]
@@ -3525,7 +3526,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                 costs_by_target = runtime_costs if runtime else target_costs
                                 costs_by_target[child, i] = weight
                     compiler = metadata.slots.get(child, child) in ("builtin.gcc", CLANG)
-                    if metadata.recipes and (compiler or pkg.fullname in metadata.recipes.costs):
+                    if metadata.recipes and (compiler or recipe_key in metadata.recipes.costs):
                         inputs = inputs_by_key.get(child, {})
                         if inputs:
                             root_key, dep_key = f"@root:{child}", f"@dep:{child}"
@@ -3541,7 +3542,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             )
                             costs = ()
                         else:
-                            costs = metadata.recipes.costs[pkg.fullname]
+                            costs = metadata.recipes.costs[recipe_key]
                         if has_externals and not compiler:
                             externals = sorted(
                                 (s.dag_hash(), i)
@@ -3559,7 +3560,7 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                             penalties = objectives if fresh else installed
                             if fresh:
                                 rank = costs[i][0]
-                                changes = metadata.recipes.changed_variants[pkg.fullname, i]
+                                changes = metadata.recipes.changed_variants[recipe_key, i]
                             else:
                                 rank, changes = metadata.recipes.candidate_cost(
                                     pkg, candidate, versions=versions
@@ -3577,10 +3578,10 @@ def exchange_snapshots(metadata, *, engine, encoding, worker, explain):
                                     variant_groups.setdefault(group, []).append(i)
                             if not fresh:
                                 continue
-                            n = sum(metadata.recipes.guards[pkg.fullname, i].values())
+                            n = sum(metadata.recipes.guards[recipe_key, i].values())
                             # Preserve default dependency guards on ties, including
                             # in partial rounds where the choice can be reused later.
-                            for guard in metadata.recipes.optional_guards.get(pkg.fullname, ()):
+                            for guard in metadata.recipes.optional_guards.get(recipe_key, ()):
                                 n += not candidate.satisfies(guard)
                             if n:
                                 guard_ties[child, i] = n
