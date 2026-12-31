@@ -20,6 +20,7 @@ import spack.concretize
 import spack.error
 import spack.main
 import spack.solver.asp
+import spack.solver.compat
 import spack.spec
 from spack.config import Configuration
 
@@ -69,6 +70,38 @@ def test_error_messages(
 
     for em in error_messages:
         assert em in str(e.value), str(e.value)
+
+
+def test_shared_cause_index():
+    """Keep parent order and distinct condition sets, but visit shared causes afresh."""
+
+    class Model(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    rows = (
+        'condition_cause(1,"hash",3,0)',
+        'condition_reason(1,"target")',
+        'condition_cause(1,"hash",2,1)',
+        'condition_reason(2,"second")',
+        'condition_reason(3,"first")',
+        'condition_cause(3,0,1,"hash")',
+    )
+    model = Model(map(spack.solver.compat.parse_term, rows))
+    handler = spack.solver.asp.ErrorHandler([], [], [])
+    handler.full_model = model
+    expected = [
+        "        required because target ",
+        "          required because first ",
+        "          required because second ",
+    ]
+    assert handler.get_cause_tree(("1", "hash")) == expected
+    assert handler.get_cause_tree(("1", "0")) == expected[:1]
+    assert handler.get_cause_tree(("1", "hash")) == expected
+    assert model.scans == 1
 
 
 @pytest.mark.parametrize(

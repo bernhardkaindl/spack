@@ -498,8 +498,10 @@ class ErrorHandler:
     ):
         self.model = model
         self.input_specs = input_specs
-        self.full_model = None
+        self.full_model: Optional[Sequence[Any]] = None
         self.refused_deprecations = refused_deprecations
+        self._condition_reasons: Dict[str, str] = {}
+        self._parents: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
 
     def multiple_values_error(self, attribute, pkg):
         return f'Cannot select a single "{attribute}" for package "{pkg}"'
@@ -519,12 +521,7 @@ class ErrorHandler:
         return f"{text}; {entry.msg}" if entry.msg else text
 
     def _get_cause_tree(
-        self,
-        cause: Tuple[str, str],
-        conditions: Dict[str, str],
-        condition_causes: List[Tuple[Tuple[str, str], Tuple[str, str]]],
-        seen: Set,
-        indent: str = "        ",
+        self, cause: Tuple[str, str], seen: Set, indent: str = "        "
     ) -> List[str]:
         """
         Implementation of recursion for self.get_cause_tree. Much of this operates on tuples
@@ -532,15 +529,13 @@ class ErrorHandler:
         the former held in the condition set represented by the latter.
         """
         seen.add(cause)
-        parents = [c for e, c in condition_causes if e == cause and c not in seen]
-        local = f"required because {conditions[cause[0]]} "
+        parents = [c for c in self._parents.get(cause, ()) if c not in seen]
+        local = f"required because {self._condition_reasons[cause[0]]} "
 
         return [indent + local] + [
             c
             for parent in parents
-            for c in self._get_cause_tree(
-                parent, conditions, condition_causes, seen, indent=indent + "  "
-            )
+            for c in self._get_cause_tree(parent, seen, indent=indent + "  ")
         ]
 
     def get_cause_tree(self, cause: Tuple[str, str]) -> List[str]:
@@ -553,12 +548,19 @@ class ErrorHandler:
         Returns:
             A list of strings describing the causes, formatted to display tree structure.
         """
-        conditions: Dict[str, str] = dict(extract_args(self.full_model, "condition_reason"))
-        condition_causes: List[Tuple[Tuple[str, str], Tuple[str, str]]] = [
-            ((Effect, EID), (Cause, CID))
-            for Effect, EID, Cause, CID in extract_args(self.full_model, "condition_cause")
-        ]
-        return self._get_cause_tree(cause, conditions, condition_causes, set())
+        # These two predicates contain only scalar IDs and text. Decode them once in
+        # model order, but start a fresh traversal for every explanation.
+        if not self._condition_reasons:
+            assert self.full_model is not None
+            for sym in self.full_model:
+                name = symbol_name(sym)
+                if name == "condition_reason":
+                    condition, reason = map(symbol_string, sym.arguments)
+                    self._condition_reasons[condition] = reason
+                elif name == "condition_cause":
+                    effect, eid, parent, pid = map(symbol_string, sym.arguments)
+                    self._parents.setdefault((effect, eid), []).append((parent, pid))
+        return self._get_cause_tree(cause, set())
 
     def handle_error(self, msg, *args):
         """Handle an error state derived by the solver."""
