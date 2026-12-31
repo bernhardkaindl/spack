@@ -3047,6 +3047,49 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertNotEqual(binary["builtin.libsigsegv"], mixed["builtin.libsigsegv"])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_same_version_compiler_variants(self):
+        externals = live.host_toolchain(spack.context.default())
+        for family, required, toggle in (
+            ("builtin.gcc", "languages=c,c++ +bootstrap", "lto"),
+            (live.CLANG, "+clang", "flang"),
+        ):
+            with self.subTest(family=family):
+                hosts = externals.get(family)
+                if not hosts:
+                    self.skipTest(f"requires a configured {family} compiler")
+                host = max(hosts, key=lambda s: s.version)
+                if host.satisfies("gcc@:8"):
+                    self.skipTest("GCC lto requires GCC 9 or newer")
+                # State the provider and variant guards even under architecture_only.
+                candidates = [
+                    {
+                        "spec": f"{host.name}@{host.version} {required} {sign}{toggle}",
+                        "prefix": host.external_path,
+                        "extra_attributes": host.extra_attributes,
+                    }
+                    for sign in ("+", "~")
+                ]
+                for mode in ("default_variants", "architecture_only"):
+                    for entries in (candidates, candidates[::-1]):
+                        with self.subTest(
+                            mode=mode, first=entries[0]["spec"]
+                        ), spack.config.CONFIG.override("concretizer:externals:completion", mode):
+                            settings = {"gcc:externals::": [], "llvm:externals::": []}
+                            settings[f"{host.name}:externals::"] = entries
+                            root, stats = self.check_native_preferences(
+                                f"gmake~guile %{host.name}", settings
+                            )
+                            compiler = root["c"]
+                            self.assertTrue(stats["ipc_bytes"])
+                            self.assertTrue(compiler.external)
+                            self.assertTrue(
+                                compiler.satisfies(f"{host.name}@={host.version} ~{toggle}")
+                            )
+                            self.assertEqual(
+                                "build_system" in compiler.variants, mode == "default_variants"
+                            )
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_fortran_compiler_capability(self):
         cache = live.RecipeCache()
         cache.externals.update(live.host_toolchain(cache.context))
