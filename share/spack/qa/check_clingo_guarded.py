@@ -116,7 +116,7 @@ class GuardedOptimum(SuccessfulOptimum):
             self.watch("request", self.request_end)
 
 
-def request(solver, roots, previous_call=-1):
+def request(solver, roots, previous_call=-1, *, allow_diagnostic=False):
     """Use the real factory recorder and also preserve the full model and flag metadata."""
     if not 1 <= len(roots) <= 4:
         raise Declined("expected one to four roots")
@@ -139,11 +139,17 @@ def request(solver, roots, previous_call=-1):
         asp.ErrorHandler, "raise_if_errors", observe
     ):
         (row,) = qa["factory_request"](solver, roots, previous_call)
-    if len(models) != 1 or len(results) != 1:
-        raise Declined("expected exactly one successful uncached reconstruction")
+    if len(models) != 1:
+        raise Declined("expected exactly one uncached model")
     row["model"] = sorted(map(str, models[0]))
-    result = results[0]
     outcome = row["outcome"]
+    if allow_diagnostic and row["route"] == "fresh" and outcome["status"] == "unsat":
+        if results:
+            raise Declined("unexpected reconstruction of a diagnostic")
+        return row
+    if len(results) != 1:
+        raise Declined("expected exactly one successful uncached reconstruction")
+    result = results[0]
     outcome["warnings"] = result.warnings
     outcome["by_input"] = [
         (str(root), result.specs_by_input[root].to_dict()) for root in result.abstract_specs
@@ -151,11 +157,15 @@ def request(solver, roots, previous_call=-1):
     nodes = result.answers[0][2]
     for key, spec in nodes.items():
         outcome["nodes"][f"{key.pkg}/{key.id}"]["flags"] = spec.compiler_flags.to_dict()
+    traversal = list(spack.traverse.traverse_nodes(result.specs))
+    outcome["ordered_edges"] = [
+        (node.dag_hash(), edge.spec.dag_hash(), int(edge.depflag), edge.virtuals)
+        for node in traversal
+        for edge in node.edges_to_dependencies()
+    ]
     represented = {id(s) for s in nodes.values()}
     outcome["extra_flags"] = [
-        (s.dag_hash(), s.compiler_flags.to_dict())
-        for s in spack.traverse.traverse_nodes(result.specs)
-        if id(s) not in represented
+        (s.dag_hash(), s.compiler_flags.to_dict()) for s in traversal if id(s) not in represented
     ]
     return row
 
@@ -234,7 +244,11 @@ class GuardedSession:
             finally:
                 # Break the driver -> proof -> driver cycle, including on cancellation.
                 driver.control = None
-        if pending is None or proof.control is not pending[0].control:
+        if (
+            pending is None
+            or proof.control is not pending[0].control
+            or type(proof.control) is not compat.clingo().Control
+        ):
             raise Declined("unexpected guarded control")
         ((cost, symbols),) = proof.optima
         if list(cost) != row["outcome"]["cost"] or sorted(map(str, symbols)) != row["model"]:

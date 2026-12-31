@@ -109,6 +109,29 @@ supervisor killed a callback after it had staged a model; the retry
 grounded in a new process and returned the edited variant. This does
 not widen production eligibility or demonstrate large-case feasibility.
 
+**An error model is not a diagnosis.** Only this refusal starts a
+separate stock worker, after reaping the guarded one. It gets the
+remainder of the original request deadline, not a new 35 s. An
+interruption, timeout, tie or invalid edit cannot supply a result.
+The check also stopped a fallback with `SIGSTOP` and verified that its
+deadline killed and reaped it without publishing a partial diagnostic.
+
+In the [mock FFTW sequence](../../../../dev-log-p341-incremental-worker.md),
+`fftw+mpi` succeeded on call 0. `fftw~mpi` conflicted with
+`quantum-espresso+invino` on reused call 1. Fresh stock diagnosed the
+conflict; restoring `+mpi` required **another new process, ground and
+call 0**. All three outcomes matched independent stock, including
+ordered graphs, flags, variants, hashes, all 37 costs and byte-exact
+diagnostics. The failed attempt cost 0.102 s and fallback 0.799 s.
+The sequence was **slower** in this single sample (2.852 s vs 2.502 s
+fresh). Even this mock's diagnostic packet took 103,098 bytes. Check
+reply size as well as program and display size before considering
+larger inputs; the historical 100-root ASP already exceeds 24 MiB.
+
+Run `bin/spack -m python share/spack/qa/check_clingo_worker.py -v`
+with private configuration, cache and store paths exported to child
+processes. This does not select or modify a production backend.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and

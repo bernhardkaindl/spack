@@ -22,7 +22,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+import spack.deptypes as dt
 import spack.paths
+import spack.solver
 
 SCRIPT = pathlib.Path(__file__).resolve()
 guarded = runpy.run_path(str(SCRIPT.with_name("check_clingo_guarded.py")))
@@ -55,7 +57,10 @@ def attempt(session, roots):
     except guarded["Declined"] as exc:
         if not session.closed or session.state is not None:
             raise RuntimeError("declined control retained") from exc
-        failure = {"reason": str(exc)}
+        failure = {
+            "reason": str(exc),
+            "diagnose": isinstance(exc, guarded["oracle"]["ErrorModel"]),
+        }
         if previous:
             last, _ = previous
             summary = last.control.statistics["summary"]
@@ -97,7 +102,7 @@ def serve(channel, mode):
         stack.enter_context(ctx.config.override("packages:fftw:require", policy))
         if mode == "stall":
             stack.enter_context(stall_after_staging(watch))
-        session = guarded["GuardedSession"](ctx, watch=watch)
+        session = None if mode == "stock" else guarded["GuardedSession"](ctx, watch=watch)
         for step in range(MAX_SHOTS):
             try:
                 roots = receive(channel)
@@ -108,9 +113,15 @@ def serve(channel, mode):
             start = time.monotonic()
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                reply = attempt(session, roots)
-            if out.getvalue() or err.getvalue():
-                raise RuntimeError("unexpected output from guarded solve")
+                if session is None:
+                    solver = spack.solver.create_solver(context=ctx)
+                    reply = {"row": guarded["request"](solver, roots, allow_diagnostic=True)}
+                else:
+                    reply = attempt(session, roots)
+            if session is None and reply["row"]["outcome"]["status"] == "unsat":
+                reply["row"]["outcome"].update(stdout=out.getvalue(), stderr=err.getvalue())
+            elif out.getvalue() or err.getvalue():
+                raise RuntimeError("unexpected output without a stock diagnosis")
             reply.update(
                 step=step,
                 work_s=time.monotonic() - start,
@@ -118,7 +129,7 @@ def serve(channel, mode):
             )
             send(channel, reply)
             signal.alarm(0)
-            if "declined" in reply:
+            if session is None or "declined" in reply:
                 return
 
 
@@ -133,6 +144,8 @@ class WorkerSession(contextlib.AbstractContextManager):
     """Serial requests. Keep a process only across fully accepted guarded shots."""
 
     def __init__(self, mode="guarded"):
+        if mode not in ("guarded", "stock", "stall"):
+            raise ValueError(f"unknown worker mode: {mode}")
         self.mode = mode
         self.process = None
         self.channel = None
@@ -199,44 +212,65 @@ class WorkerSession(contextlib.AbstractContextManager):
                 return packet
             phase, until = packet["phase"], min(deadline, packet["until"])
 
-    def run(self, roots, mode, deadline):
+    def _run(self, roots, mode, deadline):
         start = time.monotonic()
-        keep = False
-        try:
-            remaining(deadline, "request")
-            if self.process is None:
-                self.start(mode)
-            reply = self.exchange(roots, deadline)
-            if ("declined" in reply) == ("row" in reply):
-                raise ValueError("invalid worker verdict")
-            if "row" in reply and reply["row"]["call"] != self.step:
-                raise ValueError("unexpected native call")
-            self.step += 1
-            done = "declined" in reply or self.requests == MAX_SHOTS
-            if done:
-                self.channel.close()
-                code = self.process.wait(timeout=remaining(deadline, "request"))
-                if code:
-                    raise RuntimeError(f"worker exited with status {code}")
-            remaining(deadline, "request")
-            reply.update(pid=self.process.pid, elapsed_s=time.monotonic() - start)
-            keep = not done
-            return reply
-        finally:
-            if not keep:
-                self.discard()
+        remaining(deadline, "request")
+        if self.process is None:
+            self.start(mode)
+        elif mode == "stock":
+            raise RuntimeError("stock requires a new process")
+        pid = self.process.pid
+        reply = self.exchange(roots, deadline)
+        if ("declined" in reply) == ("row" in reply):
+            raise ValueError("invalid worker verdict")
+        if "row" in reply:
+            route = "reuse" if self.step else "qa-initial"
+            if mode == "stock":
+                route = "fresh"
+            if reply["row"]["call"] != self.step or reply["row"]["route"] != route:
+                raise ValueError("unexpected native call or route")
+        elif mode == "stock":
+            raise ValueError("stock worker refused to diagnose")
+        self.step += 1
+        if mode == "stock" or "declined" in reply or self.requests == MAX_SHOTS:
+            self.channel.close()
+            code = self.process.wait(timeout=remaining(deadline, "request"))
+            if code:
+                raise RuntimeError(f"worker exited with status {code}")
+            self.discard()
+        reply.update(pid=pid, elapsed_s=time.monotonic() - start)
+        return reply
 
     def shot(self, roots):
-        deadline = time.monotonic() + MAX_REQUEST_S
-        if self.requests >= MAX_SHOTS or not 1 <= len(roots) <= 4:
-            self.discard()
-            raise ValueError("expected at most three shots of one to four roots")
-        self.requests += 1
-        return self.run(roots, self.mode, deadline)
+        start = time.monotonic()
+        deadline = start + MAX_REQUEST_S
+        accepted = False
+        try:
+            if self.requests >= MAX_SHOTS or not 1 <= len(roots) <= 4:
+                raise ValueError("expected at most three shots of one to four roots")
+            self.requests += 1
+            reply = self._run(roots, self.mode, deadline)
+            if "declined" in reply:
+                if not reply["declined"]["diagnose"]:
+                    raise guarded["Declined"](reply["declined"]["reason"])
+                # The old process is gone. Stock gets only the remaining wall budget.
+                stock = self._run(roots, "stock", deadline)
+                if stock["row"]["outcome"]["status"] != "unsat":
+                    raise ValueError("guarded error disagrees with fresh stock")
+                stock["discarded"] = reply
+                reply = stock
+            reply["total_s"] = time.monotonic() - start
+            remaining(deadline, "request")
+            accepted = True
+            return reply
+        finally:
+            if not accepted:
+                self.discard()
 
 
 SAT = ["mpi@2:", "fftw+mpi", "quantum-espresso+invino", 'mpich cflags="-g -O1"']
 EDIT = [*SAT[:2], "quantum-espresso~invino", SAT[3]]
+CONFLICT = [SAT[0], "fftw~mpi", *SAT[2:]]
 
 
 class TestWorker(unittest.TestCase):
@@ -287,6 +321,87 @@ class TestWorker(unittest.TestCase):
             self.assertNotEqual(restored["pid"], first["pid"])
             self.assertEqual(restored["row"]["call"], 0)
             self.assertEqual(restored["row"]["outcome"], first["row"]["outcome"])
+
+    def test_no_diagnosis_for_unchanged_input(self):
+        with WorkerSession() as stream:
+            stream.shot(SAT)
+            child = stream.process
+            with self.assertRaisesRegex(guarded["Declined"], "Boolean edit"):
+                stream.shot(SAT)
+            self.assert_reaped(stream, child)
+
+    def test_stopped_fallback_shares_request_deadline(self):
+        with WorkerSession() as stream:
+            stream.shot(SAT)
+            exchange, attempts = stream.exchange, []
+
+            def stop_stock(roots, deadline):
+                attempts.append((stream.process, deadline))
+                if len(attempts) == 2:
+                    stream.process.send_signal(signal.SIGSTOP)
+                return exchange(roots, deadline)
+
+            with patch.object(stream, "exchange", stop_stock), patch.dict(
+                WorkerSession.shot.__globals__, MAX_REQUEST_S=2
+            ), self.assertRaisesRegex(TimeoutError, "request deadline"):
+                stream.shot(CONFLICT)
+            (guard, first_end), (stock, second_end) = attempts
+            self.assertEqual(first_end, second_end)
+            self.assertEqual(guard.returncode, 0)
+            self.assertEqual(stock.returncode, -signal.SIGKILL)
+            self.assert_reaped(stream, guard)
+            self.assert_reaped(stream, stock)
+
+    def test_stock_diagnosis_and_restore(self):
+        with WorkerSession() as stream:
+            first = stream.shot(SAT)
+            child = stream.process
+            conflict = stream.shot(CONFLICT)
+            self.assert_reaped(stream, child)
+            restored = stream.shot(SAT)
+            self.assertIsNone(stream.process)
+        failed = conflict["discarded"]
+        self.assertNotIn("row", failed)
+        self.assertEqual(failed["pid"], first["pid"])
+        self.assertEqual(failed["declined"]["call"], 1)
+        self.assertFalse(failed["declined"]["exhausted"])
+        self.assertGreater(failed["elapsed_s"], 0)
+        self.assertGreaterEqual(conflict["total_s"], failed["elapsed_s"] + conflict["elapsed_s"])
+        self.assertLess(conflict["total_s"], MAX_REQUEST_S)
+
+        with WorkerSession("stock") as oracle:
+            stock = [oracle.shot(roots) for roots in (SAT, CONFLICT, SAT)]
+        shots = (first, conflict, restored)
+        self.assertEqual(len({s["pid"] for s in (*shots, *stock)}), 6)
+        for reply in (*shots, *stock):
+            self.assertEqual(reply["row"]["call"], 0)
+            self.assertIn("ground", reply["row"]["phase_s"])
+        for actual, expected in zip(shots, stock):
+            # Exact comparison, including diagnostic order, both streams and hidden causes.
+            self.assertEqual(
+                json.dumps(actual["row"]["outcome"], sort_keys=True),
+                json.dumps(expected["row"]["outcome"], sort_keys=True),
+            )
+            self.assertEqual(actual["row"]["model"], expected["row"]["model"])
+        self.assertEqual([s["row"]["route"] for s in shots], ["qa-initial", "fresh", "qa-initial"])
+        self.assertEqual(first["row"]["guards"], restored["row"]["guards"])
+        self.assertEqual(first["row"]["outcome"], restored["row"]["outcome"])
+        graph = restored["row"]["outcome"]
+        fftw, mpich = graph["nodes"]["fftw/0"], graph["nodes"]["mpich/0"]
+        provider = mpich["hash"]
+        self.assertIs(fftw["variants"]["mpi"], True)
+        self.assertEqual(
+            graph["roots"],
+            [provider, fftw["hash"], graph["nodes"]["quantum-espresso/0"]["hash"], provider],
+        )
+        self.assertIn([provider, dt.BUILD | dt.LINK, ["mpi"]], fftw["edges"])
+        self.assertEqual([f["value"] for f in mpich["flags"]["cflags"]], ["-g", "-O1"])
+        error = conflict["row"]["outcome"]
+        self.assertEqual(error["status"], "unsat")
+        self.assertGreater(error["cost"][0], 0)
+        self.assertIn("fftw~mpi requested explicitly", error["diagnostic"])
+        self.assertIn("quantum-espresso depends on fftw+mpi", error["diagnostic"])
+        self.assertIn("failed to concretize", error["stderr"])
 
 
 if __name__ == "__main__":
