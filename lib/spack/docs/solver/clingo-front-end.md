@@ -158,8 +158,23 @@ when the final text matched.
 `link_run_reaches/2` is used only to name the closest source of a
 propagated compiler bound. Suppressing it for this MPI error removed
 7,703 atoms but saved grounding CPU in only three of six pairs. Keep the
-rules and the full ordered model; the measurable opportunity here is
-decoding the two flat condition predicates in Python.
+rules and the full ordered model.
+
+On the first cause traversal, index `condition_reason/2` and
+`condition_cause/4` together. Their arguments are scalar IDs and text,
+not nested `node` or `node_flag` attributes. Use `symbol_string` so a
+quoted ID has the same key as in the decoded error arguments. Keep the
+last reason per condition and append all parents in model order. This
+avoids two temporary lists and a second scan for the index. Each traversal
+still starts with an empty visited set. Errors without causes skip this
+work entirely.
+
+[Formatting CPU](../../../../dev-log-p370-clingo-diagnosis.md#production-validation)
+fell in all ten pairs on the same clingo 5.5.0 model, saving a median
+0.202 s (40.6% of formatting). Total diagnosis improved in eight pairs.
+The two live stock runs matched on both ordered models, progress and
+report bytes, but the second took longer overall. This is a reduction in
+formatting work, not faster grounding, primary search or first output.
 
 ## Memory at the model callback
 

@@ -565,7 +565,7 @@ class ErrorHandler:
     ):
         self.model = model
         self.input_specs = input_specs
-        self.full_model = None
+        self.full_model: Optional[Sequence[Any]] = None
         self.refused_deprecations = refused_deprecations
         self._condition_reasons: Dict[str, str] = {}
         self._parents: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
@@ -615,12 +615,18 @@ class ErrorHandler:
         Returns:
             A list of strings describing the causes, formatted to display tree structure.
         """
-        # All causes refer to the same diagnostic model. Index it once in model order,
-        # but start a fresh traversal for each explanation.
+        # Both predicates contain only scalar IDs and text. Index them together in
+        # model order without decoding general spec attributes or building row lists.
         if not self._condition_reasons:
-            self._condition_reasons = dict(extract_args(self.full_model, "condition_reason"))
-            for effect, eid, parent, pid in extract_args(self.full_model, "condition_cause"):
-                self._parents.setdefault((effect, eid), []).append((parent, pid))
+            assert self.full_model is not None
+            for sym in self.full_model:
+                name = symbol_name(sym)
+                if name == "condition_reason":
+                    condition, reason = map(symbol_string, sym.arguments)
+                    self._condition_reasons[condition] = reason
+                elif name == "condition_cause":
+                    effect, eid, parent, pid = map(symbol_string, sym.arguments)
+                    self._parents.setdefault((effect, eid), []).append((parent, pid))
         return self._get_cause_tree(cause, set())
 
     def handle_error(self, msg, *args):

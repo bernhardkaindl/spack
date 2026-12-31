@@ -4,8 +4,9 @@
 [P362 failure](dev-log-p362-clingo-failure.md) spent about four seconds
 between primary search and the exception. **Keep the diagnostic rules.**
 Skipping compiler reachability was within noise; a faster dependency join
-changed the printed explanation. A one-pass Python index instead saved
-**0.202 CPU seconds (5.8%)** per diagnosis in six paired comparisons.
+changed the printed explanation. **Keep the one-pass Python cause index.**
+Formatting used less CPU in 10/10 pairs (median saving **0.202 s**).
+Total diagnosis improved in 8/10, not a reliable end-to-end speedup.
 
 ## Stock reference and scope
 
@@ -90,3 +91,75 @@ live mock references for compiler bounds, versions, a two-label deprecation
 and an FFTW conflict, including the latter on a reused incremental control.
 **Decision at this checkpoint:** validate the Python-only change in the
 actual factories. No cache, guard, primary search or ASP edits.
+
+## Production validation
+
+After `f9deb491c7b9`, changed only [the cause index](lib/spack/spack/solver/asp.py#L608)
+in production. The first explanation consumes the two scalar predicates
+in one pass instead of two scans, two intermediate row lists and recursive
+attribute decoding. Use `symbol_string` for IDs as well as text: `str`
+would quote a string ID. Preserve last-reason wins, every parent in model
+order and a fresh visited set per traversal. No index if no cause is
+requested. `error` arguments still go through the general decoder.
+
+### Same request, before and after
+
+The second and last live HPC100 stock request matched the first on the
+complete primary and secondary symbol sequences, all 37 costs, eight
+callbacks, all 12 phase events and fields, both cause indexes and every
+report check above. Formatting fell from **0.480 to 0.318 CPU s**. But
+the other phases varied: insertion/load rose from 0.735 to 0.963 s wall
+and ground from 2.437 to 2.854 s. Diagnosis took **4.589 s wall / 4.369 s
+CPU**, API **42.300 / 41.108 s**. These two fresh processes shared the
+private recipe and compiler caches. Do not infer a full-request win.
+
+Four additional alternating pairs used the production handler and rules
+on the same captured model, substituting just the previous `get_cause_tree`
+for S. One warm-up pair excluded. All ten diagnoses matched the original.
+
+| Order | S / F ground CPU s | S / F format CPU s | S / F total CPU s | S / F total wall s |
+| --- | ---: | ---: | ---: | ---: |
+| FS | 1.997 / 2.216 | 0.471 / 0.414 | 3.637 / 3.772 | 3.654 / 3.872 |
+| SF | 2.319 / 2.123 | 0.459 / 0.303 | 4.013 / 3.547 | 4.168 / 3.596 |
+| FS | 1.975 / 2.301 | 0.534 / 0.291 | 3.516 / 3.989 | 3.683 / 4.031 |
+| SF | 2.163 / 2.113 | 0.578 / 0.351 | 3.979 / 3.451 | 4.054 / 3.550 |
+
+Here formatting saved 0.192 CPU s (36.6% paired), but total CPU fell
+only twice. Across both groups the median paired reduction was **40.6%
+of formatting**, **5.8% of diagnosis**. This change affects neither
+grounding nor time to first error. The evidence is for the formatting
+work, not other bindings, other workloads or lower overall wall time.
+
+### Small controls
+
+Test platform, `builtin_mock`, test compiler template (`debian6`). Each
+route matched **its own unmodified reference** on ordered primary and
+shown symbols, costs, counts, progress, trees, prints and exception.
+
+| Request | Models | Shown | Traversals | stdout / stderr / exception bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `libdwarf %gcc@9.4.0 ^libelf %gcc@10.2.1` | 1 | 50 | 0 | 0 / 370 / 281 |
+| `quantum-espresso ^fftw@1.1:` | 4 | 94 | 1 | 0 / 406 / 317 |
+| `deprecated-with-labels@2.0` | 2 | 37 | 0 | 42 / 419 / 341 |
+| `fftw~mpi` and `quantum-espresso+invino` | 3 | 104 | 2 | 0 / 517 / 428 |
+| Same conflict, incremental edit | 2 | 104 | 2 | 0 / 517 / 428 |
+
+* Checked the propagated GCC bound and the named `libdwarf` dependent.
+  Deprecation merged both labels and printed the no-additions stdout line.
+  With answer caching disabled, editing `fftw+mpi` to `fftw~mpi` and back
+  kept one incremental control: `initial/reuse/reuse`, calls 0/1/2,
+  success/conflict/success, identical restored graph.
+* **Not cross-factory symbol parity:** even before this change the
+  incremental conflict reordered 32 of 72 reasons relative to stock.
+  The ordered errors, 30 cause edges, costs and report matched between
+  factories. No differences were normalized in the before/after checks.
+* The [offline QA regression](share/spack/qa/check_clingo_diagnostics.py)
+  failed on the old two scans and passed on one, including string set IDs
+  and non-sorted parents. Its guard checks and full versus forced-projection
+  replays passed on the compiler, version and both FFTW captures. Additional
+  private checks covered duplicates, cycles and shared parents. Ran
+  `TestEdits.test_recorded_diagnosis_replay` from
+  [incremental QA](share/spack/qa/check_clingo_incremental.py) successfully.
+  Called these checks inside the private fixture; no bootstrap or install.
+  Ruff lint/format, Python 3.7 grammar, native compilation and diff checks
+  passed. No pytest in this interpreter; no other clingo versions tested.

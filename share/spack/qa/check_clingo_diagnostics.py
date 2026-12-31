@@ -38,6 +38,38 @@ MOCKS = (
 BUILTIN = (("hdf5~mpi", "netcdf-c+mpi"), "'hdf5' requires conflicting variant values")
 
 
+def check_cause_index():
+    import clingo
+
+    import spack.solver.asp as asp
+
+    class Model(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    rows = (
+        'condition_cause(1,"hash",3,0)',
+        'condition_reason(1,"target")',
+        'condition_cause(1,"hash",2,1)',
+        'condition_reason(2,"second")',
+        'condition_reason(3,"first")',
+    )
+    model = Model(map(clingo.parse_term, rows))
+    handler = asp.ErrorHandler([], [], [])
+    handler.full_model = model
+    expected = [
+        "        required because target ",
+        "          required because first ",
+        "          required because second ",
+    ]
+    require(handler.get_cause_tree(("1", "hash")) == expected, "changed parent order")
+    require(handler.get_cause_tree(("1", "0")) == expected[:1], "mixed condition sets")
+    require(model.scans == 1, "expected one scan to index reasons and causes")
+
+
 def check_guards(rules):
     import clingo
 
@@ -242,6 +274,7 @@ def run(base, builtin):
         if builtin:
             compare(*BUILTIN)
         else:
+            check_cause_index()
             check_guards(base / "test.lp")
             # Exercise the production projection even on tiny models, not a no-op comparison.
             with patch.object(asp, "_MIN_FACTS_FOR_PROJECTION", 0):
