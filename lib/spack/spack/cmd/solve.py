@@ -17,6 +17,7 @@ import spack.package_base
 import spack.solver
 import spack.spec
 from spack.active_environment import active_environment
+from spack.cmd.common import arguments
 from spack.solver import trace
 from spack.solver.error import format_unsolved
 from spack.solver.result import OptimizationKind
@@ -54,16 +55,7 @@ def setup_parser(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--stats", action="store_true", default=False, help="print out solver statistics"
     )
-    subparser.add_argument(
-        "--trace-dir",
-        metavar="DIR",
-        help="report live solver progress on stderr and in a new private directory",
-    )
-    subparser.add_argument(
-        "--dump-inputs",
-        action="store_true",
-        help="also save raw, potentially sensitive solver inputs in --trace-dir for replay",
-    )
+    arguments.add_solver_trace_args(subparser)
 
     spack.cmd.spec.setup_parser(subparser)
 
@@ -139,8 +131,7 @@ def _process_result(result, show, required_format, kwargs):
 
 
 def solve(parser, args):
-    if args.dump_inputs and args.trace_dir is None:
-        args.subparser.error("--dump-inputs requires --trace-dir DIR")
+    arguments.validate_solver_trace_args(args)
 
     # these are the same options as `spack spec`
     fmt = spack.spec.DISPLAY_FORMAT

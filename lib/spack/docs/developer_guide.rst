@@ -782,6 +782,19 @@ Omitting the specs uses the active environment's user specs.
    $ spack solve --trace-dir trace-1 hdf5+mpi netcdf-c+mpi
    $ tail -f trace-1/events.jsonl
 
+To trace an actual environment edit with its locked roots, use ``concretize`` rather than ``solve``:
+
+.. code-block:: console
+
+   $ spack -e myenv concretize --trace-dir trace-env
+
+This is **not a dry run**: the usual ``--test`` and ``--force`` options apply and Spack writes the environment on success.
+Tracing ``concretize`` requires ``concretizer:unify`` set to ``true`` and no additional spec groups.
+Spack rejects independent solves, ``when_possible`` and groups before starting a trace, solving or writing the environment.
+When nothing is new, ``environment.no-new-specs`` reports that no solve ran.
+``complete`` marks the end of concretization, not the subsequent display or lockfile write.
+``--quiet`` suppresses the usual spec display, not the requested progress.
+
 Progress goes to stderr and to a flushed JSON line per event, not to the solution on stdout.
 Check the last phase and elapsed time even if the command does not finish.
 For example, ``clingo.ground`` precedes grounding, ``clingo.wait`` reports the model count every five unsuccessful one-second search waits, and ``clingo.diagnostic-ground`` starts grounding the separate explanation.
@@ -790,8 +803,11 @@ A missing reply can identify a stalled worker; a worker ``unsat`` is **not** a S
 The log includes settings, versions and counters but not spec text, raw models or free-form errors.
 Ordinary output and debug messages can still contain private data.
 
-To reproduce a native stall, add ``--dump-inputs`` (POSIX only).
+To reproduce a native stall, add ``--dump-inputs`` to either command (POSIX only).
+For a locked edit, request it on that run: repeating a successful ``concretize`` normally has nothing to solve, and ``--force`` allows locked roots to change.
 This writes the ordered root strings and the inputs **before** each native call.
+For ``concretize``, ``roots.json`` lists the environment's user specs, not the solver's mix of new and locked roots.
+Use the native inputs for replay.
 They may expose private paths, flags, repository data and diagnostic facts.
 Review files before sharing and only replay trusted inputs.
 Directories and files are private to the user (modes ``0700`` and ``0600``).

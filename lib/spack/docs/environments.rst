@@ -375,6 +375,10 @@ Forcing a re-concretization of all of the specs can be done by adding the ``-f``
 
 Without the option, Spack guarantees that already concretized specs are unchanged in the environment.
 
+Use ``spack concretize --trace-dir DIR`` to follow a slow solve on stderr and in a new private directory.
+This option requires ``concretizer:unify`` set to ``true`` and no additional spec groups.
+See :ref:`tracing-slow-solves` for details and optional capture of sensitive solver inputs.
+
 The ``concretize`` command does not install any packages.
 For packages that have already been installed outside of the environment, the process of adding the spec and concretizing is identical to installing the spec assuming it concretizes to the exact spec that was installed outside of the environment.
 
