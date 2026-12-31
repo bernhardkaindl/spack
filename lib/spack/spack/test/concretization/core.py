@@ -5995,6 +5995,75 @@ def _check_incremental_result(expected, actual):
         assert spec.to_dict() == old[key].to_dict()
 
 
+def _optimal_variant_values(stock, expected, package, variant):
+    """Enumerate proven optima on the already grounded stock control, only in this test."""
+    control = stock.driver.control
+    control.configuration.solve.opt_mode = "optN"
+    control.configuration.solve.models = 64
+    optima = []
+
+    def collect(model):
+        if not model.optimality_proven:
+            return
+        attrs = spack.solver.asp.extract_args(model.symbols(shown=True, terms=True), "attr")
+        variants = (args for name, *args in attrs if name == "variant_value")
+        values = sorted(v for node, name, v in variants if node.pkg == package and name == variant)
+        optima.append((list(model.cost), tuple(values)))
+
+    result = control.solve(on_model=collect)
+    assert result.satisfiable and result.exhausted and not result.interrupted
+    cost = min(expected.answers)[0]
+    assert optima and all(vector == cost for vector, _ in optima)
+    return {values for _, values in optima}
+
+
+@pytest.mark.parametrize(
+    "flag,policy,tied_call",
+    [
+        ("debug", {"conflict": [{"spec": "+static+shared", "when": "+debug"}]}, 0),
+        ("fortran", {"require": [{"one_of": ["+shared+static", "@:"]}]}, 1),
+    ],
+)
+def test_incremental_tied_one_of(incremental_context, flag, policy, tied_call):
+    """Guards can change the selected optimum on the very first solve or after an edit."""
+    with incremental_context.config.override("packages:mpileaks", policy):
+        solver = spack.solver.create_solver(context=incremental_context)
+        for i, sigil in enumerate(("+", "~", "+")):
+            specs = [Spec(f"mpileaks{sigil}{flag}")]
+            stock = spack.solver.asp.Solver(context=incremental_context)
+            expected = stock.solve(specs)
+            result, timer, stats = solver.solve_with_stats(specs)
+            if i == tied_call:
+                values = _optimal_variant_values(stock, expected, "mpileaks", "shared")
+                assert values == {("True",), ("False",)}
+            _check_incremental_result(expected, result)
+            assert solver.route == "fresh" and "one_of" in solver.fallback_reason
+            assert "ground" in timer.phases and "assign" not in timer.phases
+            assert stats["summary"]["call"] == 0 and solver._session is None
+
+
+def test_incremental_tied_recipe_defaults(incremental_context):
+    """The recipe forbids exactly foo:=a,b. Single requirements and preferences may coexist."""
+    packages = {
+        "mvdefaults": {"variants": "foo=a,b"},
+        "zlib": {"require": ["+pic", "+shared"], "prefer": ["+shared"]},
+    }
+    with incremental_context.config.override("packages", packages):
+        solver = spack.solver.create_solver(context=incremental_context)
+        for i, sigil in enumerate(("+", "~", "+")):
+            specs = [Spec(f"zlib{sigil}optimize"), Spec("mvdefaults@0.9")]
+            stock = spack.solver.asp.Solver(context=incremental_context)
+            expected = stock.solve(specs)
+            result, timer, stats = solver.solve_with_stats(specs)
+            if i == 0:
+                values = _optimal_variant_values(stock, expected, "mvdefaults", "foo")
+                assert values == {("a",), ("b",)}
+            _check_incremental_result(expected, result)
+            assert solver.route == ("initial" if not i else "reuse")
+            assert ("ground" in timer.phases) == (i == 0)
+            assert stats["summary"]["call"] == i
+
+
 @pytest.mark.parametrize(
     "fftw,espresso",
     [
@@ -6248,6 +6317,25 @@ def test_incremental_cache_and_rollback(incremental_context, tmp_path, monkeypat
         stock = asp.Solver(context=incremental_context)
         _, timer, _ = stock.solve_with_stats(mixed)
         assert "solve" in timer.phases
+
+
+def test_incremental_one_of_cache(incremental_context, tmp_path):
+    """A pre-fix answer must not bypass the one_of check on a cache hit."""
+    config = incremental_context.config
+    specs = [Spec("zlib+optimize")]
+    old = {"enable": True, "url": str(tmp_path / "clingo-incremental")}
+    with config.override("packages:zlib:conflict", ["+pic+shared"]):
+        with config.override("concretizer:concretization_cache", old):
+            stock = spack.solver.asp.Solver(context=incremental_context)
+            expected = stock.solve(specs)
+            assert list(stock._conc_cache.cache_entries())
+        cache = {"enable": True, "url": str(tmp_path)}
+        with config.override("concretizer:concretization_cache", cache):
+            solver = spack.solver.create_solver(context=incremental_context)
+            _check_incremental_result(expected, solver.solve(specs))
+            assert solver.route == "fresh"
+            _check_incremental_result(expected, solver.solve(specs))
+            assert solver.route == "cache"
 
 
 def test_incremental_lifetime_and_timeout(incremental_context, monkeypatch):

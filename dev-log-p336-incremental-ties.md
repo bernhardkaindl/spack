@@ -87,7 +87,7 @@ Next verify with separate processes and look for a pre-solve boundary.
 The inline `-c` parser rejected the nested YAML before solving; use a
 temporary `-C` scope instead.
 
-## 2026-12-31 - independent failures before initial and on reuse
+## 2026-12-31 - independent failures on initial solve and reuse
 
 At `025861ac996b`, separate `bin/spack -m python` processes with the
 existing factory QA reproduced the conditional debug example above
@@ -134,3 +134,48 @@ bin/spack -m -c "$policy" python "$qa" --expect 5.5.0 --factory clingo-increment
   insufficient. Plan: exclude multi-member `one_of` groups from the
   guarded program before the first solve, including equivalent policies.
   Avoid reusing pre-fix cache entries. This is **not** a general tie test.
+
+## 2026-12-31 - pre-ground exclusion and regressions
+
+* At `c9500b010811` the new tests gave **3 failed, 1 passed**. The mock
+  fixture observed an unexpected initial route, a concrete root hash
+  mismatch, and a pre-fix cache hit. Which shot differs can depend on the
+  input configuration. The tests compare with fresh stock rather than
+  hard-code the selected hash or variant.
+* The opt-in driver now reads only `requirement_group_member` and
+  `requirement_policy` terms while partitioning the actual program.
+  Match package **and** group ID, regardless of fact order or YAML vs
+  recipe origin. A multi-member `one_of` uses the unmodified stock
+  program, without guard assignment or a retained control. This also
+  declines some unambiguous programs. No extra production search, no
+  changes to the default, partial rounds or MaxSAT.
+* Cache lookup comes first, so use a new experimental cache namespace.
+  With the old location populated, the first call now grounds fresh and
+  a repeat hits only the new validated entry. No old entries are deleted.
+* **4 new tests passed** after the change. Test-only `optN` on each
+  targeted stock control required exhaustion within 64 models, proven
+  optimality, the exact stock cost and both values of the tied variant.
+  The existing `mvdefaults@0.9` recipe still demonstrated `foo=a` /
+  `foo=b` with separate single requirements and a preference on zlib.
+  Actual `initial/reuse/reuse` calls 0/1/2 matched stock on all three
+  requests, not just the requested zlib Boolean.
+* Replayed both independent failing factory sequences against their
+  **original** stock JSON. **6/6 strict matches**, all `fresh`, call 0,
+  actual ground, no assignment. Restored ordered hashes, all node and
+  dependency records, variant maps, costs, criteria and statuses matched.
+* Low-priority `bin/spack python -m pytest` on `core.py` and `errors.py`
+  with `-k 'incremental or solver_result_contract or solve_in_rounds_reads_no_global
+  or when_possible_above_all or test_error_messages'`: **31 passed, 639
+  deselected in 41.65 s**. `bin/spack -m python
+  share/spack/qa/check_clingo_incremental.py`: **4 passed**, including
+  expected FFTW conflict diagnostics.
+* Ruff lint/format, Python 3.8 grammar and mypy 2.5 with
+  `--follow-imports=silent` passed on both edited modules. Editor
+  Pylance timed out. Full import checking on these modules reported
+  four errors under mypy 2.5 (requirements and environment), one under
+  1.20.2 (environment list); `--shadow-file` with both pre-change modules
+  reproduced the same findings on each version.
+* **Not cleared for production parity.** The fallback covers the
+  demonstrated requirement shape. It cannot guarantee stock's exact
+  choice for ties from other rules, preferences, providers or histories.
+  No performance inference from these small, deliberately tied mocks.

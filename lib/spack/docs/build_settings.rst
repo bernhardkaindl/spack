@@ -67,7 +67,15 @@ as edits. The solver still runs Spack's
 input generation, optimization, diagnostics and reconstruction. It checks the
 remaining ASP and control rules before each reuse and retains at most one
 grounded program for eight native calls. Other changes, unsupported bindings
-and ``when_possible`` rounds use ordinary clingo. ``solver.route`` (also
+and ``when_possible`` rounds use ordinary clingo.
+
+Equal costs do not guarantee identical variants or DAG hashes. Use the
+default ``clingo`` if you need its exact choice between tied optima. Even
+on the first request, the experiment uses ordinary clingo for programs
+with a multi-member ``one_of`` requirement, including configured conflicts.
+This excludes a known source of differences, not all possible ties.
+
+``solver.route`` (also
 printed with ``--timers`` or ``--stats``) separates
 ``initial`` grounding, ``reuse``, ``fresh`` fallback, ``cache`` hits and
 ``setup``. A cache hit does not run clingo, even if cached statistics include
