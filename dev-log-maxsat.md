@@ -746,3 +746,19 @@ eligible inventory and reuse decisions (117 hashes reused in round 2).
 The strict gate correctly marked this **not a native comparison**.
 One pair is not a performance estimate; native tie handling remains
 an integration blocker for this workload.
+
+### Guarded clingo edits with per-shot certificates
+
+Integrated [P340 QA](dev-log-p340-incremental-guarded-proof.md) through
+`5b5c313327fc`. The bounded success-only probe accepted mock A/B/A and
+one builtin MPI A/B sequence without a preceding stock solve on its
+control; independent stock results matched. Ties, errors, interrupted
+proofs and late callbacks discard the session. On the integration tree,
+all 13 guarded and optimum tests passed in 14.567 s, including the
+expected zlib and mpileaks error diagnostics. Ruff, formatting, Python
+compilation and whitespace checks passed.
+
+The reported builtin pair is one observation, not a speedup estimate.
+Python acceptance deadlines cannot interrupt native work. The separate
+P341 investigation will test a killable worker and fresh-stock recovery.
+Production eligibility and the default solver remain unchanged.

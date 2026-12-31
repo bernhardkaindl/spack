@@ -103,6 +103,20 @@ Errors, interruptions, ambiguous virtual roots and incomplete searches do
 not qualify. This does not permit changing cached answers or reusing a
 proof after an edit. The production `one_of` guard is unchanged.
 
+### Bounded guarded edits (p340, QA only)
+
+The [guarded-session probe](../../../../dev-log-p340-incremental-guarded-proof.md)
+certifies each successful edit without a prior stock solve on that
+control, then compares it with an independent stock result. It rejects
+ties, errors, changed fixed programs and incomplete or late proofs.
+One mock A/B/A stream and one builtin MPI A/B pair matched their stock
+graphs, flags, variants and costs.
+
+The display cap is checked before model allocation, but Python deadlines
+cannot preempt native grounding or clause insertion. A killable,
+memory-limited worker and verified fresh-stock recovery are still needed.
+This experiment does not change production eligibility.
+
 ### Comparing the actual factory paths
 
 Start with the bootstrap 5.5.0 module and matching recipe, compiler and

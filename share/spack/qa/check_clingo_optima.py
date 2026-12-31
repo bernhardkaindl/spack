@@ -43,6 +43,25 @@ class ObservableOptimum:
                 (present if model.is_true(lit) else absent).append(symbol)
         return present, absent
 
+    def _on_proven(self, model, on_model):
+        start = time.perf_counter()
+        # display.lp shows atom signatures, not conditional #show terms.
+        present = model.symbols(shown=True, terms=True)
+        absent = model.symbols(shown=True, complement=True)
+        positive, negative = self._block_symbols(model, present, absent)
+        self.optima.append((tuple(model.cost), frozenset(present)))
+        if len(self.optima) == 1:
+            self.first_proven = start
+            self.guards = {
+                a.symbol.arguments[0].number: model.is_true(a.literal)
+                for a in self.control.symbolic_atoms.by_signature(incremental._GUARD, 1)
+            }
+            on_model(model)
+            # A strict superset is also a different answer. Block both polarities.
+            clause = [(s, False) for s in positive] + [(s, True) for s in negative]
+            self.block_size = len(clause)
+            model.context.add_clause(clause)
+
     @contextlib.contextmanager
     def solve(self, *, on_model, async_):
         ctl = self.control
@@ -62,28 +81,12 @@ class ObservableOptimum:
             nonlocal declined
             if not model.optimality_proven:
                 return
-            start = time.perf_counter()
-            # display.lp shows atom signatures, not conditional #show terms.
-            present = model.symbols(shown=True, terms=True)
-            absent = model.symbols(shown=True, complement=True)
             try:
-                positive, negative = self._block_symbols(model, present, absent)
+                self._on_proven(model, on_model)
             except Declined as exc:
                 # Legacy clingo wraps exceptions escaping the asynchronous callback.
                 declined = exc
                 return False
-            self.optima.append((tuple(model.cost), frozenset(present)))
-            if len(self.optima) == 1:
-                self.first_proven = start
-                self.guards = {
-                    a.symbol.arguments[0].number: model.is_true(a.literal)
-                    for a in ctl.symbolic_atoms.by_signature(incremental._GUARD, 1)
-                }
-                on_model(model)
-                # A strict superset is also a different answer. Block both polarities.
-                clause = [(s, False) for s in positive] + [(s, True) for s in negative]
-                self.block_size = len(clause)
-                model.context.add_clause(clause)
 
         finished = []
         original = options.opt_mode, options.models
@@ -121,8 +124,8 @@ class SuccessfulOptimum(ObservableOptimum):
         super().__init__(driver, limit)
         self.repo = repo
 
-    @classmethod
-    def from_stock(cls, solver, specs):
+    @staticmethod
+    def check_inputs(solver, specs):
         if (
             type(solver) is not asp.Solver
             or type(solver.driver) is not asp.PyclingoDriver
@@ -145,6 +148,30 @@ class SuccessfulOptimum(ObservableOptimum):
         ):
             raise Declined("expected bounded, unified stock settings without cache or reuse")
 
+    @staticmethod
+    def check_result(solver, result):
+        if (
+            not result.satisfiable
+            or len(result.answers) != 1
+            or result.unsolved_specs
+            or result.repo is not solver.context.repo
+        ):
+            raise Declined("expected one successful result")
+        ((_, _, nodes),) = result.answers
+        for root in result.abstract_specs:
+            if not result.repo.is_virtual(root.name):
+                continue
+            providers = [s for s in nodes.values() if result.repo.get(s).provides(root.name)]
+            if (
+                len(providers) != 1
+                or providers[0] is not result.specs_by_input[root]
+                or not providers[0].satisfies(root)
+            ):
+                raise Declined("ambiguous or unsatisfied virtual root")
+
+    @classmethod
+    def from_stock(cls, solver, specs):
+        cls.check_inputs(solver, specs)
         driver = solver.driver
         with patch.object(
             driver, "_result_from_answer", wraps=driver._result_from_answer
@@ -153,16 +180,10 @@ class SuccessfulOptimum(ObservableOptimum):
                 result = solver.solve(specs)
             except (asp.SolverError, asp.UnsatisfiableSpecError) as exc:
                 raise Declined("stock solve failed") from exc
-        if (
-            not result.satisfiable
-            or len(result.answers) != 1
-            or result.unsolved_specs
-            or result.repo is not solver.context.repo
-            or type(driver.control) is not compat.clingo().Control
-            or build.call_count != 1
-        ):
+        cls.check_result(solver, result)
+        if type(driver.control) is not compat.clingo().Control or build.call_count != 1:
             raise Declined("expected a successful stock result")
-        ((cost, _, nodes),) = result.answers
+        ((cost, _, _),) = result.answers
         summary = driver.control.statistics["summary"]
         if (
             summary["call"] != 0
@@ -174,16 +195,6 @@ class SuccessfulOptimum(ObservableOptimum):
             or cost[0]
         ):
             raise Declined("incomplete or unsuccessful stock optimization")
-        for root in result.abstract_specs:
-            if not result.repo.is_virtual(root.name):
-                continue
-            providers = [s for s in nodes.values() if result.repo.get(s).provides(root.name)]
-            if (
-                len(providers) != 1
-                or providers[0] is not result.specs_by_input[root]
-                or not providers[0].satisfies(root)
-            ):
-                raise Declined("ambiguous or unsatisfied virtual root")
         proof = cls(driver, result.repo)
         proof.stock = result
         proof.answer, _, proof.setup, _ = build.call_args[0]
@@ -306,6 +317,36 @@ def stock_settings(stack):
     return ctx
 
 
+def guarded_input(qa, solver, setup, text, paths):
+    # Require a production *decline*. Never ground a production fallback in the probe.
+    check = incremental._Driver(solver._conc_cache, None)
+    with patch.object(
+        asp.PyclingoDriver, "_load_and_ground", side_effect=Declined("expected one_of exclusion")
+    ):
+        reason = check._prepare(setup, text, paths, NullTimer())
+    if reason != "multi-member one_of requirement":
+        raise Declined(f"expected the one_of exclusion, got {reason or check.route}")
+    facts, required, forbidden = incremental._edit_facts(setup)
+    lines = text.split("\n")
+    if not required.issubset(lines) or forbidden.intersection(lines):
+        raise Declined("missing or conflicting literal facts")
+    fixed = "\n".join(x for x in qa["statements"](text) if x not in facts)
+    program = incremental._Program(fixed, asp._make_cache_key("", paths), tuple(sorted(facts)))
+    return program, required, facts.intersection(lines)
+
+
+def assign_guards(native, program, enabled):
+    assignments = {}
+    for i, fact in enumerate(program.facts):
+        symbol = compat.clingo().Function(incremental._GUARD, [compat.clingo().Number(i)])
+        atom = native.symbolic_atoms[symbol]
+        if atom is None or not atom.is_external:
+            raise Declined(f"lost external {symbol}")
+        assignments[i] = fact in enabled
+        native.assign_external(symbol, assignments[i])
+    return assignments
+
+
 def aba(first, edit, *, guarded):
     """Three uncached QA requests. The caller supplies a two-member requirement policy."""
     if (
@@ -324,22 +365,9 @@ def aba(first, edit, *, guarded):
         return check_errors(handler)
 
     def prepare(setup, text, paths, timer):
-        nonlocal native, previous, requested
+        nonlocal native, previous, requested, assignments
         with timer.measure("incremental"):
-            # Require a production *decline*. Replay the guarded facts only in this QA run.
-            check = incremental._Driver(solver._conc_cache, None)
-            reason = check._prepare(setup, text, paths, NullTimer())
-            if reason != "multi-member one_of requirement":
-                raise Declined(f"expected the one_of exclusion, got {reason or check.route}")
-            facts, required, forbidden = incremental._edit_facts(setup)
-            lines = text.split("\n")
-            if not required.issubset(lines) or forbidden.intersection(lines):
-                raise Declined("missing or conflicting literal facts")
-            fixed = "\n".join(x for x in qa["statements"](text) if x not in facts)
-            program = incremental._Program(
-                fixed, asp._make_cache_key("", paths), tuple(sorted(facts))
-            )
-            enabled = facts.intersection(lines)
+            program, required, enabled = guarded_input(qa, solver, setup, text, paths)
 
         if native is None:
             solver.route = "qa-initial"
@@ -352,13 +380,7 @@ def aba(first, edit, *, guarded):
             driver.control = native
         requested = required
         with timer.measure("assign"):
-            for i, fact in enumerate(program.facts):
-                symbol = compat.clingo().Function(incremental._GUARD, [compat.clingo().Number(i)])
-                atom = native.symbolic_atoms[symbol]
-                if atom is None or not atom.is_external:
-                    raise Declined(f"lost external {symbol}")
-                assignments[i] = fact in enabled
-                native.assign_external(symbol, assignments[i])
+            assignments = assign_guards(native, program, enabled)
         driver.control = ObservableOptimum(driver)
 
     with contextlib.ExitStack() as stack:
