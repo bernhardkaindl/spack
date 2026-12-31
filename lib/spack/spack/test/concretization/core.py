@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 import contextlib
 import gzip
+import io
 import json
 import os
 import pathlib
@@ -5995,7 +5996,12 @@ def _check_incremental_result(expected, actual):
 
 
 @pytest.mark.parametrize(
-    "fftw,espresso", [("fftw", "quantum-espresso"), ("fftw@1.0", "quantum-espresso@=1.0")]
+    "fftw,espresso",
+    [
+        ("fftw", "quantum-espresso"),
+        ("fftw@1.0", "quantum-espresso@=1.0"),
+        ("fftw", "quantum-espresso+veritas"),
+    ],
 )
 def test_incremental_edits_and_conflict(incremental_context, break_globals, fftw, espresso):
     """Use production callbacks, including an optimal error model, on one native control."""
@@ -6014,6 +6020,9 @@ def test_incremental_edits_and_conflict(incremental_context, break_globals, fftw
                     solver.solve(specs)
                 assert solver.route == "reuse"
                 assert str(conflict.value) == str(expected.value)
+                summary = solver._session.control.statistics["summary"]
+                assert summary["call"] == call
+                assert summary["costs"] == stock.driver.control.statistics["summary"]["costs"]
                 continue
             fft, qe = Spec(f"{fftw}{sigil}mpi"), Spec(f"{espresso}{sigil}invino")
             specs = [qe, fft] if call == 1 else [fft, qe]
@@ -6025,6 +6034,86 @@ def test_incremental_edits_and_conflict(incremental_context, break_globals, fftw
             assert result.specs_by_input[fft].variants["mpi"].value is (sigil == "+")
             assert result.specs_by_input[qe].variants["invino"].value is (sigil == "+")
             _check_incremental_result(stock.solve(specs), result)
+
+
+def test_incremental_two_boolean_guards(incremental_context, monkeypatch):
+    """Check every external in the native models against the unguarded stock program."""
+    from spack.solver import asp, compat, incremental
+
+    observed = []
+
+    class ObservedControl:
+        def __init__(self):
+            self.native = compat.default_clingo_control()
+
+        def __getattr__(self, name):
+            return getattr(self.native, name)
+
+        def solve(self, *, on_model, **kwargs):
+            guards = {
+                atom.symbol.arguments[0].number: atom.literal
+                for atom in self.native.symbolic_atoms.by_signature(incremental._GUARD, 1)
+            }
+
+            def observe(model):
+                observed.append({i: model.is_true(lit) for i, lit in guards.items()})
+                return on_model(model)
+
+            return self.native.solve(on_model=observe, **kwargs)
+
+    solver = spack.solver.create_solver(context=incremental_context)
+    edits = (
+        "+veritas+invino",
+        "~invino+veritas",
+        "+invino~veritas",
+        "+invino+veritas",
+        "~veritas~invino",
+        "+invino+veritas",
+    )
+    for call, flags in enumerate(edits):
+        root = Spec(f"quantum-espresso@1.0{flags}")
+        specs = [root, Spec("zlib")]
+        if call % 2:
+            specs.reverse()
+        program = io.StringIO()
+        expected = asp.Solver(context=incremental_context).solve(specs, out=program)
+        observed.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(asp, "default_clingo_control", ObservedControl)
+            result, timer, stats = solver.solve_with_stats(specs)
+
+        assert solver.route == ("reuse" if call else "initial")
+        assert stats["summary"]["call"] == call
+        assert ("ground" in timer.phases) == (call == 0)
+        lines = set(program.getvalue().splitlines())
+        guards = {i: fact in lines for i, fact in enumerate(solver._session.program.facts)}
+        assert guards and observed and all(values == guards for values in observed)
+        assert [s.name for s in result.specs] == [s.name for s in specs]
+        for name, variant in root.variants.items():
+            assert result.specs_by_input[root].variants[name].value is variant.value
+        _check_incremental_result(expected, result)
+
+
+@pytest.mark.parametrize(
+    "edit,reason",
+    [
+        ("zlib@1.2.11+shared+pic", "unchanged"),
+        ("zlib@1.2.8~pic~shared", "fixed ASP"),
+        ("zlib@1.2.11+pic~optimize", "fixed ASP"),
+        ("zlib@1.2.11~pic+shared+optimize", "no bounded Boolean"),
+    ],
+)
+def test_incremental_two_boolean_boundaries(incremental_context, edit, reason):
+    solver = spack.solver.create_solver(context=incremental_context)
+    solver.solve([Spec("zlib@1.2.11+pic+shared")])
+    assert solver.route == "initial"
+    specs = [Spec(edit)]
+    result, timer, stats = solver.solve_with_stats(specs)
+    assert solver.route == "fresh" and reason in solver.fallback_reason
+    assert "ground" in timer.phases and stats["summary"]["call"] == 0
+    _check_incremental_result(
+        spack.solver.asp.Solver(context=incremental_context).solve(specs), result
+    )
 
 
 @pytest.mark.parametrize(
@@ -6091,7 +6180,9 @@ def test_incremental_changed_inputs_and_rounds(incremental_context):
     assert solver.route == "initial"
 
 
-@pytest.mark.parametrize("root", ["quantum-espresso", "quantum-espresso@1.0"])
+@pytest.mark.parametrize(
+    "root", ["quantum-espresso", "quantum-espresso@1.0", "quantum-espresso@=1.0+veritas"]
+)
 def test_incremental_reused_dependency(incremental_context, monkeypatch, root):
     """Observe hash decisions, not just a rebuilt spec with the same hash."""
     asp = spack.solver.asp
@@ -6200,7 +6291,13 @@ def test_incremental_unsupported_and_lost_guard(incremental_context):
     from spack.solver import incremental
 
     solver = spack.solver.create_solver(context=incremental_context)
-    for request in ("hdf5", "fftw@1.0:2.0+mpi", "fftw@1.0+mpi ^mpich"):
+    for request in (
+        "hdf5",
+        "fftw@1.0:2.0+mpi",
+        "fftw@1.0+mpi ^mpich",
+        "multivalue-variant+debug fee=bar",
+        "zlib+pic++shared",
+    ):
         solver.solve([Spec(request)])
         assert solver.route == "fresh" and "Boolean" in solver.fallback_reason
     solver.solve([Spec("hdf5+mpi")])

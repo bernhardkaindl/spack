@@ -38,3 +38,30 @@ new measurements yet.
 * Next: enumerate the joint messages in canonical order but guard each
   flag's constraints independently. Do not accept half an eligible root.
   No production changes or real sequence yet.
+
+## 2026-12-31 - bounded implementation and native-model checks
+
+* Extended only the opt-in edit-domain generator. Both definitions must
+  qualify before either flag is guarded. The four canonical literals each
+  get a reason and a message. The imposed values, CLI defaults and possible
+  values are per flag, so changing one does not forbid the other's current
+  value. No changes to setup passes, control ownership, cache, callbacks,
+  the default solver or partial rounds.
+* Worktree `bin/spack python -m pytest` on the incremental, result-contract,
+  error-message, injected-round and `when_possible` priority cases in
+  `core.py` and `errors.py`: **27 passed, 639 deselected in 34.60 s**.
+  With fixed `quantum-espresso@1.0` and a second root, the sequence
+  `++ / ~+ / +~ / ++ / ~~ / ++` (invino, veritas) alternated root order.
+  Checked **every external's truth in every native model** against actual
+  membership in the corresponding unguarded stock program. One ground,
+  calls 0-5, exact ordered hashes, graph, variant maps, costs and criteria.
+* An unversioned two-flag root matched stock on the mixed FFTW conflict,
+  including diagnostic text, native costs and the restored solution.
+  `quantum-espresso@=1.0+veritas` selected, rejected and reselected the
+  offered FFTW hash as invino changed. Merely reversing flag spelling,
+  changing version or flag names, a third flag, mixed value kinds and
+  propagation all gave fresh controls. Existing rollback, cache, lifetime,
+  lost-guard, fixed-rule and ordinary partial-round tests also passed.
+* Ruff lint/format, project mypy, Python 3.8 grammar and whitespace passed
+  for the two Python files. Editor Pylance requests timed out. Independent
+  factory checks and the single small real sequence are pending.
