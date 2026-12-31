@@ -30,6 +30,9 @@ An equal objective, valid DAG or faster solve is not an exception.
   request through stock ASP. A proven [root conflict](maxsat-exact-conflicts.md), hard
   timeout or internal error raises instead. Setup-only and ASP cache hits
   need not run clingo.
+  Malformed root variants go to stock validation before worker startup,
+  even if there is no other contradiction (`test_native_invalid_variants_before_search`,
+  `test_proof_preserves_input_validation`).
   Check `fallback_reason`, `-d` or `solve --timers --stats`, not just SAT.
 
 ## Coverage by effective setting

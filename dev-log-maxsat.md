@@ -1007,3 +1007,20 @@ latency gain or incremental eligibility change. On the merged tree,
 29 tests passed in 27.06 s covering timeouts, retained symbols,
 diagnostics, interrupts, incremental edits, cache and MaxSAT retries.
 Ruff, format, mypy, Python 3.8 grammar, compilation and whitespace passed.
+
+## P3.51 - Validate original requests before expansion
+
+2026-12-31. Without another contradiction, `hdf5 mpi=neither` started
+the worker and raised a generic `ValueError` rather than stock's
+`InvalidVariantValueError`. `hdf5 mpi=yes,no` lost the package name.
+Moved the proof-only prevalidation to the common native round boundary,
+before worker startup. Invalid inputs go to clingo on the original
+requests; concrete inputs are not checked against current definitions.
+
+On `3775e3b11def` all four fresh error controls and the partial control
+hit the forbidden worker startup. After the change the four fresh cases
+matched stock's exception types and full messages, including the wrong
+FFTW precision and unknown M4 variant. No worker in any of the five.
+Ten focused live tests passed in 124.608 s including retained roots,
+reuse, partial retry, propagation and virtual guards. Ruff, scoped
+formatting, Python 3.8 grammar, compilation, mypy and whitespace passed.

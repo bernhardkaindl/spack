@@ -2601,16 +2601,11 @@ class Metadata:
         historical: Dict[str, List[Spec]] = {}
         for spec in spack.traverse.traverse_nodes(reusable):
             historical.setdefault(spec.name, []).append(spec)
-        conflict = self._mandatory_conflict(historical)
-        if conflict:
-            # A proof can precede ordinary validation of *other* requests.
-            for root in self.roots:
-                self.validate_root_variants(root)
-        return conflict
+        return self._mandatory_conflict(historical)
 
     def validate_root_variants(self, root):
-        """Leave input errors to clingo on the original requests, even for a proven conflict."""
-        if not root.variants:
+        """Leave input errors to clingo before a proof or candidate coercion can mask them."""
+        if root.concrete or not root.variants:
             return
         try:
             Spec.ensure_valid_variants(root, repo=self.repo)
@@ -4097,10 +4092,7 @@ def _locked_root_conflict(metadata, roots):
     ):
         return None
 
-    # Let clingo report malformed edits before domain expansion coerces Boolean values.
     repo = metadata.repo
-    metadata.validate_root_variants(request)
-
     pin = edge.spec
     name, wanted = next(iter(request.variants.items()))
     actual = pin.variants.get(name)
@@ -4234,6 +4226,9 @@ def solve_round(
         if native and not cache.externals:
             cache.read_package_rules()
         metadata = Metadata(requests, providers, toolchain, cache, partial=inventory is not None)
+        if native:
+            for root in roots:
+                metadata.validate_root_variants(root)
         context = metadata.cache.context
         config = context.config
         if metadata.dependency_requests and (

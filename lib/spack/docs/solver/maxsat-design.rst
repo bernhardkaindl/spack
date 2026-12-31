@@ -230,6 +230,13 @@ cannot establish parity.
 Validation boundary
 -------------------
 
+Before a proof or worker startup, check names and prevalidate nonempty
+variant values on every original abstract root, including in partial
+rounds. If no definition accepts a value, let clingo handle the original
+inputs. Otherwise candidate construction can turn a malformed Boolean
+into a generic value error or omit its package name. Do not revalidate
+concrete inputs against current variant declarations.
+
 Before a unified search, follow mandatory link/run edges breadth-first
 from explicit roots. Each incoming constraint must imply the next recipe
 guard, not merely intersect it or match the preferred release. Compare
@@ -247,8 +254,7 @@ Either path can be empty when the user requested the package directly.
 A single fresh root can also force a recipe conflict. Require that the
 explicit variant constraints imply both sides of the local directive
 without defaults. Report the recipe message and the requested values.
-Do not apply today's recipe conflicts to historical candidates. Validate
-variant names and values on all roots before reporting either proof.
+Do not apply today's recipe conflicts to historical candidates.
 
 Stop after three edges per path or 512 distinct constraints. These bounds
 limit proof discovery, not the solver's search. Do not follow build-only

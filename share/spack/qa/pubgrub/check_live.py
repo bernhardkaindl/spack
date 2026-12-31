@@ -1910,6 +1910,28 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertIn("validation", solver.fallback_reason)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_invalid_variants_before_search(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for root, error in (
+                ("hdf5 mpi=neither", spack.variant.InvalidVariantValueError),
+                ("hdf5 mpi=yes,no", spack.variant.MultipleValuesInExclusiveVariantError),
+                ("fftw precision=invalid", spack.variant.InvalidVariantValueError),
+                ("m4+unknown", spack.variant.UnknownVariantError),
+            ):
+                with self.subTest(root=root):
+                    with self.assertRaises(error) as stock:
+                        reference([root], duplicates="minimal")
+                    with self.assertRaises(error) as native:
+                        solver.solve([Spec(root)])
+                    self.assertEqual(str(native.exception), str(stock.exception))
+            with self.assertRaisesRegex(spack.variant.InvalidVariantValueError, "neither"):
+                list(solver.solve_in_rounds([Spec("m4"), Spec("hdf5 mpi=neither")]))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_explicit_recipe_conflict(self):
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"
