@@ -11,11 +11,14 @@ a regression, even at equal cost.
 **Production priority: improve the existing clingo path first.**
 The [stock branch series](#stock-clingo-production-series) starts from
 upstream `c43c00b73ec7`, not the experimental solver branch. It begins
-with a private reproducer. Setup work matters even on a hit: the clean
-HPC100 repeat spent **6.616 of 9.885 API seconds** generating ASP.
+with a private reproducer. On 5.5.0 the series finished the HPC100 MPI
+conflict about **4.9 s sooner** in both uncached CLI pairs with identical
+output. Successful HPC100 waits were mixed. The newest layer fixes
+[silent reuse of a suboptimal answer after a timeout](dev-log-stock-timeout-cache.md).
 [Corrected clingo 6](#can-a-different-clingo-build-help-a-stuck-solve)
-is useful for diagnosing native stalls, not those hits. It did not
-consistently beat 5.5.0 and can select different variants at equal cost.
+is worth testing on a captured native stall, not recommending as a
+blanket upgrade. It used less memory but **lost all six CLI pairs**
+on this series and can select different variants at equal cost.
 
 * **MaxSAT** is the strongest candidate for a new, expensive solve. In
   the [latest factory comparison](#shipped-settings-time-to-the-answer)
@@ -68,10 +71,28 @@ timing boundaries or add speedups across workloads.
 6. [Native startup](dev-log-stock-native-wait.md), `solver/stock-native-wait`
    (`21aa83b84497`): distinguish time inside the asynchronous solve call
    from waiting on its handle. No change to timeout policy.
+7. [Safe retries](dev-log-stock-timeout-cache.md), `solver/stock-timeout-cache`
+   (`f6a31e1c6433`): return an allowed best-effort answer to its caller
+   without caching it as complete. Ignore incomplete entries from older
+   Spack. Verified real cache replacement across 5.5 and corrected 6 in
+   **both** directions. The [experimental port](dev-log-p377-timeout-cache.md)
+   covers clingo retries and incremental caches too.
 
 These are separate review branches on the fork, not upstream defaults.
-**The reproducer is useful now. The performance changes are not a general
-speedup.** In a [15-request comparison](dev-log-stock-waits.md) on
+The combined selection passed **76 tests on each** of 5.5.0 and corrected
+6, including compiler reuse and replay. The [buffer lifetime candidate](dev-log-stock-buffer-checks.md)
+is **not** in the series. Its conflict peak RSS savings (1.418% and
+1.417%) missed the 3% target; the 9.73% saving on a hit was one sample.
+
+**Change Spack, hold clingo 5.5.0 fixed.** In [eight uninstrumented CLI launches](dev-log-stock-waits.md#follow-up-untraced-cli-waits-with-warm-indexes-and-no-answer-cache)
+with warm indexes and the answer cache off, upstream and `21aa83b84497`
+matched on every output byte and exit code. In opposite orders, the
+series took **0.216 s longer and 0.962 s less** on HPC100. It took
+**4.900 and 4.933 s less** on the MPI conflict, including **4.338 s less
+after the preview** each time. This measures the combined changes, not
+one layer or a general speedup.
+
+In the earlier [15-request comparison](dev-log-stock-waits.md) on
 clingo 5.5.0, the first four layers matched upstream on generated input,
 ordered winners, complete graphs, cache routes and the full MPI report.
 Seconds from launch to specs or printed exception; tracing off. The two
@@ -95,11 +116,13 @@ held every model, or the [component tests](#shared-clingo-setup-and-driver-memor
 
 ### Can a different clingo build help a stuck solve?
 
-**Yes, as a controlled comparison, not an unqualified upgrade.** The CI pin
+**Yes, as a controlled comparison, not an unqualified upgrade.** The
+experimental CI pin
 [spack/spack#53554](https://github.com/spack/spack/pull/53554) is
 `6.0.0.post93`, which *predates* the regression in `.post94` and `.post95`.
-The [potassco/clingo#738](https://github.com/potassco/clingo/issues/738)
-correction is in clasp, independent of
+It avoids the bug; it does not contain the fix or set a user default.
+The fix for [potassco/clingo#738](https://github.com/potassco/clingo/issues/738)
+is in [clasp](https://github.com/potassco/clasp/commit/6563e046f52319db57576aab4f57e00f85bf9bfd), independent of
 [spack/spack#53553](https://github.com/spack/spack/pull/53553).
 On 2026-12-31 the newest TestPyPI wheel was still `.post95`, and clingo
 `wip-20` still pinned the older clasp. Our [fixed source build](dev-log-stock-fixed6.md)
@@ -115,9 +138,27 @@ not just costs. A hit, Python setup or an unchanged lock cannot benefit
 from a different native solver. This is stock solving, **not** the
 incremental backend.
 
-**No demonstrated reason to prefer clingo 6 for speed.** On
-[unchanged upstream](dev-log-stock-measurements.md#clingo-6-comparison),
-these are cold **API seconds** from parsing to concrete specs or the
+**Change clingo, hold Spack fixed.** [Twelve uninstrumented launches](dev-log-stock-waits.md#follow-up-clingo-550-versus-corrected-6-on-the-same-retained-stack)
+on `f6a31e1c6433`, two reversed pairs per workload. Means from launch to
+exit, including output. Warm compiler and recipe indexes, no answer cache,
+no tracing. Ratio = 5.5.0 / corrected 6. RSS change compares mean process
+peaks. These are small samples, not a prediction for another machine.
+
+| Request | 5.5.0 (s) | Corrected 6 (s) | Ratio | V6 wait | V6 peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M4 | 13.514 | 14.613 | 0.925x | +8.1% | -9.9% |
+| HPC100 | 37.442 | 41.852 | 0.895x | +11.8% | -6.5% |
+| HPC100 MPI conflict | 39.237 | 41.452 | 0.947x | +5.6% | -6.5% |
+
+5.5.0 finished sooner in every pair. V6 cut the wait **after** the first
+error from 4.478 to 2.207 s, but that error arrived **4.485 s later**.
+Successful JSON matched exactly. Both V6 reports moved the explicit
+`netcdf-c+mpi` cause from last to first among siblings in explanation
+five. Every other byte matched. These timings are not a comparison
+between incremental and ordinary solving.
+
+**[Control on unmodified Spack](dev-log-stock-measurements.md#clingo-6-comparison).**
+These are cold **API seconds** from parsing to concrete specs or the
 reported exception. One observation per cell; Python bytecode availability
 differed, so startup is excluded here. Ratios use 5.5.0 as reference.
 
@@ -134,25 +175,20 @@ reports were not byte-identical to 5.5. The slow fixed conflict also
 spent longer in Python setup; this is not an isolated clasp effect.
 All successful repeats hit the cache without importing clingo.
 
-**Fresh CLI, warm indexes, answer cache disabled.** On the same stock
-tree `aeaa4854de88`, [two reversed pairs](dev-log-stock-warm-cli.md)
-per request, mean launch-to-exit seconds including output:
-
-| Request | 5.5.0 | Fixed 6 | Ratio | Output |
-| --- | ---: | ---: | ---: | --- |
-| HPC100 | 40.405 | 40.021 | 1.01x | Identical JSON; each build won once |
-| HPC100 MPI conflict | 38.103 | 40.206 | 0.95x | V6 slower twice; one cause reordered |
-
-V6 loaded and grounded faster but spent longer in search. These eight
-processes **all** invoked clingo. They compare builds, not the effects
-of changing Spack.
+In [earlier traced CLI pairs](dev-log-stock-warm-cli.md) on `aeaa4854de88`,
+V6 loaded and grounded faster but spent longer in search. Each build
+won one HPC100 pair; 5.5.0 won both conflict pairs. Keep these timings
+separate from the uninstrumented measurements above.
 
 **Equal costs are not sufficient.** On unchanged upstream, [six of eight
 targeted mock requests](dev-log-stock-version-ties.md) changed variant
 values and hashes between 5.5.0 and either V6 build, despite identical
 programs, rules and costs. All 24 upstream vs stock-series comparisons
 at a **fixed** binding matched. Builtin `zlib+optimize` matched across
-builds too. The mock cases test tied optima, not how often users hit them.
+builds too. In the [builtin openPMD/HDF5 control](dev-log-stock-real-ties.md),
+all six searches across three builds and two duplicate strategies matched
+on 88 nodes, 650 edges and 475 variant values. Neither sample measures
+how often users encounter a changed choice.
 
 **Changing Spack, holding corrected V6 fixed:** the [display change](dev-log-stock-display.md)
 reduced returned symbols from 666,101 to 101,615. In [two live pairs](dev-log-stock-measurements.md#live-fixed-clingo-6-display-change--hpc100-mpi-conflict)
@@ -185,7 +221,9 @@ of user commands. MaxSAT itself got faster on the second HPC100 request;
 stock got faster by much more.
 
 * **A solve with a cached answer.** Stock still generates the problem
-  and reconstructs the graph, but skips grounding and search. The
+  and reconstructs the graph, but skips grounding and search. A clean
+  [HPC100 repeat](dev-log-stock-measurements.md) spent **6.616 of 9.885
+  API seconds** generating ASP. The
   [key](lib/spack/spack/solver/asp.py) covers the ordered ASP and rule
   text, not just the command line. A repeated `spack solve`, a forced
   reconcretization or [restoring an earlier edit](dev-log-p341-cache-qa.md)
@@ -219,7 +257,9 @@ HPC100.
 
 [P3.72 observations](dev-log-p372-shipped.md) on the experimental
 integration `b4269d15b874`, including [P3.76 eligibility checks](dev-log-p376-validated.md).
-These are **not** timings of the upstream-based series above.
+These predate the [P3.77 completion check](dev-log-p377-timeout-cache.md);
+none of the measured requests timed out. These are **not** timings of
+the upstream-based series above.
 One cold request and one identical repeat per factory, separate processes,
 empty install store, configured compilers, `reuse: true`, answer cache
 enabled. Wall starts before Python and ends at the concrete specs. It
@@ -265,34 +305,31 @@ completed solve, not a production cache or a new stock comparison.
 
 ### Shipped settings: repeating a failed request
 
-[P3.62](dev-log-p362-clingo-failure.md), `3a732b51b9ad`: change just the
-HPC100 HDF5 root to `hdf5~mpi`, keeping `netcdf-c+mpi`. One cold and one
-repeat per clingo factory, from launching `spack python` to catching the
-fully diagnosed exception. This is a different boundary from the success
-table and the cache-disabled MaxSAT proof below.
+[Same revision and settings as the success table](dev-log-p372-shipped.md#follow-up--three-way-hpc100-conflict-at-the-exception-boundary).
+Changed only the HPC100 HDF5 root to `hdf5~mpi`, keeping `netcdf-c+mpi`.
+One cold and one repeat per factory, from launching `spack python` to
+catching the exception, **not** CLI exit. Ratios compare observed waits
+for **different amounts of diagnostic information**.
 
-| Request | Stock (s) | Incremental (s) | Ratio |
-| --- | ---: | ---: | ---: |
-| Cold | 42.089 | 42.763 | 0.98x |
-| Repeat | 37.419 | 38.760 | 0.97x |
+| Request | Stock (s) | MaxSAT (s) | Ratio | Incremental (s) | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 40.723 | 6.927 | 5.879x | 41.792 | 0.974x |
+| Repeat | 37.113 | 2.279 | 16.285x | 36.345 | 1.021x |
 
-**Four answer-cache misses, no stores.** Both repeats read warm recipe
-indexes and compiler information, but still loaded, grounded and solved
-the primary program, then ran a second control to explain the failure.
-The `one_of` guard selected fresh clingo both times. All four matched
-on the 609,132 winning symbols, preview, causes, stderr and full exception.
-Stock spent 26.125 s on primary loading, grounding and solving on repeat.
-That is not a measured cache saving. The [failure reuse constraints](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request)
-exclude timeouts and incomplete solves; the success-cache key alone
-does not identify an equivalent diagnostic.
+**Four clingo misses, no stores.** All four requests ran primary search
+and secondary diagnosis. The `one_of` guard chose fresh clingo both
+times. The 609,132 ordered winning symbols, preview, causes, stderr
+and full exception matched. Cold plus repeat was **77.836 s stock vs
+78.137 s incremental**. Warm indexes do not avoid these searches.
 
-[MaxSAT at P3.66](dev-log-p366-shipped.md#hpc100-conflict--maxsat-only)
-took **7.607 / 2.408 s** cold / repeat at the same exception boundary.
-Both runs proved the opposing HDF5 MPI settings from the original roots
-and the NetCDF edge, without worker startup, clingo retry or answer cache.
-Historical stock / MaxSAT ratios are 5.53x / 15.54x. These were **not**
-concurrent pairs or identical reports: native showed one decisive
-conflict; stock printed six errors with additional paths.
+**MaxSAT proved one conflict**, the mandatory NetCDF dependency on
+`hdf5+mpi`. It raised a 214-byte exception without printing, starting a
+worker, retrying clingo or touching the answer cache. Stock printed
+six errors with additional paths and raised a 1,861-byte exception.
+This is not an equivalent-report speedup or a general UNSAT result.
+The [failure reuse constraints](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request)
+exclude timeouts and incomplete solves; a success-cache key alone cannot
+identify an equivalent diagnostic.
 
 [P3.65's stock-only replay experiment](dev-log-p365-clingo-diagnostic-replay.md)
 reproduced the full diagnosis at two Python hash seeds, including the
@@ -548,11 +585,31 @@ ASP join changed the printed explanation and was rejected.
 For the upstream-based branches, start with the [stock instructions](dev-log-stock-trace.md).
 Capture the original request **before** switching builds. Review the
 event log first; share input dumps privately only after inspecting them.
+These flags start at `solver/stock-trace`, not unmodified upstream.
+
+```bash
+spack solve --trace-dir slow-run hdf5+mpi
+spack -c concretizer:concretization_cache:enable:false solve --trace-dir private-run --dump-inputs hdf5+mpi
+spack python -m spack.solver.replay private-run/clingo-0001
+```
+
+Substitute the original specs and use new directories under a trusted
+parent. The first command records phases only. The second captures
+the native problem; a stop during Python setup leaves nothing to replay.
+For a locked environment, trace `concretize` on a copy instead. Only
+replay trusted inputs. To try another build, repeat the last command in
+a fresh, isolated Python environment; check the versions printed by
+replay. Use an external time limit for a suspected stall.
+
 On [stock-native-wait](dev-log-stock-native-wait.md), a one-second
 timeout on satisfiable HPC100 took **5.240 s** just to get a handle from
 `clingo.solve`, then **0.000609 s** to report `clingo.timeout`. Both
 builds finished the same captured program without the Spack timeout.
 The configured timeout is not a wall-clock limit on the command.
+With `error_on_timeout: false`, a `clingo.timeout` followed by `complete`
+can mean a best-effort answer. On older Spack, **disable the answer cache
+when retrying**, even after switching builds. [The fix](dev-log-stock-timeout-cache.md)
+does not rewrite existing lockfiles.
 
 The rest of this section describes the experimental branch.
 

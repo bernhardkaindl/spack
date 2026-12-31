@@ -116,6 +116,13 @@ successful request changed by +0.216 and -0.962 s. The conflict finished
 4.900 and 4.933 s sooner, including 4.338 s less after the preview in
 each pair. This measures the combined changes, not one specific layer.
 
+Holding `f6a31e1c6433` fixed and [changing only the binding](../../../../dev-log-stock-waits.md#follow-up-clingo-550-versus-corrected-6-on-the-same-retained-stack)
+gave a different result. Legacy 5.5.0 finished sooner than corrected 6
+in both orders for M4, HPC100 and the MPI conflict. V6 used less peak
+memory and halved the interval after the preview, but reached the
+preview 4.485 s later on average. Measure the wait **to** the preview
+and **to exit**, not just the faster explanation phase.
+
 ### Earlier component measurements
 
 Python 3.12.3, bootstrapped clingo 5.5.0, Linux, builtin packages, six

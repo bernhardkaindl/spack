@@ -491,6 +491,9 @@ more callbacks and reordered one printed cause traversal. In the
 explanation rules **before opening** the backend to avoid displaying
 unrelated facts. All APIs close the backend before grounding. Neither
 this change nor the clasp fix makes guarded edits safe on tied optima.
+In the [uncached CLI comparison](../../../../dev-log-stock-waits.md#follow-up-clingo-550-versus-corrected-6-on-the-same-retained-stack)
+on `f6a31e1c6433`, corrected 6 used less peak memory but took longer than
+5.5.0 in all six pairs. All twelve commands used ordinary clingo.
 
 Even **fresh** controls can change the selected graph when the binding
 changes. [Six mock requests](../../../../dev-log-stock-version-ties.md)
