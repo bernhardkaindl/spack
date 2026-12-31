@@ -170,3 +170,115 @@ Rechecked the mock JSON: eight of ten guards changed, diagnostic 415
 bytes. `bin/spack -m python share/spack/qa/check_clingo_optima.py -v`:
 **4 passed in 2.727 s**, including the expected pair of printed zlib
 conflicts. Ruff check, format check and Python 3.8 grammar passed.
+
+## 2026-12-31 - one builtin A/B/A at `f74cd8d81f5e`
+
+**A proof was possible for this stream. Keep the production exclusion.**
+One serial pair, stock first, in separate `bin/spack python` processes,
+nice 19, 95 s and 6 GiB per process, 15 s solve timeout with errors
+enabled. Same 5.5.0 LEGACY `clingo.Control`, compiler, recipes, empty
+store, private config and hash seed as above. No answer cache, installed
+inventory, retry or fallback. Only the QA process replaces the stock
+loader and wraps its grounded control. It performs **one native main
+solve per request**, not a fresh solve followed by `optN`.
+
+A = `m4@1.4.20+sigsegv`, B = `m4@1.4.20~sigsegv`. Configured an active
+`one_of: ["+sigsegv", "~sigsegv"]` on m4. Both inputs emitted that
+two-member group, plus cairo (2), fujitsu-mpi (3), intel-oneapi-mkl (4)
+and openmpi (2). All were group 0 on their respective packages. The
+production `_prepare` check declined **before grounding** on every
+request. The following guarded times are **not** what selecting
+`clingo-incremental` currently delivers.
+
+### Outcome and overhead
+
+* **3/3 exact matches.** Compared the ordered input, raw sorted ASP
+  (14,036,127 / 14,036,129 / 14,036,127 bytes) and rule text, full
+  model passed to the stock error handler (296/270/296 symbols as
+  multisets), SAT status, all 37 costs, criteria, both `hash` selections
+  (gcc and glibc), ordered root hashes, all node records, variants and
+  edges. No extra unrepresented dependencies. A had 9 nodes, 26 variant
+  entries and 29 edges, root `mihraaerag`; B had 8/25/23, root
+  `vtvbyciaik`. `sigsegv` and libsigsegv went off and back on.
+* Nonzero costs by zero-based index: A `2:1 14:5 26:11 30:4 32:1
+  33:4 36:66`; B `1:1 2:1 14:4 26:11 30:4 32:1 33:4 36:55`.
+  The initial A and restoration matched within each process too.
+* Three stock controls, one QA control, one QA grounding. On A,
+  guards 0,3,5,6,8,9 of ten were true; on B 1,2,4,7,8,9; restoration
+  exactly reversed the eight changes. Checked inside the native model.
+  The signed clauses contained 134,344 / 118,909 / 118,909 literals.
+  Each QA call exhausted with one proved model. Native callback counts
+  were **not** equal: two stock vs three `optN` per request. Only the
+  first proved model is passed on, so this is not a claim of `nmodels`
+  parity.
+
+Seconds, wall from the factory request timer, including setup, excluding
+process startup, export and comparison. `Tail` is **included** in solve.
+
+| Request | Stock wall | Ground | Solve | QA wall | Ground | Solve | Tail | Stock / QA call |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| A | 13.802 | 4.589 | 4.535 | 12.154 | 4.164 | 4.108 | 0.164 | 0 / 0 |
+| B | 12.457 | 5.183 | 4.399 | 2.873 | - | 0.841 | 0.139 | 0 / 1 |
+| A | 11.959 | 4.970 | 4.481 | 3.009 | - | 0.767 | 0.121 | 0 / 2 |
+| **Total** | **38.219** | **14.743** | **13.415** | **18.037** | **4.164** | **5.715** | **0.423** | |
+
+QA preflight plus partition 0.842 s, assignments 0.225 s. Setup
+7.048 vs 5.854 s and load 2.611 vs 0.798 s. The 0.423 s tail includes
+the callback, block construction, remaining search and statistics. It
+does **not** isolate the extra cost of `optN` before the first proved
+callback. These correlated edits and warmup differences do not estimate
+an average speedup. The measurement observer kept references to all
+three stock controls to check identity; do not compare peak memory.
+
+### Reproduction
+
+With the isolated settings above, run this snippet as a private file
+twice with the worktree `bin/spack python`, first with argument `stock`,
+then `proof`. Use a new private directory; the JSON is not for sharing.
+The helper uses the existing [factory recorder](share/spack/qa/clingo_incremental.py)
+and adds the complete sorted symbol list. This minimal reproduction
+checks the ASP ID; the run above also retained and compared the input
+text itself and checked the emitted group memberships.
+
+```python
+import json
+import pathlib
+import runpy
+import sys
+
+import spack.context
+
+qa = runpy.run_path("share/spack/qa/check_clingo_optima.py")
+policy = [{"one_of": ["+sigsegv", "~sigsegv"]}]
+assert sys.argv[1] in ("stock", "proof")
+proof = sys.argv[1] == "proof"
+with spack.context.default().config.override("packages:m4:require", policy):
+    rows = qa["aba"]("m4@1.4.20+sigsegv", "m4@1.4.20~sigsegv", guarded=proof)
+assert [r["call"] for r in rows] == ([0, 1, 2] if proof else [0, 0, 0])
+for row in rows:
+    print(row["wall_s"], row["phase_s"], row.get("tail_s"), row.get("block"))
+answers = json.loads(json.dumps([r["outcome"] for r in rows]))
+assert answers[0] == answers[2]
+reference = pathlib.Path(__file__).with_name("stock.json")
+if proof:
+    assert answers == json.loads(reference.read_text())
+else:
+    with reference.open("x") as stream:
+        json.dump(answers, stream)
+```
+
+### Decision
+
+The certificate is for **one assignment** of an already fixed program
+with the current signature-only `display.lp` and stock diagnostic inputs.
+It is not a proof of the guard rewrite, serialization order or exact
+tie-breaking in general. A later edit needs its own proof. Never
+publish or cache a candidate before completion. Discard on ambiguity,
+unsupported input, timeout, cancellation or failed validation. A real
+fallback would still need to pay for stock after a failed attempt.
+
+Even a small root needed a six-figure clause. Two witnesses bound the
+enumeration, **not** the cost of ruling out a second one. Virtual-version
+differences alone can cause conservative declines; in particular the
+100-root MPI stream may still be excluded. No 100-root solve, production
+change or recovery of the historical p332 win. Stop here.
