@@ -2552,6 +2552,81 @@ class BuiltinRecipes(unittest.TestCase):
         self.assertEqual(failure, "clingo process failed: signal 11")
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_concretization_cache(self):
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        config = spack.config.CONFIG
+        fetch = asp.ConcretizationCache.fetch
+        store = asp.ConcretizationCache.store
+        events = []
+
+        def read(cache, problem):
+            self.assertEqual(cache.root.parent, pathlib.Path(directory))
+            answer, stats = fetch(cache, problem)
+            events.append("miss" if answer is None else "hit")
+            return answer, stats
+
+        def write(cache, problem, answer, statistics):
+            self.assertEqual(cache.root.parent, pathlib.Path(directory))
+            events.append("store")
+            store(cache, problem, answer, statistics)
+
+        def solve(solver, text, route, *, retry=False):
+            request = Spec(text)
+            out = io.StringIO() if retry else None
+            with patch.object(encoding, "maxsat_worker", wraps=encoding.maxsat_worker) as worker:
+                result, timer, stats = solver.solve_with_stats([request], out=out)
+            self.assertEqual(worker.called, route == "native")
+            if route == "native":
+                self.assertEqual(events, [])
+                self.assertIsNone(solver.fallback_reason)
+                self.assertGreater(stats["ipc_bytes"], 0)
+                self.assertGreater(stats["rounds"], 0)
+            else:
+                self.assertEqual(events, ["miss", "store"] if route == "miss" else ["hit"])
+                self.assertEqual("solve" in timer.phases, route == "miss")
+                self.assertIn("construct_specs", timer.phases)
+                self.assertIn("summary", stats)
+                if retry:
+                    self.assertEqual(solver.fallback_reason, "ASP program requested")
+                    self.assertTrue(out.getvalue())
+            events.clear()
+            (root,) = result.specs
+            self.assertTrue(root.concrete)
+            self.assertEqual(request, Spec(text))
+            self.assertIs(result.specs_by_input[request], root)
+            self.assertIs(root.variants["sigsegv"].value, request.variants["sigsegv"].value)
+            return (root.dag_hash(), graph(result.specs)), stats
+
+        on, off = "m4+sigsegv", "m4~sigsegv"
+        with tempfile.TemporaryDirectory() as directory, spack.store.use_store(
+            pathlib.Path(directory) / "store"
+        ), config.override("concretizer:reuse", False), config.override(
+            "concretizer:duplicates:strategy", "minimal"
+        ), config.override(
+            "concretizer:concretization_cache", {"enable": True, "url": directory}
+        ), patch.object(asp.ConcretizationCache, "fetch", read), patch.object(
+            asp.ConcretizationCache, "store", write
+        ):
+            context = spack.context.default()
+            with config.override("concretizer:solver", "clingo"):
+                stock = spack.solver.create_solver(context=context)
+                first, stats = solve(stock, on, "miss")
+                self.assertEqual(solve(stock, on, "hit"), (first, stats))
+            with config.override("concretizer:solver", "maxsat"):
+                solver = spack.solver.create_solver(context=context)
+                self.assertEqual(solve(solver, on, "native")[0], first)
+                changed, _ = solve(solver, off, "native")
+                self.assertNotEqual(changed[0], first[0])
+                # Request ASP output to retry without changing the stock problem or settings.
+                self.assertEqual(solve(solver, on, "hit", retry=True), (first, stats))
+                second, other_stats = solve(solver, off, "miss", retry=True)
+                self.assertEqual(second, changed)
+                self.assertEqual(solve(solver, on, "hit", retry=True), (first, stats))
+            with config.override("concretizer:solver", "clingo"):
+                stock = spack.solver.create_solver(context=context)
+                self.assertEqual(solve(stock, off, "hit"), (second, other_stats))
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_factored_targets(self):
         host = spack.spec.ArchSpec.default_arch().target
         if host == host.family:
