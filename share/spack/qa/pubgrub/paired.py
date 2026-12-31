@@ -52,6 +52,7 @@ HPC["target-10"] = 10
 HPC["target-100"] = 100
 HPC["jupyter-control"] = HPC["jupyter-conflict"] = 100
 HPC["fftw-control"] = HPC["fftw-quad"] = HPC["fftw-exact"] = 100
+HPC["fftw-split"] = HPC["fftw-split-control"] = 100
 ENGINES = ("clingo", "pubgrub")
 # The standalone adapter and Spack render the same concrete spec differently.
 NODE_FIELDS = ("package", "version", "target", "external", "variants", "edges")
@@ -144,7 +145,7 @@ def trial(
         elif case.startswith("jupyter-"):
             command.extend(("--jupyter", case.split("-")[1]))
         elif case.startswith("fftw-"):
-            command.extend(("--fftw", case.split("-")[1]))
+            command.extend(("--fftw", case.split("-", 1)[1]))
     else:
         command.extend(("--roots", *CASES[case]))
     # Trials run serially. Include the Spack interpreter and its reaped worker
@@ -259,10 +260,10 @@ def same_factory_conflict(case, clingo, native):
     if clingo["status"] != "unsat" or native["status"] != "unsat":
         return False
     reference, proof = clingo.get("diagnostic", ""), native.get("diagnostic", "")
-    if case == "fftw-quad":
-        root = "fftw+mpi precision:=quad"
+    if case in ("fftw-quad", "fftw-split"):
+        root = "fftw precision:=quad" if case == "fftw-split" else "fftw+mpi precision:=quad"
         message = "fftw: Quad precision is not supported in MPI"
-        return (
+        if not (
             root in clingo["roots"]
             and message in reference
             and message in proof
@@ -271,6 +272,17 @@ def same_factory_conflict(case, clingo, native):
             and "conflict is triggered when precision=quad" in reference
             and f"'{root}' was requested explicitly" in proof
             and "'fftw' conflicts with 'precision=quad' when '+mpi'" in proof
+        ):
+            return False
+        if case == "fftw-quad":
+            return True
+        return (
+            "pfft" in clingo["roots"]
+            and "pfft requested explicitly" in reference
+            and "pfft depends on fftw+mpi+pfft_patches" in reference
+            and "'pfft' was requested explicitly" in proof
+            and "'pfft' requires 'fftw+mpi+pfft_patches'" in proof
+            and "'fftw+mpi+pfft_patches' was requested explicitly" not in proof
         )
     if case == "fftw-exact":
         # Stock names the excluded value but does not print its dependency path.
@@ -364,6 +376,31 @@ def same_dag(clingo, pubgrub):
         for r in (clingo, pubgrub)
     ]
     return "same DAG" if graphs[0] == graphs[1] else "different graphs"
+
+
+def split_fftw_control(clingo, native):
+    """PFFT must link to the explicit FFTW root with both of its required flags."""
+    if not native.get("worker_starts") or not native.get("ipc_bytes"):
+        return "missing MaxSAT worker evidence"
+    check = same_dag(clingo, native)
+    if check != "same DAG":
+        return check
+    request = "fftw precision:=double,float"
+    if request not in clingo["roots"]:
+        return "missing FFTW control input"
+    key = clingo["root_hashes"][clingo["roots"].index(request)]
+    fftw = clingo["nodes"][key]
+    pfft = clingo["nodes"][clingo["root_hashes"][-1]]
+    if not (
+        pfft["package"] == "pfft"
+        and fftw["package"] == "fftw"
+        and any(child == key for child, _, _ in pfft["edges"])
+        and fftw["variants"].get("mpi") is True
+        and fftw["variants"].get("pfft_patches") is True
+        and fftw["variants"].get("precision") == ["double", "float"]
+    ):
+        return "missing PFFT dependency or FFTW variants"
+    return check
 
 
 def quality(record):
@@ -565,8 +602,19 @@ def agreement(case, clingo, pubgrub):
                 if check != "same DAG":
                     return f"root {i} ({left['root']}): {check}"
             return "same DAG"
+    if factory and case in ("fftw-split", "fftw-split-control"):
+        roots = clingo["roots"]
+        if len(roots) != 101 or roots[-1] != "pfft":
+            return "unexpected PFFT inputs"
+        if clingo.get("worker_starts") != 0:
+            return "unverified stock worker count"
+        if case == "fftw-split-control":
+            return split_fftw_control(clingo, pubgrub)
+        if pubgrub.get("worker_starts") != 0:
+            return "expected proof without worker startup"
     if factory and (
-        "unsat" in (clingo["status"], pubgrub["status"]) or case in ("fftw-quad", "fftw-exact")
+        "unsat" in (clingo["status"], pubgrub["status"])
+        or case in ("fftw-quad", "fftw-exact", "fftw-split")
     ):
         if same_factory_conflict(case, clingo, pubgrub):
             return "same conflict"

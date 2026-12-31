@@ -3019,6 +3019,84 @@ class BuiltinRecipes(unittest.TestCase):
                 incomplete = dict(native, diagnostic=proof.replace(missing, ""))
                 self.assertFalse(check(case, stock, incomplete))
 
+    def test_factory_split_fftw_evidence(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+        roots = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["ROOTS"]
+        quad = "fftw precision:=quad"
+        roots[roots.index("fftw")] = quad
+        roots.append("pfft")
+        reference = (
+            "fftw: Quad precision is not supported in MPI\n"
+            "conflict is triggered when precision=quad\n"
+            "fftw precision:=quad requested explicitly\n"
+            "conflict constraint +mpi\n"
+            "pfft depends on fftw+mpi+pfft_patches\n"
+            "pfft requested explicitly"
+        )
+        stock = dict(
+            status="unsat",
+            backend="clingo",
+            worker_starts=0,
+            eligible_hashes=[],
+            roots=roots,
+            settings={"unify": True},
+            diagnostic=reference,
+            spack="test",
+            recipes="test",
+            python="test",
+            arch="test",
+            clingo="test",
+        )
+        proof = live.Metadata([quad, "pfft"], None, None).proven_root_conflict([])
+        native = dict(stock, engine="maxsat-factory", backend="maxsat", diagnostic=proof)
+        check = functools.partial(paired["agreement"], "fftw-split")
+        self.assertEqual(check(stock, native), "same conflict")
+        for line in reference.splitlines():
+            with self.subTest(missing=line):
+                incomplete = dict(stock, diagnostic=reference.replace(line, ""))
+                self.assertNotEqual(check(incomplete, native), "same conflict")
+        for cause in (
+            "Quad precision is not supported in MPI",
+            "'precision=quad' when '+mpi'",
+            "'fftw precision:=quad' was requested explicitly",
+            "'pfft' was requested explicitly",
+            "'pfft' requires 'fftw+mpi+pfft_patches'",
+        ):
+            with self.subTest(missing=cause):
+                incomplete = dict(native, diagnostic=proof.replace(cause, ""))
+                self.assertNotEqual(check(stock, incomplete), "same conflict")
+        for change in (
+            {"worker_starts": 1},
+            {"worker_starts": None},
+            {"fallback_reason": "worker failure"},
+            {"diagnostic": proof + "\n'fftw+mpi+pfft_patches' was requested explicitly."},
+        ):
+            with self.subTest(change=change):
+                self.assertNotEqual(check(stock, dict(native, **change)), "same conflict")
+
+    def test_factory_split_fftw_control(self):
+        paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
+        check = paired["split_fftw_control"]
+        node = dict(version="1", target="zen2", external=False)
+        variants = dict(mpi=True, pfft_patches=True, precision=["double", "float"])
+        fftw = dict(node, package="fftw", variants=variants, edges=[])
+        pfft = dict(node, package="pfft", variants={}, edges=[("f", dt.DEFAULT, [])])
+        stock = dict(
+            status="sat",
+            roots=["fftw precision:=double,float", "pfft"],
+            root_hashes=["f", "p"],
+            nodes={"f": fftw, "p": pfft},
+        )
+        native = dict(stock, worker_starts=1, ipc_bytes=100)
+        self.assertEqual(check(stock, native), "same DAG")
+        self.assertNotEqual(check(stock, dict(native, worker_starts=0)), "same DAG")
+        changed = dict(fftw, variants=dict(variants, pfft_patches=False))
+        mismatch = dict(native, nodes={"f": changed, "p": pfft})
+        self.assertEqual(check(stock, mismatch), "variant regression: fftw")
+        # Even two identical graphs are insufficient if neither imposes the FFTW edge.
+        pfft["edges"] = []
+        self.assertNotEqual(check(stock, native), "same DAG")
+
     def test_factory_reports_process_failure(self):
         paired = runpy.run_path(str(pathlib.Path(__file__).with_name("paired.py")))
         with patch.object(subprocess, "Popen") as start:

@@ -99,3 +99,23 @@ failures avoided worker startup (17.60x and 16.09x stock / native process
 wall). The compatible control did require search: 53 exchanges and 13
 domain restarts for the same 395-node DAG, at 1.87x. The failure ratios
 do not measure the speed of MaxSAT search.
+
+### PFFT as the second source at 101 roots
+
+`fftw-split` replaces HPC100's FFTW root with `fftw precision:=quad`
+and appends `pfft`. Unlike `fftw-quad`, **no explicit FFTW request sets
+MPI**. Require both requests, PFFT's `fftw+mpi+pfft_patches` edge, the
+two conflict predicates and FFTW's recipe message in both explanations.
+Reject a clingo retry, a worker launch or a proof that presents the edge
+as an explicit request. Stock also lists an AMReX path; it is not needed
+to force this conflict.
+
+`fftw-split-control` changes only precision to `:=double,float`. Require
+worker startup and IPC, the same complete typed graph and actual reuse
+decisions, and a direct PFFT edge to the requested MPI-enabled FFTW with
+PFFT patches. Run the command above with each case name and `--pairs 1`
+when taking a separate measurement lock for each pair. In
+[two pairs per case](../../../../dev-log-p358-split-fftw.md) the proof
+avoided search (16.55× stock / native median process wall); the compatible
+396-node graph required search (1.82×). These results use fresh builds,
+not historical FFTW or PFFT recipes.

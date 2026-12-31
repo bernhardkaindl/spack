@@ -55,8 +55,9 @@ completed solve, not a production cache or a new stock comparison.
 ## Fresh MaxSAT vs stock, answer cache off
 
 [P3.42](dev-log-p342-maxsat-perf.md) at `4b06b02c8c30`,
-[P3.44](dev-log-p344-search-pairs.md) at `b32e3e5b508c` and
-[P3.47](dev-log-p347-fftw-pairs.md) at `09480b68368a`: median process
+[P3.44](dev-log-p344-search-pairs.md) at `b32e3e5b508c`,
+[P3.47](dev-log-p347-fftw-pairs.md) at `09480b68368a`, and
+[P3.58](dev-log-p358-split-fftw.md) at `5a51ac1c7bfd`: median process
 wall, two alternating fresh-process pairs per case, including startup and
 reporting. Unified, minimal duplicates, reuse off, warm provider index.
 Shared Linux/Zen 2, Python 3.12.3, clingo 5.5.0 LEGACY, builtin `9bf2c8fb3753`,
@@ -72,6 +73,8 @@ hash seed 0, 120 s search limit. Exploratory, not release estimates.
 | FFTW MPI/quad conflict, 100 roots | 41.847 | 2.378 | **17.60x** | -94.3% | Explicit recipe conflict, no worker |
 | FFTW MPI/double,float control, 100 roots | 37.444 | 20.059 | 1.87x | -46.4% | Native, 395 nodes |
 | FFTW exact set vs libemos, 101 roots | 41.523 | 2.581 | **16.09x** | -93.8% | Excluded `float`, no worker |
+| FFTW quad vs PFFT, 101 roots | 41.933 | 2.534 | **16.55x** | -94.0% | MPI imposed by PFFT, no worker |
+| FFTW double,float with PFFT, 101 roots | 39.113 | 21.432 | 1.82x | -45.2% | Native, 396 nodes |
 
 On JupyterLab, sampled peak process-tree PSS fell from 1,106.7 to 92.4 MiB.
 The same MPI/quad case [previously](dev-log-p344-search-pairs.md)
@@ -91,6 +94,12 @@ vs 16.633 s stock, and with `pfft` took 1.499 s vs 15.397 s. The latter
 diagnostic identifies PFFT's mandatory dependency. The compatible
 double/float control still used the worker and matched all 47 nodes,
 317 typed edges and 162 variant entries.
+
+[One later integration pair per 101-root case](dev-log-maxsat.md#p358---two-source-failure-and-compatible-pfft-control)
+after P3.57 and P3.56 reproduced both causes without search (37.462 vs
+1.905 s) and the full compatible graph with search (35.164 vs 17.470 s,
+48 requests, 12 restarts). Do not combine these single observations
+with the earlier medians.
 
 **Restart cost.** [P3.47's separate profile](dev-log-p347-restart-profile.md)
 found 32 domain invalidations in 22 recipes. Four of the 13 restarts

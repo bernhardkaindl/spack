@@ -1204,3 +1204,23 @@ All 36 integration checks passed (11.12 s): definitions, conditional
 values, cache, edits, conflicts, rollback and original-input retries.
 Ruff lint/format, scoped mypy and whitespace passed. The setup-only
 measurement does not establish an end-to-end improvement.
+
+## P3.58 - Two-source failure and compatible PFFT control
+
+2026-12-31. Integrated [the 101-root benchmarks](dev-log-p358-split-fftw.md)
+at `26bbcad6dd5a` plus `fd647fff89ff`. One additional fresh-process
+pair **per case**, same P3.45 fixture and lock, unified, minimal
+duplicates, reuse and answer cache off. Process wall includes startup,
+reporting and exit. Do not pool with the earlier pairs across revisions.
+
+* FFTW `precision:=quad` plus PFFT, stock first: 37.462 s stock vs
+  1.905 s MaxSAT (19.66x). Both explicit causes and the mandatory
+  PFFT edge matched. No worker or clingo retry.
+* `precision:=double,float`, MaxSAT first: 35.164 s stock vs 17.470 s
+  MaxSAT (2.01x). One worker, 48 frames, 12 restarts, 12,594,229 IPC
+  bytes. All 101 ordered roots, 396 nodes, 3,112 edges, 1,878 variants
+  and reuse matched, including the direct build/link edge to FFTW.
+  A single pair just above 2x is not a stable performance result.
+* Nine factory and recipe checks, Ruff lint and changed-range formatting,
+  Python 3.8 grammar, compilation, scoped mypy and whitespace passed.
+  Whole-file Ruff formatting flags unrelated earlier regions.
