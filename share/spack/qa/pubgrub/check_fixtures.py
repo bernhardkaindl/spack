@@ -7,14 +7,18 @@
 import io
 import itertools
 import json
+import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set
 from unittest.mock import patch
 
+import spack.config
+from spack.solver import trace
 from spack.solver.maxsat import encoding
 from spack.solver.maxsat.encoding import BINARY, bounded, guard, minimize, solve
 
@@ -146,6 +150,25 @@ class TestMaxSATReplies(unittest.TestCase):
 
 class TestWorkerTransport(unittest.TestCase):
     packages = {"root": [{"id": 0}]}
+
+    def test_recorded_deltas_replay_after_interrupt(self):
+        packages = {"root": [{"id": 0}], "lib": [{"id": 0}]}
+        sent = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp) / "trace"
+            with self.assertRaises(KeyboardInterrupt), trace.capture(
+                str(directory), dump_inputs=True, config=spack.config.CONFIG, specs=[]
+            ), encoding.maxsat_worker() as proc:
+                for edges in ([], [("lib", [0])]):
+                    packages["root"][0]["requires"] = edges
+                    encoding.maxsat(packages, [{}], worker=proc, lazy_cycle_checks=True, sent=sent)
+                raise KeyboardInterrupt
+            frames = sorted((directory / "maxsat-0001").glob("*.jsonl"))
+            replay = subprocess.check_output(
+                [str(BINARY), "--maxsat-stream"], input=b"".join(f.read_bytes() for f in frames)
+            )
+            selected = [json.loads(line)["selected"] for line in replay.splitlines()]
+            self.assertEqual(selected, [{"root": 0}, {"root": 0, "lib": 0}])
 
     def faulty_worker(self, script):
         start = subprocess.Popen

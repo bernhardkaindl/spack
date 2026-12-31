@@ -217,6 +217,10 @@ additional to, the elapsed time. If the request falls back, Spack reports
 the reason and prints clingo's measurements instead. Requesting ASP text
 still selects clingo.
 
+For a slow solve, ``spack solve --trace-dir DIR`` writes progress to
+stderr and a new directory while the solver runs. See
+:ref:`tracing-slow-solves` for private input capture and replay.
+
 The experimental backend may choose different versions, compilers or
 dependency graphs. **Any variant value that differs from clingo is a
 release-blocking regression**, including on dependencies and reused specs.

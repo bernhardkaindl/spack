@@ -32,6 +32,7 @@ import spack.traverse
 import spack.variant
 import spack.version
 from spack.enums import PropagationPolicy
+from spack.solver import trace
 from spack.solver.runtimes import COMPILER_WRAPPER_LANGUAGES
 from spack.spec import Spec
 
@@ -4171,6 +4172,7 @@ def solve_round(
                     break
                 except DomainChanged:
                     restarts += 1
+                    trace.event("maxsat.restart", restarts=restarts, rounds=metadata.rounds)
                     previous = metadata
                     metadata = Metadata(
                         requests, providers, toolchain, previous.cache, partial=previous.partial

@@ -805,3 +805,25 @@ The isolated mock sequence took 2.852 s versus 2.502 s stock including
 recovery. This is **not** a production speedup. Check the complete
 builtin reply against the packet limit before scaling. No change to
 the factory, the multi-member `one_of` exclusion or the default.
+
+## P3.42 - Live diagnosis and native replay
+
+Added [progress and opt-in input capture](lib/spack/docs/developer_guide.rst#tracing-and-replaying-slow-solves)
+to `spack solve`. Verified on Linux, Python 3.12.3, clingo 5.5.0 LEGACY,
+seed 0. In the private mock configuration the recorded HDF5 A/B/A calls
+0/1/2 replayed all three cost vectors. Deleting assignments was rejected.
+The FFTW / Quantum ESPRESSO conflict reproduced both the primary cost
+and the complete ordered diagnostic symbols after replaying 1,621 facts.
+The six incremental QA checks passed in 2.746 s.
+
+Eighteen focused CLI and solver pytest cases passed in 12.93 s, including
+unchanged JSON on a hit and miss, stderr-only progress, privacy, caps,
+refusal to overwrite, interruption during grounding, simulated timeout,
+fallback diagnostics and the tie exclusions. Fifteen MaxSAT protocol
+and worker checks passed in 0.798 s, including interrupted two-frame
+replay. A separate builtin M4 run replayed all five frames as optimal
+with the release worker. No raw inputs are checked in. These are
+correctness checks, not speed measurements or full environment replay.
+Two fresh CLI replay processes independently completed the failed mock
+request's optimization and its 102-symbol explanation. Ruff, targeted
+formatting and mypy passed. Pylance timed out.

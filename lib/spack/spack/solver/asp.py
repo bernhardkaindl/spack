@@ -73,6 +73,7 @@ from spack.util import tty
 from spack.util.lang import elide_list
 from spack.util.spack_yaml import source_location
 
+from . import trace
 from .clauses import SpecClauseGenerator
 from .compat import (
     ClingoFlavor,
@@ -689,6 +690,7 @@ class ErrorHandler:
         if not initial_error_args:
             return
 
+        trace.event("clingo.diagnose", errors=len(initial_error_args))
         # Print initial error message before starting secondary solve for causal trees
         input_specs = ", ".join(elide_list([f"`{s}`" for s in self.input_specs], 5))
         header = f"failed to concretize {input_specs} for the following reasons:"
@@ -707,15 +709,24 @@ class ErrorHandler:
         def on_model(model):
             self.full_model = model.symbols(shown=True, terms=True)
 
+        facts = _error_facts(self.model, errors_lp)
+        recorder = trace.active.get()
+        if recorder is not None:
+            recorder.diagnostic_input(errors_lp, facts)
+        trace.event("clingo.diagnostic-facts", facts=len(facts))
         with error_causation.backend() as backend:
-            for atom in _error_facts(self.model, errors_lp):
+            for atom in facts:
                 atom_id = backend.add_atom(atom)
                 backend.add_rule([atom_id], [], choice=False)
+        del facts
 
         # Clingo 6 requires the backend handle to be closed before loading more rules.
         error_causation.load(str(errors_lp))
+        trace.event("clingo.diagnostic-ground")
         error_causation.ground([("base", []), ("error_messages", [])])
+        trace.event("clingo.diagnostic-solve")
         _ = error_causation.solve(on_model=on_model)
+        trace.event("clingo.diagnostic-format")
 
         # No choices so there will be only one model
         error_args = extract_args(self.full_model, "error")
@@ -823,9 +834,19 @@ class PyclingoDriver:
     ) -> None:
         """Prepare the control on a cache miss, before installing per-solve callbacks."""
         self.control = self.control or default_clingo_control()
+        recorder = trace.active.get()
+        if recorder is not None:
+            recorder.begin(
+                "clingo",
+                version=getattr(clingo(), "__version__", None),
+                api=clingo_flavor().name,
+                rules=len(control_file_paths),
+            )
+            recorder.clingo_input(problem_str, control_file_paths)
         # We could just take the cache_key and add it to clingo (since it is the
         # full problem representation), but we load control files separately as it
         # makes clingo give us better, file-aware error messages.
+        trace.event("clingo.load")
         with timer.measure("load"):
             # Add the problem instance
             self.control.add("base", [], problem_str)
@@ -835,6 +856,7 @@ class PyclingoDriver:
 
         # Grounding is the first step in the solve -- it turns our facts
         # and first-order logic rules into propositional logic.
+        trace.event("clingo.ground")
         with timer.measure("ground"):
             self.control.ground([("base", [])])
 
@@ -872,6 +894,8 @@ class PyclingoDriver:
                 symbols = [*symbols, *(sym for lit, sym in diagnostics if model.is_true(lit))]
             models.append((model.cost, symbols))
 
+        recorder = trace.active.get()
+        trace.event("clingo.solve")
         timer.start("solve")
         # A timeout of 0 means no timeout
         time_limit = setup.context.config.get("concretizer:timeout", 0)
@@ -885,10 +909,16 @@ class PyclingoDriver:
             # the main thread, so any `KeyboardInterrupt` is postponed until after the
             # `.wait()` call exits the control of pyclingo.
             finished = False
+            waits = 0
             while not finished and time.monotonic() < timeout_end:
                 finished = handle.wait(1.0)
+                if recorder is not None and not finished:
+                    waits += 1
+                    if waits % 5 == 0:
+                        recorder.event("clingo.wait", models=len(models))
 
             if not finished:
+                trace.event("clingo.timeout", models=len(models))
                 specs_str = ", ".join(spack.util.lang.elide_list([str(s) for s in specs], 4))
                 header = f"Spack is taking more than {time_limit} seconds to solve for {specs_str}"
                 if error_on_timeout:
@@ -898,6 +928,7 @@ class PyclingoDriver:
 
             solve_result = handle.get()
         timer.stop("solve")
+        trace.event("clingo.search-end", models=len(models), finished=finished)
 
         best = min(models) if solve_result.satisfiable else None
         if best is None or extract_args(best[1], "error"):
@@ -982,6 +1013,7 @@ class PyclingoDriver:
         if setup.enable_splicing:
             control_files.append("splices.lp")
 
+        trace.event("clingo.setup", roots=len(specs), reusable=len(reuse or ()))
         timer.start("setup")
         problem_builder = setup.setup(
             specs, reuse=reuse, packages_with_externals=packages_with_externals
@@ -995,6 +1027,7 @@ class PyclingoDriver:
             output.out.write("\n".join(problem))
 
         if output.setup_only:
+            trace.event("clingo.setup-only")
             return Result(specs, repo=setup.context.repo), None, None
 
         # strip and order the ASP problem for caching and deterministic solves
@@ -1018,8 +1051,10 @@ class PyclingoDriver:
         answer = None
         cache_key = None
         if cache:
+            trace.event("clingo.cache")
             cache_key = _make_cache_key(problem_str, control_file_paths)
             answer, concretization_stats = cache.fetch(cache_key)
+            trace.event("clingo.cache-hit" if answer is not None else "clingo.cache-miss")
         timer.stop("cache-check")
 
         # run the solver, delay import of clingo until after cache miss
@@ -1032,6 +1067,7 @@ class PyclingoDriver:
                 cache.store(cache_key, answer, concretization_stats)
 
         # specs are built from the answer on every solve, so a cache hit runs the current code
+        trace.event("clingo.reconstruct")
         result = self._result_from_answer(answer, specs, setup, timer)
         timer.stop()
 

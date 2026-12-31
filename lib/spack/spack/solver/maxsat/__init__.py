@@ -15,7 +15,7 @@ import spack.context
 import spack.hash_lookup
 import spack.traverse
 import spack.version
-from spack.solver import asp
+from spack.solver import asp, trace
 from spack.solver.core import NodeId
 from spack.solver.result import OptimizationCriteria, OptimizationKind, Result, SpecDict
 from spack.spec import ArchSpec, Spec, constrains_only_name_and_versions
@@ -35,6 +35,7 @@ def _result(
     specs: Sequence[Spec], model: Dict, context: spack.context.SpackContext
 ) -> Optional[Result]:
     """Translate one reconstructed DAG, reserving duplicate ID zero for input roots."""
+    trace.event("maxsat.validate")
     roots = model["specs"]
     solved = model.get("solved", range(len(specs)))
     if (
@@ -129,6 +130,7 @@ class Solver(asp.Solver):
 
     def _fallback(self, reason: str, *, diagnostics: bool) -> None:
         self.fallback_reason = reason
+        trace.event("maxsat.retry-clingo")
         report = tty.msg if diagnostics else tty.debug
         report(f"MaxSAT falling back to clingo: {reason}")
 
@@ -253,6 +255,7 @@ class Solver(asp.Solver):
 
         config = self.context.config
         timeout = config.get("concretizer:timeout", 0)
+        trace.event("maxsat.setup", roots=len(specs))
         try:
             return adapter.solve_round(
                 [s.copy() for s in specs],
@@ -268,6 +271,7 @@ class Solver(asp.Solver):
                 timeout=timeout,
             )
         except encoding.SearchTimeout as exc:
+            trace.event("maxsat.timeout")
             requests = ", ".join(elide_list([str(s) for s in specs], 4))
             raise asp.UnsatisfiableSpecError(
                 f"Spack is taking more than {timeout} seconds to solve for {requests}, "
@@ -346,6 +350,7 @@ class Solver(asp.Solver):
                 reason = "worker failure"
             else:
                 if model["status"] == "proven_conflict":
+                    trace.event("maxsat.proven-conflict")
                     tty.debug("MaxSAT proved a root link/run conflict without search")
                     raise asp.UnsatisfiableSpecError(model["diagnostic"])
                 if model["status"] == "sat":

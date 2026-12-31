@@ -16,6 +16,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 import spack.paths
+from spack.solver import trace as solver_trace
 
 MAXSAT_PROTOCOL = 1
 WORKER_EXIT_TIMEOUT = 2
@@ -61,6 +62,9 @@ def maxsat_worker(deadline=None):
     """Stream independent fixtures or the successive deltas of one live graph."""
     if deadline is not None and time.monotonic() >= deadline:
         raise SearchTimeout
+    recorder = solver_trace.active.get()
+    if recorder is not None:
+        recorder.begin("maxsat", protocol=MAXSAT_PROTOCOL)
     with _worker_process([str(BINARY), "--maxsat-stream"]) as proc:
         timer = None
         try:
@@ -282,6 +286,9 @@ def maxsat(
         request["fixture"]["lazy_cycle_checks"] = True
     result = _worker(request, "--maxsat", worker)
     _check_reply(result, len(objectives), first_limit)
+    solver_trace.event(
+        "maxsat.reply", status=result["status"], calls=result["sat_calls"], cores=result["cores"]
+    )
     if trace is not None:
         trace.append({k: v for k, v in result.items() if k != "selected"})
     if result["status"] == "unsat":
@@ -314,8 +321,12 @@ def _worker(payload, mode, worker=None):
     encoded = time.perf_counter()
     if worker is not None:
         launched = encoded
+        frame = request + b"\n"
+        recorder = solver_trace.active.get()
+        if recorder is not None:
+            recorder.maxsat_input(frame)
         try:
-            if worker.stdin.write(request + b"\n") != len(request) + 1:
+            if worker.stdin.write(frame) != len(frame):
                 raise subprocess.SubprocessError("incomplete MaxSAT request")
             worker.stdin.flush()
             response = worker.stdout.readline()

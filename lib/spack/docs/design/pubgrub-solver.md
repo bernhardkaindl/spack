@@ -3278,3 +3278,21 @@ Both covered 100 then one input and matched full graphs, including 117
 reused hashes in the second round. The [Axom/Umpire/Chai tie](../solver/maxsat-verification.md)
 still blocks native handling. A cheaper verification of the objective
 alone would not tell us which tied variant clingo selects.
+
+### P3.42: Reproducing slow solves
+
+The [`spack solve` trace](../developer_guide.rst#tracing-and-replaying-slow-solves)
+separates a stalled setup, grounding, search, worker reply or explanation.
+It is scoped to one invocation; normal solves neither create files nor
+capture user inputs. A fresh control or worker starts a numbered session.
+Retained clingo controls keep ordered Boolean assignments, and each MaxSAT
+worker keeps its own sequence of complete delta frames. An explicit retry
+is a separate session, never a native success.
+
+The second opt-in, `--dump-inputs`, saves a bounded, private prefix
+before blocking. For a clingo contradiction this includes the actual
+ordered facts sent to the independent diagnostic control, not just the
+primary optimization problem. Replay isolates native work, not the
+Python environment. Cache hits, unsupported inputs and pre-search proofs
+need not produce any native inputs. An incomplete trace is not a parity
+certificate. Do not use instrumented waits for release comparisons.

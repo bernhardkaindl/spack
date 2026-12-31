@@ -768,6 +768,58 @@ Debugging concretization
 
 When working on the ASP-based solver in ``lib/spack/spack/solver/``, it is often useful to inspect the raw facts and rules that clingo sees, and to run clingo directly outside of Spack.
 
+.. _tracing-slow-solves:
+
+Tracing and replaying slow solves
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run the same request with ``spack solve`` and a **new** directory under a trusted parent.
+Keep the original solver, reuse, cache, configuration and environment settings for the first run.
+Omitting the specs uses the active environment's user specs.
+
+.. code-block:: console
+
+   $ spack solve --trace-dir trace-1 hdf5+mpi netcdf-c+mpi
+   $ tail -f trace-1/events.jsonl
+
+Progress goes to stderr and to a flushed JSON line per event, not to the solution on stdout.
+Check the last phase and elapsed time even if the command does not finish.
+For example, ``clingo.ground`` precedes grounding, ``clingo.wait`` reports the model count every five unsuccessful one-second search waits, and ``clingo.diagnostic-ground`` starts grounding the separate explanation.
+MaxSAT reports worker requests and replies, domain restarts and retries through clingo.
+A missing reply can identify a stalled worker; a worker ``unsat`` is **not** a Spack verdict.
+The log includes settings, versions and counters but not spec text, raw models or free-form errors.
+Ordinary output and debug messages can still contain private data.
+
+To reproduce a native stall, add ``--dump-inputs`` (POSIX only).
+This writes the ordered root strings and the inputs **before** each native call.
+They may expose private paths, flags, repository data and diagnostic facts.
+Review files before sharing and only replay trusted inputs.
+Directories and files are private to the user (modes ``0700`` and ``0600``).
+Spack refuses an existing destination.
+
+.. code-block:: console
+
+   $ spack solve --trace-dir trace-2 --dump-inputs hdf5~mpi netcdf-c+mpi
+   $ bin/spack python share/spack/qa/replay_clingo.py trace-2/clingo-0001
+   $ bin/spack python share/spack/qa/replay_clingo.py trace-2/clingo-0001/diagnosis-01.jsonl
+   $ spack -c concretizer:solver:maxsat solve --trace-dir trace-3 --dump-inputs m4+sigsegv
+   $ cat trace-3/maxsat-0001/*.jsonl | lib/spack/spack/solver/maxsat/worker/target/release/spack-maxsat --maxsat-stream
+
+Use the captured Spack revision and matching solver builds; the clingo replay above was tested with legacy 5.5.0.
+Use an external timeout when reproducing a stall: replay does not enforce Spack's deadline.
+Pick the numbered directory for the control or worker of interest.
+Replay the entire sequence of incremental guards or MaxSAT deltas in order, not just the last edit.
+The diagnosis file and its sibling rules exist only when clingo analyzes an error.
+Cache hits and early conflict proofs have no native search to capture.
+If needed, repeat with ``-c concretizer:concretization_cache:enable:false`` before ``solve`` to exercise an uncached path.
+
+The input limit is 128 MiB per command; ``trace.input-limit`` means only earlier complete files are available.
+At 10,000 events ``trace.event-limit`` ends both recording and input capture, not solving.
+A hard kill can also leave an incomplete sequence.
+Replay runs native programs, not Spack's recipe evaluation, result validation or error formatting.
+To investigate Python-side delays, retain the recipe revisions, relevant configuration and inventory separately.
+This is not an environment backup or a performance benchmark.
+
 Generating ASP facts
 ^^^^^^^^^^^^^^^^^^^^
 

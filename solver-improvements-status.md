@@ -67,6 +67,16 @@ on each call is not incremental reuse, even if selected by configuration.
   The failed edit needed fresh stock diagnosis. Its output matched exactly;
   recovering safely did not pay for itself. This is not the factory path.
 
+## Investigating a slow or stuck solve
+
+Use `spack solve --trace-dir NEW-DIR` with the original settings and
+roots. The last event distinguishes setup, grounding, search, a worker
+request, fallback or diagnosis, even before a result. Add `--dump-inputs`
+only for a **private** reproducer: it can contain paths, flags and model
+facts. [Replay instructions and limits](lib/spack/docs/developer_guide.rst#tracing-and-replaying-slow-solves)
+cover the clingo control, separate explanation and ordered MaxSAT frames.
+Capture is opt-in and not included in timings.
+
 ## Default decision and next checks
 
 1. **Parity first.** Any extra, missing or changed variant on any reachable

@@ -5,6 +5,7 @@
 """Opt-in, solver-local reuse of a grounded Spack program on legacy clingo 5.5.0."""
 
 import itertools
+import json
 import os
 from collections import defaultdict
 from typing import (
@@ -22,7 +23,7 @@ from typing import (
 )
 
 import spack.version as vn
-from spack.solver import asp, compat
+from spack.solver import asp, compat, trace
 from spack.solver.core import fn
 from spack.solver.result import Answer, Result
 from spack.solver.reuse import SpecFiltersFactory
@@ -168,6 +169,7 @@ class _Driver(asp.PyclingoDriver):
         reason = self._prepare(setup, problem_str, control_file_paths, timer)
         if reason is not None:
             self.route, self.fallback_reason = "fresh", reason
+            trace.event("incremental.fresh")
             self.previous = None
             self.control = None
             super()._load_and_ground(setup, problem_str, control_file_paths, timer)
@@ -236,6 +238,7 @@ class _Driver(asp.PyclingoDriver):
             self.route = "reuse"
             self.control, calls = self.previous.control, self.previous.calls
 
+        trace.event(f"incremental.{self.route}", call=calls, guards=len(program.facts))
         with timer.measure("assign"):
             for index, fact in enumerate(program.facts):
                 symbol = module.Function(_GUARD, [module.Number(index)])
@@ -244,6 +247,10 @@ class _Driver(asp.PyclingoDriver):
                 if atom is None or not atom.is_external:
                     return "missing external guard"
                 self.control.assign_external(symbol, fact in enabled)
+        recorder = trace.active.get()
+        if recorder is not None and recorder.dump_inputs:
+            values = [fact in enabled for fact in program.facts]
+            recorder.save(f"guards-{calls:02d}.json", json.dumps(values).encode())
         self.session = _Session(program, self.control, calls + 1, frozenset(required))
         return None
 
