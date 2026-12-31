@@ -713,3 +713,12 @@ checks passed, as did Ruff, scoped formatting, compilation, targeted
 mypy and whitespace. Pylance was unavailable. Replayed all 14 recorded
 pairs and earlier independent, partial and reuse records through the
 stricter gate; the reported agreements remain unchanged.
+
+### Exact multi-valued conflicts
+
+Two incompatible exact FFTW precision sets, and an exact FFTW precision
+opposed by libemos's mandatory additive constraint, both reached clingo
+after restricted MaxSAT returned no solution. Stock diagnosed the extra
+`float`. This is correct fallback, not a parity blocker. The proposed
+additional proof and its required controls are deferred in
+[maxsat-exact-conflicts.md](lib/spack/docs/solver/maxsat-exact-conflicts.md).
