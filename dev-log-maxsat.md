@@ -1440,3 +1440,21 @@ The last two pairs reproduced the respective frame digests, choices
 and costs from screening. Median API wall **16.000 to 14.642 s**
 (-8.5%). Small sample on a shared host; neither a shipped-cache
 comparison nor a claim of fewer restarts.
+
+## P3.71 - Keep stock version errors ahead of mandatory conflicts
+
+2026-12-31. The [explicit root check](dev-log-p371-validation.md)
+from `690e61b3d28e` passed 15 initial tests with the child-guard pruning.
+But with `SPACK_CONCRETIZER_REQUIRE_CHECKSUM` set to the empty string,
+stock rejected `lwm2@=torus` and bare `lwm2` before search. MaxSAT
+returned the same 47-node graph for both. Adding bare `lwm2` to the
+FFTW quad/MPI conflict also hid the version error. Checking explicit
+versions only before a proof did not cover those requests.
+
+## P3.76 - Integrate eligibility checks before proof and search
+
+[P3.75](dev-log-p375-stock-validation.md) applies stock's checksum
+predicate to fresh releases at each depth and retries ambiguous policies
+with stock. The [combined validation](dev-log-p376-validated.md) covers
+the earlier failures and P3.67's version guard pruning. The default
+remains clingo.

@@ -540,5 +540,8 @@ opt-in and not included in timings.
    ambiguous choices still need clingo.
    [Malformed root variants](dev-log-maxsat.md#p351---validate-original-requests-before-expansion)
    now get stock validation before worker startup.
+   [Version and checksum checks](dev-log-p376-validated.md) now cover
+   search as well as mandatory conflicts. Uncertain version policies
+   retry stock, sometimes even for unrelated packages.
    Prioritize faster, actionable contradictions and reproducible slow
    solves. Do not widen an eligibility guard just to improve a timing.
