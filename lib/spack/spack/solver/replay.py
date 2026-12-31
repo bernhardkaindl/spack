@@ -61,11 +61,9 @@ def replay_diagnosis(path: pathlib.Path):
     control = compat.make_error_control()
     print(f"clingo {compat.clingo_version()}: loading diagnostic facts", flush=True)
     start = time.monotonic()
-    with path.open(encoding="utf-8") as facts, control.backend() as backend:
-        for line in facts:
-            atom = compat.parse_term(json.loads(line))
-            backend.add_rule([backend.add_atom(atom)], [], choice=False)
-    control.load(str(path.with_suffix(".lp")))
+    with path.open(encoding="utf-8") as facts:
+        atoms = (compat.parse_term(json.loads(line)) for line in facts)
+        compat.load_error_program(control, path.with_suffix(".lp"), atoms)
     print(f"{time.monotonic() - start:.3f}s: grounding", flush=True)
     control.ground([("base", []), ("error_messages", [])])
     print(f"{time.monotonic() - start:.3f}s: solving", flush=True)

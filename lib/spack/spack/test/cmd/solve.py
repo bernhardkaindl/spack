@@ -97,7 +97,12 @@ def test_replay_diagnosis(tmp_path, mutable_config, monkeypatch):
     assert phases(path)[-2:] == ["clingo.diagnostic-format", "aborted"]
     program = path / "clingo-0001"
     assert replay.replay(program)["costs"] == control.statistics["summary"]["costs"]
-    assert displayed
+    # Backend facts such as pkg_fact/2 must not leak through the diagnostic #show filter.
+    assert {compat.symbol_name(s) for s in displayed} == {
+        "error",
+        "condition_reason",
+        "condition_cause",
+    }
     assert replay.replay_diagnosis(program / "diagnosis.jsonl") == displayed
 
 

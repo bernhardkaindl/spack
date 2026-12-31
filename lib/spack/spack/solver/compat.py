@@ -314,3 +314,19 @@ def make_error_control() -> Any:
     if clingo_flavor() is ClingoFlavor.V6:
         return _ClingoV6Control()
     return clingo().Control()
+
+
+def load_error_program(control: Any, rules: pathlib.Path, facts: Iterable[Any]) -> None:
+    """Load the explanation rules and insert the selected model's facts in order."""
+    # Clingo 6 decides which backend facts to show when they are inserted. Parse #show
+    # first or every fact comes back as a Python symbol. Keep clingo 5's original order
+    # to avoid warnings and changes to the order of the displayed atoms.
+    rules_first = clingo_flavor() is ClingoFlavor.V6
+    if rules_first:
+        control.load(str(rules))
+    with control.backend() as backend:
+        for atom in facts:
+            atom_id = backend.add_atom(atom)
+            backend.add_rule([atom_id], [], choice=False)
+    if not rules_first:
+        control.load(str(rules))

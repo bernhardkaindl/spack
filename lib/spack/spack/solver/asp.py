@@ -74,7 +74,13 @@ from spack.util.lang import elide_list
 
 from . import trace
 from .clauses import SpecClauseGenerator
-from .compat import default_clingo_control, make_error_control, symbol_name, symbol_string
+from .compat import (
+    default_clingo_control,
+    load_error_program,
+    make_error_control,
+    symbol_name,
+    symbol_string,
+)
 from .core import (
     AspFunction,
     AspVar,
@@ -652,12 +658,7 @@ class ErrorHandler:
         if recorder is not None:
             recorder.diagnostic_input(errors_lp, self.model)
         trace.event("clingo.diagnostic-facts", facts=len(self.model))
-        with error_causation.backend() as backend:
-            for atom in self.model:
-                atom_id = backend.add_atom(atom)
-                backend.add_rule([atom_id], [], choice=False)
-
-        error_causation.load(str(errors_lp))
+        load_error_program(error_causation, errors_lp, self.model)
         trace.event("clingo.diagnostic-ground")
         error_causation.ground([("base", []), ("error_messages", [])])
         trace.event("clingo.diagnostic-solve")

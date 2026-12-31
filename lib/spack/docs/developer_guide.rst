@@ -830,6 +830,7 @@ Use the recorded Spack and clingo versions where possible. Run the second comman
    $ spack python -m spack.solver.replay private-run/clingo-0001/diagnosis.jsonl
 
 Replay uses Spack's default clingo controls, without a Spack timeout, and reports phase timings and search statistics or a diagnostic symbol count.
+The diagnostic count covers the errors, reasons and cause edges selected by ``#show``, not the number of input facts.
 It reproduces the native workload, not compiler discovery, recipe evaluation, cache behavior, Python callbacks, graph reconstruction or error formatting.
 An optimal clingo model can contain errors: a satisfiable native result does not by itself mean Spack could concretize the specs.
 
