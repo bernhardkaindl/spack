@@ -2085,12 +2085,51 @@ class BuiltinRecipes(unittest.TestCase):
             solver = spack.solver.create_solver(context=context, specs_factory=factory)
             rounds = list(solver.solve_in_rounds(inputs, tests=iter(["zlib-ng"])))
             self.assertEqual(retry.call_count, 1)
+            self.assertIn("non-external compiler", solver.fallback_reason)
             self.assertIs(retry.call_args.args[1], inputs)
             self.assertEqual(retry.call_args.kwargs["tests"], ("zlib-ng",))
             self.assertEqual(len(rounds), 2)
             self.assertCountEqual([s for r in rounds for s in r.specs_by_input], inputs)
             for result in rounds:
                 self.assertEqual(result.specs[0]["c"].dag_hash(), gcc.dag_hash())
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_historical_compiler_inventory(self):
+        with self.non_external_gcc() as (context, gcc, factory):
+            stock = asp.Solver(context=context, specs_factory=factory)
+            (locked,) = stock.solve([Spec("zlib-ng+shared")]).specs
+            self.assertEqual(locked["c"].dag_hash(), gcc.dag_hash())
+
+            def only_root(is_usable, configuration):
+                return [spack.spec_filter.SpecFilter(lambda: [locked], is_usable)]
+
+            inputs = [Spec("zlib-ng+shared"), Spec("zlib-ng~shared")]
+            solver = spack.solver.create_solver(context=context, specs_factory=only_root)
+            selected = solver.selector.reusable_specs(inputs)
+            self.assertIn(locked, selected)
+            self.assertNotIn(gcc, selected)
+            with patch.object(
+                asp.Solver,
+                "solve_in_rounds",
+                autospec=True,
+                side_effect=asp.Solver.solve_in_rounds,
+            ) as retry, patch.object(solver, "_run_round", wraps=solver._run_round) as run:
+                rounds = list(solver.solve_in_rounds(inputs))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(retry.call_count, 1)
+            self.assertIs(retry.call_args.args[1], inputs)
+            self.assertIn("non-external compiler", solver.fallback_reason)
+            self.assertEqual(run.call_args.args[1].previous_round, [locked])
+            self.assertEqual(len(rounds), 2)
+            self.assertEqual(rounds[0].specs, [locked])
+            self.assertEqual(rounds[1].specs[0]["c"].dag_hash(), gcc.dag_hash())
+
+            # A concrete input offers its build compiler from the first round.
+            solver = spack.solver.create_solver(context=context)
+            result = solver.solve([locked, Spec("libsigsegv")])
+            self.assertIn("non-external compiler", solver.fallback_reason)
+            self.assertEqual(result.specs[0], locked)
+            self.assertEqual(result.specs[1]["c"].dag_hash(), gcc.dag_hash())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_library_only_llvm_inventory(self):

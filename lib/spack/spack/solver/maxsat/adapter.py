@@ -3975,9 +3975,11 @@ def solve_round(
         if inventory is not None:
             metadata.inventory = inventory
             if native and cache.previous_round:
-                metadata.add_inventory(
-                    spack.traverse.traverse_nodes(cache.previous_round), from_round=True
-                )
+                # ASP offers the entire last deployment, including its build
+                # compilers, even if only a parent passed the original selector.
+                previous = list(spack.traverse.traverse_nodes(cache.previous_round))
+                metadata.check_compiler_inventory(previous, include_store=False)
+                metadata.add_inventory(previous, from_round=True)
         if retained:
             if metadata.requires_fresh_builds:
                 raise Unsupported("compiler policy with retained concrete roots")
@@ -4012,7 +4014,11 @@ def solve_round(
             # Filter against the original requests, before stripping compiler
             # constraints or replacing retained roots with their package names.
             selected = cache.selector.reusable_specs(roots, policy=metadata.recipes.policy)
-            metadata.check_compiler_inventory(selected, include_store=True)
+            # ASP also extracts all concrete input nodes, not just non-build pins.
+            pinned = spack.traverse.traverse_nodes(list(retained.values()))
+            metadata.check_compiler_inventory(
+                itertools.chain(selected, pinned), include_store=True
+            )
             if not virtual_roots and not cache.virtual_preferences:
                 conflict = metadata.proven_root_conflict(selected)
                 if conflict:

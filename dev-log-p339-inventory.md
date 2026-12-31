@@ -42,6 +42,35 @@ stock for both sources. Four `check_live.py --maxsat` tests passed in
 - `test_native_external_compiler_filter`: existing filtered host compiler
   case stayed native.
 
+## Historical compiler handoff
+
+**Status: guarded on late rounds and concrete inputs.** After `28547a34be27`,
+a second failure remained when the factory offered only the locked
+`zlib-ng+shared` root, not its build compiler. Neither solver saw GCC 15
+in the initial selector. Both reused `pssepq6` in round one. ASP then
+offered the whole deployment in round two, choosing GCC 15 `qcnxttz`
+for `zlib-ng~shared` (`h3oiuek`). Native silently chose GCC 14 `3ps6rc5`
+(`s7yucum`). `test_native_historical_compiler_inventory` failed on zero
+retries (16.788 s).
+
+Check the validated previous deployment before adding its closure to the
+next round. Do not expand every selected artifact to its build provenance
+up front. The same guard inspects concrete input closures from round one,
+as stock extracts them separately. For a concrete `pssepq6` input plus
+`libsigsegv`, the earlier adapter already retried on restricted UNSAT;
+it now reports the actual compiler limitation instead.
+
+Final serial `BuiltinRecipes` checks:
+
+- 3 passed in 91.975 s: `test_native_non_external_compiler_rounds`,
+  `test_native_historical_compiler_inventory`, `test_native_late_round_fallback`.
+  The historical case reached two native attempts and one real full-input
+  retry, returned only the two clingo rounds with the locked first root and
+  GCC 15 for the second, and retained the concrete input on unified retry.
+  The simulated late worker failure emitted its expected warning.
+- 4 passed in 59.408 s: the unified inventory, library-only LLVM and
+  external compiler filter checks above plus `test_native_partial_splice_retry`.
+
 ## Conditions and limits
 
 Serial `nice -n 19 timeout -k 5s`, one CPU, Python 3.12 `-SB`,
@@ -51,10 +80,10 @@ of its diagnostic case, `check_offline_build.py` isolation, a checkout-local
 release-worker symlink, and private home, store and caches. Bootstrap,
 mirrors, upstreams and answer cache disabled. No installs or downloads.
 Ruff lint and changed-range formatting, Python 3.8 grammar, 3.12 compilation
-and `git diff --check` passed. Pylance timed out.
+and `git diff --check` passed. Pylance timed out. Removed the checkout-local
+launcher, worker link and scratch state.
 
 The refusal is conservative even if another compiler would win. This
 does not model compiler-only closures, change standalone experiments,
-or establish parity for all reuse sources. Historical compiler candidates
-introduced by concrete inputs or by an earlier partial result still need
-separate verification.
+or establish parity for all reuse sources. No other compiler families,
+buildcache traffic, performance runs or full suite tested.
