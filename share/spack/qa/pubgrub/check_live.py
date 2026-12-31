@@ -34,6 +34,7 @@ import spack.store
 import spack.traverse
 import spack.variant
 from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
+from spack.main import SpackCommand
 from spack.solver.maxsat import adapter as live
 from spack.solver.maxsat import encoding
 from spack.spec import Spec
@@ -1761,6 +1762,75 @@ class BuiltinRecipes(unittest.TestCase):
             locked = dict(ev.Environment(directory).concretized_specs())
             self.assertEqual(locked[root].dag_hash(), kept.dag_hash())
             self.assertEqual(locked[Spec("libsigsegv")].dag_hash(), kept["libsigsegv"].dag_hash())
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_force_environment(self):
+        graph = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["graph"]
+        config = spack.config.CONFIG
+
+        def snapshot(env):
+            roots = [(str(a), c.dag_hash()) for a, c in env.concretized_specs()]
+            return roots, graph(env.concrete_roots())
+
+        def exercise(backend):
+            # SpackCommand writes --force into the process-wide command_line scope.
+            with tempfile.TemporaryDirectory() as directory, config.override(
+                "concretizer:solver", backend
+            ), patch.dict(config.scopes["command_line"].sections):
+                env = ev.create_in_dir(directory, with_view=False)
+                env.add("m4")
+                with config.override("packages:m4:variants", "~sigsegv"):
+                    env.concretize()
+                (pinned,) = env.concrete_roots()
+                env.add("libsigsegv")
+                env.write()
+
+                command = SpackCommand("concretize")
+                states = []
+                for force, args in ((False, ()), (True, ("--force",))):
+                    # The explicit API argument wins; replay the CLI from the same lock.
+                    with ev.Environment(directory) as env, config.override(
+                        "concretizer:force", not force
+                    ):
+                        changed = env.concretize(force=force)
+                        names = ["m4", "libsigsegv"] if force else ["libsigsegv"]
+                        self.assertEqual([a.name for a, _ in changed], names)
+                        app, lib = env.concrete_roots()
+                        if force:
+                            self.assertTrue(app.satisfies("+sigsegv"))
+                            self.assertEqual(app["libsigsegv"].dag_hash(), lib.dag_hash())
+                        else:
+                            self.assertTrue(app.satisfies("~sigsegv"))
+                            self.assertEqual(app.dag_hash(), pinned.dag_hash())
+                        states.append(snapshot(env))
+                    with ev.Environment(directory):
+                        command("-q", *args)
+                    self.assertEqual(snapshot(ev.Environment(directory)), states[-1])
+
+                with ev.Environment(directory) as env:
+                    env.add("m4+sigsegv")
+                    env.add("m4~sigsegv")
+                    env.write()
+                    lock = pathlib.Path(env.lock_path)
+                    before = lock.read_bytes()
+                    with self.assertRaisesRegex(asp.UnsatisfiableSpecError, "sigsegv"):
+                        command("-q", "--force")
+                    self.assertEqual(lock.read_bytes(), before)
+                    self.assertEqual(snapshot(env), states[-1])
+                    self.assertEqual(snapshot(ev.Environment(directory)), states[-1])
+                return states
+
+        with config.override("concretizer:unify", True), config.override(
+            "concretizer:reuse", False
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "packages:m4:variants", "+sigsegv"
+        ):
+            expected = exercise("clingo")
+            with patch.object(
+                asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+            ), patch.object(encoding, "maxsat_worker", wraps=encoding.maxsat_worker) as worker:
+                self.assertEqual(exercise("maxsat"), expected)
+                self.assertEqual(worker.call_count, 5)  # Seed, then both API and CLI twice.
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_group_needs(self):
