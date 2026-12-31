@@ -797,11 +797,12 @@ class PyclingoDriver:
             self.control.ground([("base", [])])
 
         # With a grounded program, we can run the solve.
-        models = []  # stable models if things go well
+        best: Optional[Tuple[List[int], List[Any]]] = None
+        nmodels = 0
         diagnostics: Optional[List[Tuple[int, Any]]] = None
 
         def on_model(model):
-            nonlocal diagnostics
+            nonlocal best, diagnostics, nmodels
             symbols = model.symbols(shown=True, terms=True)
             # Error causation needs atoms that are too many to show for every model, so add the
             # true ones only to models with errors.
@@ -809,7 +810,11 @@ class PyclingoDriver:
                 if diagnostics is None:
                     diagnostics = self._diagnostic_atoms()
                 symbols = [*symbols, *(sym for lit, sym in diagnostics if model.is_true(lit))]
-            models.append((model.cost, symbols))
+            # As in min(models), break cost ties on all symbols, including diagnostic atoms.
+            candidate = (model.cost, symbols)
+            if best is None or candidate < best:
+                best = candidate
+            nmodels += 1
 
         trace.event("clingo.solve")
         timer.start("solve")
@@ -831,10 +836,10 @@ class PyclingoDriver:
                 if recorder is not None and not finished:
                     waits += 1
                     if waits % 5 == 0:
-                        recorder.event("clingo.wait", models=len(models))
+                        recorder.event("clingo.wait", models=nmodels)
 
             if not finished:
-                trace.event("clingo.timeout", models=len(models))
+                trace.event("clingo.timeout", models=nmodels)
                 specs_str = ", ".join(spack.util.lang.elide_list([str(s) for s in specs], 4))
                 header = f"Spack is taking more than {time_limit} seconds to solve for {specs_str}"
                 if error_on_timeout:
@@ -844,9 +849,10 @@ class PyclingoDriver:
 
             solve_result = handle.get()
         timer.stop("solve")
-        trace.event("clingo.search-end", models=len(models), finished=finished)
+        trace.event("clingo.search-end", models=nmodels, finished=finished)
 
-        best = min(models) if solve_result.satisfiable else None
+        if not solve_result.satisfiable:
+            best = None
         if best is None or extract_args(best[1], "error"):
             _raise_if_no_compiler_is_available(setup)
 
@@ -859,7 +865,7 @@ class PyclingoDriver:
             cost=list(min_cost),
             attrs=[(name, tuple(rest)) for name, *rest in extract_args(best_model, "attr")],
             opt_priority=extract_args(best_model, "opt_priority"),
-            nmodels=len(models),
+            nmodels=nmodels,
         )
 
     @staticmethod

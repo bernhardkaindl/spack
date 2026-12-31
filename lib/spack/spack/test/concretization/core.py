@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 import contextlib
+import gc
 import gzip
 import json
 import os
@@ -9,6 +10,8 @@ import pathlib
 import platform
 import re
 import sys
+import weakref
+from types import SimpleNamespace
 from typing import Any, Dict
 from unittest.mock import Mock
 
@@ -43,6 +46,7 @@ import spack.solver.core
 import spack.solver.input_analysis
 import spack.solver.result
 import spack.solver.reuse
+import spack.solver.trace
 import spack.solver.versions
 import spack.spec
 import spack.spec_filter
@@ -52,6 +56,7 @@ import spack.util.filesystem
 import spack.util.hash
 import spack.util.lang
 import spack.util.spack_yaml as syaml
+import spack.util.timer
 import spack.variant as vt
 import spack.version.git_ref_lookup
 from spack.concretize_ui import SolveKind
@@ -5860,6 +5865,61 @@ def injected_context(mutable_config, mock_packages, mock_packages_repo):
     """
     mutable_config.set("repos", {"builtin_mock": str(mock_packages_repo.root)})
     return spack.context.from_config(mutable_config)
+
+
+def test_clingo_retains_only_the_first_minimum_on_timeout(injected_context, monkeypatch, tmp_path):
+    """A partial answer keeps the first tied minimum but counts every callback."""
+
+    class Symbols(list):
+        """A weak-referenceable list so the test itself doesn't retain models."""
+
+    native = spack.solver.compat.default_clingo_control()
+    retained = []
+    handle = Mock()
+    handle.wait.return_value = False
+    handle.get.return_value.satisfiable = True
+
+    @contextlib.contextmanager
+    def solve(*, on_model, async_):
+        def submit(cost, attr):
+            symbols = Symbols([attr])
+            on_model(SimpleNamespace(cost=[cost], symbols=lambda **kwargs: symbols))
+            return weakref.ref(symbols)
+
+        low, high = sorted(a.symbol for a in native.symbolic_atoms.by_signature("attr", 2))
+        candidates = [(1, low), (0, high), (0, low), (0, low), (0, high)]
+        refs = [submit(cost, attr) for cost, attr in candidates]
+        gc.collect()
+        retained.extend(i for i, ref in enumerate(refs) if ref() is not None)
+        yield handle
+
+    config = injected_context.config
+    timeout = {"timeout": 6, "error_on_timeout": False}
+    monkeypatch.setattr(
+        spack.solver.asp, "time", SimpleNamespace(monotonic=iter(range(7)).__next__)
+    )
+    driver = spack.solver.asp.PyclingoDriver()
+    driver.control = SimpleNamespace(add=native.add, ground=native.ground, solve=solve)
+    setup = spack.solver.asp.SpackSolverSetup(context=injected_context)
+    specs, path = [Spec("pkg-a")], tmp_path / "trace"
+    with config.override("concretizer", timeout), spack.solver.trace.capture(
+        str(path), dump_inputs=False, config=config, specs=specs
+    ):
+        with pytest.warns(UserWarning, match="using the best configuration found so far"):
+            answer = driver._run_clingo(
+                specs, setup, 'attr("choice",1..2).', [], spack.util.timer.Timer()
+            )
+    assert retained == [2]
+    handle.cancel.assert_called_once_with()
+    assert answer == spack.solver.asp.Answer(
+        cost=[0], attrs=[("choice", ("1",))], opt_priority=[], nmodels=5
+    )
+    events = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
+    assert [(e["phase"], e["models"]) for e in events if "models" in e] == [
+        ("clingo.wait", 5),
+        ("clingo.timeout", 5),
+        ("clingo.search-end", 5),
+    ]
 
 
 @pytest.mark.parametrize(
