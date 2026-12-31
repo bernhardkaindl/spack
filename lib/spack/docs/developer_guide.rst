@@ -793,6 +793,8 @@ Tracing ``concretize`` requires ``concretizer:unify`` set to ``true`` or ``when_
 Spack rejects independent solves (even with ``-j1``) and groups before starting a trace, solving or writing the environment.
 When nothing is new, ``environment.no-new-specs`` reports that no solve ran.
 ``complete`` marks the end of concretization, not the subsequent display or lockfile write.
+If ``clingo.timeout`` precedes ``complete``, check ``concretizer:error_on_timeout``.
+With ``false``, the caller can receive a best-effort result, but an incomplete clingo search cannot supply a later answer-cache hit.
 ``--quiet`` suppresses the usual spec display, not the requested progress.
 
 Progress goes to stderr and to a flushed JSON line per event, not to the solution on stdout.
