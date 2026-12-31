@@ -64,3 +64,70 @@ No 100-root run or performance extrapolation.
   four calls. Interrupting during the first proven callback likewise
   left one proven model, signal 65 and incomplete search. Both must
   decline. Next check the real P336 ties and ordinary Spack callbacks.
+
+## 2026-12-31 - a graph is not the entire shown answer
+
+First QA run: native hash, dependency edge, priority and hidden cause
+edits passed, as did both incomplete cases. The mock test had two failed
+assertions and an unexpected decline. **All three** mpileaks searches
+found a second optimum. The first difference was the [virtual MPI
+version](lib/spack/spack/solver/concretize.lp#L400), not `shared` or
+`static`. Witness order is not guaranteed. The two-model test must
+reject these cases but cannot be required to find a particular tie first.
+
+To check this, on each stock control ran `opt` (call 0), the new
+two-answer probe (1), then plain unprojected `optN` capped at 64 (2).
+The latter exhausted with the **same 37 costs** as stock on every
+optimum. This last search was for QA diagnosis, not part of the proof.
+
+| Mock input and policy from p336 | Distinct shown optima | `shared` / `static` pairs | MPI versions |
+| --- | ---: | ---: | ---: |
+| `mpileaks+debug`, conditional | 16 | 2 | 8 |
+| `mpileaks~debug`, conditional | 8 | 1 | 8 |
+| `mpileaks~fortran`, unconditional | 16 | 2 | 8 |
+| `mpileaks+debug ^mpi@=3`, conditional | 2 | 2 | 1 |
+| `zlib+optimize`, no policy | 1 | - | - |
+
+The first three blocked 1,346 shown literals apiece. Do not substitute
+the entire symbolic atom table for `model.symbols`: on `+debug` the
+table had another 272 entries, including 48 with literal zero. None
+was shown in any of the 16 models. The complete truth assignment for
+the block uses the displayed atoms and their displayed complement.
+`SpecBuilder` skips virtual nodes, but keep this test stricter rather
+than silently discard any shown attributes. Check the two original
+declines, then pin just the virtual version to isolate the actual
+variant tie and a genuinely unique control.
+
+## 2026-12-31 - bounded Spack proof, still QA only
+
+`bin/spack -m python share/spack/qa/check_clingo_optima.py -v`:
+**3 tests passed** in 1.379 s. No cache or installed-spec reuse. The
+[probe](share/spack/qa/check_clingo_optima.py) uses the stock factory's
+already grounded control for each mpileaks check (native calls 0 then
+1). Both original p336 cases declined. With `^mpi@=3` fixed, both
+still declined, this time witnessing `~shared+static` **and**
+`+shared~static` at the full stock vector. Conditional `~debug ^mpi@=3`
+exhausted with just `+shared+static` and was accepted.
+
+* Four small native A/B/A controls exercised hash selection, dependency
+  edge, priority and a hidden diagnostic input separately. Each accepted
+  A, rejected B at two witnesses and restored A (native 0/1/2) despite
+  128 hidden completions. Reusing even after a decline **only** here is
+  a deliberate test of clause lifetime. Never publish a declined answer.
+* The test with `models=1` and the test interrupting **after** a proven
+  callback both declined. Require the positive evidence of one proved
+  model, matching costs and native optimal count, exhaustion, SAT and
+  no interrupt or signal. Disable other projection; keep enumeration
+  assumptions enabled. Restore the solve options in `finally`.
+* Separate mock error audit, again calls 0/1/2 (stock, block, plain
+  enumeration). `zlib+optimize` with a `~optimize` requirement: accepted
+  one unique error model, 832 grounded diagnostic inputs, 1,449 block
+  literals. `fftw~mpi quantum-espresso+invino`: declined after two
+  witnesses, 1,856 diagnostic inputs, 3,125 block literals. Plain
+  enumeration exhausted **1 and 8** distinct answers respectively;
+  each QA witness matched one of them, all 37 costs matched including
+  error cost 1,000. No zero diagnostic literal in either case. These
+  are optimal Spack error models, not hard native UNSAT certificates.
+* Ruff lint and formatting and Python 3.8 grammar passed; the editor
+  syntax checker timed out. The mock evidence permits one small builtin
+  A/B/A. There is **no** production change or evidence of scale yet.
