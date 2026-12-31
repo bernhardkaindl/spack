@@ -245,3 +245,85 @@ in compiler checks, ASP setup and grounding, not just search.
   after them. Every message retained the same lines with multiplicity.
   Thus stdout was always empty, but stderr (1,950 bytes) and printed
   exception text (1,861 bytes) were **not** byte-identical to legacy.
+
+## Live fixed-clingo 6 display change — HPC100 MPI conflict
+
+**The live report matched byte for byte.** Loading `error_messages.lp`
+before adding the backend facts reduced the symbols returned to Python
+from **666,101 to 101,615**. After the preview, the time to the exception
+fell by **0.532 s** and **0.561 s** in the two pairs. Total wall time
+moved in opposite directions, so these runs do not establish an
+end-to-end speedup.
+
+This separate comparison changes **Spack**, not clingo. Parent
+`aeaa4854de88087243694e5ea4afd1a3533258e7` already indexes reasons and
+causes in one pass. Display `adf3dab68a74d29284b0c19f44b975e3901da365`
+loads the rules first so clingo 6 honors `#show` when inserting facts.
+Both used the verified fixed build above (clingo `5f6132db2438`, clasp
+`6563e046f523`), not post93. This is a live `asp.Solver` measurement,
+not the unmodified upstream benchmark, a diagnostic replay or a warm CLI.
+
+### Four cold requests in execution order
+
+Seconds except peak RSS. First and total run from process launch to
+the return of the first `tty.error` (257 stderr bytes) and the catch of
+`UnsatisfiableSpecError`, respectively. After first is the interval
+between them. API starts before parsing. CPU includes startup.
+
+| Pair | Arm | Startup | First | After first | API | Total | CPU | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Parent | 1.507 | 48.661 | 2.583 | 49.737 | 51.244 | 50.714 | 2,206,404 |
+| 1 | Display | 1.458 | 48.150 | 2.051 | 48.743 | 50.201 | 49.841 | 2,192,348 |
+| 2 | Display | 1.434 | 50.220 | 2.036 | 50.822 | 52.256 | 50.502 | 2,192,228 |
+| 2 | Parent | 1.455 | 47.311 | 2.598 | 48.454 | 49.909 | 49.374 | 2,211,640 |
+
+The change acts **after** the first message. Display reached it 0.511 s
+earlier in pair 1 but 2.908 s later in pair 2. Display minus parent for
+total wall was −1.043 s and +2.347 s, calculated before rounding.
+Peak RSS through the catch was lower by 14,056 and 19,412 KiB. The
+parent's high-water mark rose by 14,412 and 18,956 KiB after the preview;
+neither display request exceeded its pre-diagnosis peak.
+
+### Secondary work
+
+Secondary spans the existing `clingo.diagnostic-facts` through
+`clingo.diagnostic-format` markers: rules and facts, grounding, then
+solve including Python symbol extraction. Format to catch includes
+decoding, tree traversal, printing and raising. After-first CPU covers
+the whole interval after the preview, including control creation.
+
+| Pair | Arm | Rules + facts | Ground | Solve + symbols | Secondary | Format to catch | After-first CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Parent | 0.762 | 1.065 | 0.154 | 1.981 | 0.602 | 2.582 |
+| 1 | Display | 0.605 | 1.104 | 0.074 | 1.783 | 0.268 | 2.051 |
+| 2 | Display | 0.577 | 1.123 | 0.073 | 1.772 | 0.264 | 2.035 |
+| 2 | Parent | 0.715 | 1.019 | 0.157 | 1.891 | 0.706 | 2.596 |
+
+### Parity and controls
+
+* All four had identical raw and sorted ASP (33,014,551 and 32,908,620
+  bytes), five ordered primary rule files, full cache input, diagnostic
+  rules, settings and external inventory. Each primary search returned
+  ten models, one reported optimum and the same 37 costs. The complete
+  ordered winner matched, including 589,163 hidden symbols out of 609,132.
+* Each secondary solve produced one model. Filtering **without sorting**
+  gave the same combined sequence: one `error`, 44,645 `condition_reason`,
+  56,964 `condition_cause`, then five `error` symbols. Display omitted
+  564,486 unrelated symbols; they were not part of the equality test.
+* Ordered preview and final arguments and messages, five additions, ten
+  cause traversals, stdout (empty), stderr (1,950 bytes), exception type,
+  arguments, attributes (`printed=True`) and text (1,861 bytes) matched
+  exactly. Each request missed the cache, ran both controls and raised
+  without storing an answer.
+* Same 100 roots with `hdf5~mpi` first, Python 3.12.3, seed 0, builtin,
+  offline configuration and timing boundaries as above. Fresh private
+  home, cache and store per child. Parent had 427 ignored CPython cache
+  files and display had none, so both used a fresh empty bytecode prefix
+  with writes disabled. One exclusive lock per pair, nice 15, 4 GiB
+  address space, core dumps off and 235 s per child. No retries or limits
+  hit; lock wait and export excluded.
+* Local `sys.monitoring` return events timed the existing phase markers
+  and prints and recorded the small tree outputs. No trace recorder,
+  model callback hook or observer-held models. Read the original winner,
+  secondary symbols and reports from the exception traceback **after**
+  sampling the catch time, CPU and peak RSS. No extra solves.
