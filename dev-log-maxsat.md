@@ -405,3 +405,13 @@ configuration error. Seven configuration and reuse tests passed in 4.73 s,
 including standalone and environment schema rejection and existing local,
 buildcache and filter cases. Ruff, formatting, targeted mypy and whitespace
 checks passed. The default source list is unchanged.
+
+### Restricted conflict retry control
+
+An additional live test still expected the newly proved ncurses ABI
+conflict to retry. It failed with the correct native exception. Changed
+the control to the incompatible **exact** FFTW sets `precision:=float`
+and `precision:=double`: stock rejects both extra values, unlike the
+additive requests above. Six conflict tests passed in 7.430 s, including
+the restricted-domain reason, original retry inputs and no redundant
+PubGrub replay. Ruff and whitespace checks passed.

@@ -1611,8 +1611,8 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_conflict_uses_clingo_diagnostic(self):
-        # A non-Boolean conflict is outside the mandatory-edge proof.
-        inputs = [Spec("ncurses abi=5"), Spec("ncurses abi=6")]
+        # Exact sets on a multi-valued variant are outside the mandatory-edge proof.
+        inputs = [Spec("fftw precision:=float"), Spec("fftw precision:=double")]
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"
         ), spack.config.CONFIG.override("concretizer:reuse", False), patch.object(
@@ -1622,6 +1622,7 @@ class BuiltinRecipes(unittest.TestCase):
             with patch.object(solver, "_run", wraps=solver._run) as run:
                 self.assertIs(solver.solve_with_stats(inputs), fallback.return_value)
                 run.assert_called_once_with(inputs, tests=False)
+            self.assertIn("restricted MaxSAT domains", solver.fallback_reason)
             self.assertEqual(fallback.call_args.args[0], inputs)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
