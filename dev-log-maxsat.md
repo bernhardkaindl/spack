@@ -585,3 +585,18 @@ Both prefix orders retry once with the original request for unified and
 partial solves. The mocked retries test routing, not stock solve time.
 Distinct-price cases and disambiguating variant pins remain native.
 Ruff, scoped formatting, targeted mypy and whitespace passed.
+
+### Target domains with reusable dependencies
+
+Integrated [target and reuse QA](dev-log-p338-target-qa.md) through
+`3458023fe952`. The previous restricted domain chose `libsigsegv@2.15`
+for `m4+sigsegv` despite an eligible 2.16 Haswell artifact. A satisfiable
+problem never reached the conflict-triggered target expansion. Expand
+when no initial consumer target can use a matching non-build dependency.
+Generic mode still selects 2.15; microarchitecture mode now selects 2.16.
+
+Four combined live checks passed in 173.140 s, including both reuse
+comparisons with full graphs and fallback forbidden, target domains,
+shared refinement and Linux libc compatibility. Whitespace checks passed.
+The extra domain restart and 69 worker rounds in the isolated Haswell
+case are correctness evidence only, not a speedup.

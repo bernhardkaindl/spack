@@ -2439,6 +2439,50 @@ class BuiltinRecipes(unittest.TestCase):
                 self.assertEqual(trial["roots"], [expected.dag_hash()])
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_target_reuse(self):
+        if spack.spec.ArchSpec.default_arch().target.family.name != "x86_64":
+            self.skipTest("x86_64 target cases")
+        measure = runpy.run_path(str(pathlib.Path(__file__).with_name("baseline.py")))["measure"]
+        config = spack.config.CONFIG
+        roots = ["m4+sigsegv", "libsigsegv"]
+        with config.override("concretizer:targets:host_compatible", False), config.override(
+            "packages:all:target", ["x86_64", "haswell"]
+        ), config.override("concretizer:concretization_cache:enable", False), config.override(
+            "concretizer:duplicates:strategy", "minimal"
+        ):
+            with config.override("concretizer:targets:granularity", "microarchitectures"):
+                generic = reference(["libsigsegv@2.15 target=x86_64"], duplicates="minimal")[0]
+                micro = reference(["libsigsegv@2.16 target=haswell"], duplicates="minimal")[0]
+            offered = sorted([generic.dag_hash(), micro.dag_hash()])
+
+            def factory(is_usable, configuration):
+                return [spack.spec_filter.SpecFilter(lambda: [generic, micro], is_usable)]
+
+            # Reuse of the newer library outranks m4's soft target preference, but
+            # generic granularity removes that library from the target domain.
+            for granularity, chosen in (("generic", generic), ("microarchitectures", micro)):
+                with self.subTest(granularity=granularity), config.override(
+                    "concretizer:targets:granularity", granularity
+                ), config.override("concretizer:reuse", {"from": [{"type": "external"}]}):
+                    with config.override("concretizer:solver", "clingo"):
+                        expected = measure(roots, factory)
+                    with config.override("concretizer:solver", "maxsat"), patch.object(
+                        asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
+                    ):
+                        actual = measure(roots, factory)
+                    for trial, backend in ((expected, "clingo"), (actual, "maxsat")):
+                        self.assertEqual(trial["status"], "sat", trial.get("diagnostic"))
+                        self.assertEqual(trial["backend"], backend)
+                        self.assertEqual(trial["eligible_hashes"], offered)
+                        self.assertEqual(trial["reused_hashes"], [chosen.dag_hash()])
+                        app, lib = trial["root_hashes"]
+                        self.assertEqual(lib, chosen.dag_hash())
+                        self.assertEqual(trial["nodes"][app]["target"], str(chosen.target))
+                    self.assertGreater(actual["ipc_bytes"], 0)
+                    self.assertEqual(actual["root_hashes"], expected["root_hashes"])
+                    self.assertEqual(actual["nodes"], expected["nodes"])
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_external_ties_and_modules(self):
         entries = [{"spec": "m4@1.4.19", "prefix": f"/opt/{name}"} for name in ("a", "b")]
         module = {"spec": "m4@1.4.19", "modules": ["m4/1.4.19"]}
