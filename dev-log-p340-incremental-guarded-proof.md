@@ -119,3 +119,25 @@ grammar and whitespace checks passed. Editor syntax check timed out.
   display cap to 32 stopped before native solve. The conditional
   `#show` control was refused. Next: check a real timeout and at most
   one small builtin pair. No production or large workload changes.
+
+## 2026-12-31 - crossing real deadlines at `9b7f79bb86f5`
+
+Two further small mock `~debug` to `+debug` probes with the active
+two-member requirement, one at a time. Used sleeping test callbacks
+instead of an expensive problem to force genuine elapsed-time overruns.
+Each native call 1 reported **three callbacks, one proved optimum**.
+
+* 30 ms block budget, sleep 60 ms after 65 signed symbols: declined
+  `block deadline exceeded` 60.7 ms after starting the delay,
+  unexhausted, no signal. This reached the check during construction,
+  not a timeout in the search for the first optimum.
+* One-second Spack solve timeout, sleep 1.120 s after inserting the
+  block but before returning from the proved callback: declined with
+  the original Spack timeout as cause, unexhausted, native signal 9.
+  Returned 1.121 s after starting the delay. Cancellation did **not**
+  preempt the callback at one second.
+* Neither reached diagnosis, reconstruction or cache access. Both
+  discarded the control and refused the next request. This demonstrates
+  the difference between a bounded acceptance policy and a hard
+  execution bound. Use an externally supervised worker for the latter;
+  do not opt in to this inside a production solver process.
