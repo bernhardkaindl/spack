@@ -59,6 +59,29 @@ It still needed 34 frames, not the original last epoch's 21. The
 answer matched but the search changed. This used knowledge of a
 completed solve, not a production cache or a new stock comparison.
 
+### Shipped settings: repeating a failed request
+
+[P3.62](dev-log-p362-clingo-failure.md), `3a732b51b9ad`: change just the
+HPC100 HDF5 root to `hdf5~mpi`, keeping `netcdf-c+mpi`. One cold and one
+repeat per clingo factory, from launching `spack python` to catching the
+fully diagnosed exception. This is a different boundary from the success
+table and the cache-disabled MaxSAT proof below.
+
+| Request | Stock (s) | Incremental (s) | Ratio |
+| --- | ---: | ---: | ---: |
+| Cold | 42.089 | 42.763 | 0.98x |
+| Repeat | 37.419 | 38.760 | 0.97x |
+
+**Four answer-cache misses, no stores.** Both repeats read warm recipe
+indexes and compiler information, but still loaded, grounded and solved
+the primary program, then ran a second control to explain the failure.
+The `one_of` guard selected fresh clingo both times. All four matched
+on the 609,132 winning symbols, preview, causes, stderr and full exception.
+Stock spent 26.125 s on primary loading, grounding and solving on repeat.
+That is not a measured cache saving. The [failure reuse constraints](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request)
+exclude timeouts and incomplete solves; the success-cache key alone
+does not identify an equivalent diagnostic.
+
 ## Fresh MaxSAT vs stock, answer cache off
 
 [P3.42](dev-log-p342-maxsat-perf.md) at `4b06b02c8c30`,

@@ -1264,3 +1264,13 @@ appropriate graph and inventory. On HPC100, stock took 44.163 / 11.859 s
 cold / repeat vs MaxSAT 26.602 / 19.427 s and incremental 43.425 /
 11.988 s. The penalty on repeat still exceeds worker optimization and
 encoding combined. No incremental control reuse, no solver change.
+
+## P3.62 - Cost of repeated clingo failures
+
+2026-12-31. Integrated `53fcba4f92c7`. The [HPC100 MPI conflict](dev-log-p362-clingo-failure.md)
+took 37.419 s stock / 38.760 s incremental on repeat. Warm indexes
+helped but diagnosis raised before any `Answer` could be cached.
+All four reports matched including the printed exception. The
+[design](lib/spack/docs/solver/clingo-front-end.md#repeating-a-failed-request)
+separates exact primary identity from regenerating the current messages.
+No production cache change.

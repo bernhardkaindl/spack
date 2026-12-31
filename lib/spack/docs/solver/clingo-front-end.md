@@ -72,6 +72,49 @@ inventory. A smaller real solve, conflict and cached restore matched on
 results, model counts and diagnostics. This measures setup, not a speedup
 in search or a demonstrated reduction in independent CLI launch times.
 
+## Repeating a failed request
+
+The answer cache does **not** remember the [HPC100 MPI conflict](../../../../dev-log-p362-clingo-failure.md).
+With shipped defaults, stock took 42.089 / 37.419 s cold / repeat and
+`clingo-incremental` took 42.763 / 38.760 s in fresh processes. The
+repeats read recipe indexes and compiler output, but all four requests
+missed the answer cache. The incremental guard chose `fresh` twice.
+Clingo found an optimal model **with errors**. `ErrorHandler` printed the
+initial conflict, derived the causes on a second control and raised before
+`_run_clingo` could return an `Answer`. Neither cache published anything.
+
+Primary load, ground and solve cost 26.1-26.7 s on repeat. This warrants
+checking how often *identical* failures recur. It does not justify treating
+an exception or an existing answer-cache key as proof of a conflict.
+
+* **Recompute the inputs.** Resolve and validate the ordered requests,
+  check compilers and reuse, generate and order ASP, and read the rules.
+  The existing key uses the sorted program and primary control text. It
+  does not identify the clingo build and options, hidden-atom collection,
+  tie policy, diagnostic rules or Python reporting code. Check file
+  boundaries and any includes. Lookup also precedes incremental eligibility:
+  the same unguarded input need not describe a live control's assignments
+  or call history. Preserve namespace separation and session semantics.
+* **Only a completed, equivalent failure could replace primary search.**
+  Start with fresh, unified, unlimited solves. Require a finished,
+  exhausted, optimal primary result with actual errors and a completed
+  diagnosis. Exclude partial results, timeouts (also `UnsatisfiableSpecError`),
+  interrupts, native UNSAT, missing compilers and internal errors. A cost
+  vector or the attributes in a successful `Answer` cannot reproduce the
+  chosen error model. A missing, corrupt, untrusted or incompatible record
+  must leave the real solve in place.
+* **Still report the current request.** With only the ordered winning
+  symbols, the secondary solve must run again. Avoiding both controls
+  would also require verified initial errors and ordered secondary errors,
+  reasons and cause edges under the same `error_messages.lp` and projection.
+  Rebuild messages with the current input order and refused-deprecation
+  table: ASP IDs and labels do not carry all the explanatory text. Preserve
+  cause traversal order, preview, numbering, duplicate suppression, output
+  streams and the full exception with `printed=True`. Compare against
+  fresh solves under different hash seeds: `handle_error` iterates over
+  `set(causes)` and this sample fixed the seed. Do not replay raw terminal
+  text or invent trace events for work that did not run.
+
 ## Memory at the model callback
 
 `PyclingoDriver._run_clingo` needs the first minimum of **both** cost and
