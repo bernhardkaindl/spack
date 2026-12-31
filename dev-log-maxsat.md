@@ -1376,3 +1376,19 @@ On the integrated tree with builtin `9bf2c8fb3753`, 25 command tests
 and three native trace tests passed, including metadata expansion and
 interruption. Ruff, scoped formatting, targeted mypy and whitespace
 passed. Additional groups and independent solves are still excluded.
+
+## P3.70 - Ordered clingo diagnostics
+
+2026-12-31. Integrated the clingo chat's [measurements and cause index](dev-log-p370-clingo-diagnosis.md)
+through `1b888bafcd66`. One scan of the diagnostic model preserves
+parent order and string set IDs. This also applies to MaxSAT retries.
+Keep the measured formatting CPU saving separate from the slightly
+longer live API call. No rule, cache, eligibility or search change.
+
+The first integration run caught a test that counted calls to the two
+old decoders. It now counts model scans during formatting and still
+requires both roots in each explanation. With cached pytest 8.4.2
+and clingo 5.5.0 LEGACY, the two error test files, multi-conflict and
+incremental edit tests had 55 passes and two existing expected failures.
+The offline diagnostic checker (six forced-projection comparisons),
+two replay/cause checks, Ruff and targeted mypy also passed.

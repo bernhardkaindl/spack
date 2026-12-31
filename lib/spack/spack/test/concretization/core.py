@@ -1669,14 +1669,21 @@ spack:
 
     def test_multiple_conflicts_share_condition_data(self, monkeypatch):
         """Decode the error model once, but explain both roots for each conflict."""
-        extract = spack.solver.asp.extract_args
-        predicates = []
+        scans = 0
 
-        def record_extraction(model, predicate_name):
-            predicates.append(predicate_name)
-            return extract(model, predicate_name)
+        class CountedModel(list):
+            def __iter__(self):
+                nonlocal scans
+                scans += 1
+                return super().__iter__()
 
-        monkeypatch.setattr(spack.solver.asp, "extract_args", record_extraction)
+        class ObservedHandler(spack.solver.asp.ErrorHandler):
+            def error_messages(self, error_args):
+                if self.full_model is not None:
+                    self.full_model = CountedModel(self.full_model)
+                return super().error_messages(error_args)
+
+        monkeypatch.setattr(spack.solver.asp, "ErrorHandler", ObservedHandler)
         solver = spack.solver.asp.Solver(context=spack.context.default())
         specs = [Spec("mpileaks+debug+opt"), Spec("mpileaks~debug~opt")]
         with pytest.raises(spack.solver.asp.UnsatisfiableSpecError) as exc:
@@ -1684,7 +1691,7 @@ spack:
 
         for spec in specs:
             assert str(exc.value).count(f"required because {spec} requested explicitly") == 2
-        assert predicates.count("condition_reason") == predicates.count("condition_cause") == 1
+        assert scans == 1
 
     @pytest.mark.regression("22533")
     @pytest.mark.parametrize(

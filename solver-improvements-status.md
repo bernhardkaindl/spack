@@ -386,6 +386,16 @@ avoided 79.68% of literal lookups but saved just 0.105-0.157 s of CPU
 Keep the literal checks. There is no demonstrated end-to-end benefit or
 verified contract across all supported clingo bindings.
 
+[P3.70](dev-log-p370-clingo-diagnosis.md#production-validation) now
+[indexes reasons and parent edges together](lib/spack/docs/solver/clingo-front-end.md#preserving-order-in-live-diagnosis)
+when formatting a clingo error. On the HPC100 MPI conflict, formatting
+used less CPU in 10/10 pairs, saving a median **0.202 s (40.6%)**.
+Total diagnosis CPU improved in 8/10 pairs, only 2/4 with the production
+handler. Both live stock requests matched on the ordered models, cause
+trees and report bytes, but API wall was **41.984 vs 42.300 s**. This
+does not speed up the first error or establish a faster solve. A faster
+ASP join changed the printed explanation and was rejected.
+
 ## Investigating a slow or stuck solve
 
 Use `spack solve --trace-dir NEW-DIR` with the original settings and
