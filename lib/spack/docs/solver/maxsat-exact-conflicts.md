@@ -41,20 +41,25 @@ This is not evidence of a faster native UNSAT search.
 
 ### Explicit root versions
 
-Before reporting a mandatory conflict, check the explicit version constraints
-on **all** roots, including those outside the proof. For example, given
+Before reporting a mandatory conflict **or starting search**, check
+**all** original abstract inputs, including those outside the proof.
+For example, given
 `fftw+mpi precision:=quad` and `m4@99`, stock rejects the unavailable M4
 prefix before solving. In contrast, stock accepts `m4@=99` as an ad hoc
 exact version by default.
 
-For a prefix, range or list, require a declared version satisfying the
-Spack constraint. When `SPACK_CONCRETIZER_REQUIRE_CHECKSUM` is present,
-also require this for exact versions and apply [ASP's checksum
-filter](../../spack/solver/asp.py) to packages with code. A missing match
-is **not** proof of invalid input: reuse, package configuration or another
-input can supply versions. Retry stock on the original inputs before
-worker startup. This [eligibility check](../../../../dev-log-p371-validation.md)
-does not change search or relax the exact release rules below.
+Require a declared version satisfying each prefix, range, list or
+unconstrained request. When `SPACK_CONCRETIZER_REQUIRE_CHECKSUM` is
+present, also require this for exact versions and apply [ASP's checksum
+filter](../../spack/solver/asp.py) to packages with code. For instance,
+`lwm2` has a declaration but none survives the filter. Stock diagnoses
+`lwm2` and `lwm2@=torus` with different exceptions.
+
+A missing match is **not** proof of invalid input: reuse, configuration
+or another input can supply versions. Retry stock with the original inputs.
+The [proof-only check](../../../../dev-log-p371-validation.md) now also
+covers [policy and search](../../../../dev-log-p375-stock-validation.md);
+it does not relax the exact release rules below.
 
 ## Local recipe conflicts
 

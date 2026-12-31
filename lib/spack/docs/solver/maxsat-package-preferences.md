@@ -34,6 +34,32 @@ choose another release to avoid the `prefer` penalty.
   Active groups outrank the release and variant defaults. A matching member
   imposes its variant values; its `when` clause merely activates the group.
 
+## Version eligibility
+
+The factory checks `version` preferences and every versioned member of a
+package-specific `require` group before proof or search. Stock validates
+possible packages, not just selected nodes: even `m4~sigsegv` can expose
+a bad `libsigsegv` preference. If the declarations cannot witness a member,
+retry stock rather than raising a configuration error. The factory checks
+all configured packages conservatively; even a malformed preference may
+be irrelevant to stock's possible graph. An exact `require` member may
+introduce a new release and change which variant wins. This check does
+not turn `prefer`, `conflict` or `all` defaults into hard pins.
+
+When `SPACK_CONCRETIZER_REQUIRE_CHECKSUM` is set, use stock's checksum
+predicate for fresh releases of packages with code **before** expanding
+ranges or sorting releases. This includes dependencies. Configured compiler
+versions still participate separately in compiler ranking. A recipe
+`requires` directive is not a source of ad hoc releases. Retry stock for
+local versioned members, even under inactive local guards: stock emits
+every member. Also retry for active versioned clauses during expansion
+or final graph validation. Rejecting individual candidates need not
+preserve group order or the option of disabling a guard to keep a newer
+release. This is not a traversal of every possible recipe.
+See the [factory comparisons](../../../../dev-log-p375-stock-validation.md).
+
+## Provider preferences
+
 For a fresh, unified request with one ordinary root, MaxSAT also handles a
 single plain provider preference on a direct `zlib-api` or `mpi` link or
 run dependency:
