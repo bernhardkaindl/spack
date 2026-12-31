@@ -65,3 +65,31 @@ new measurements yet.
 * Ruff lint/format, project mypy, Python 3.8 grammar and whitespace passed
   for the two Python files. Editor Pylance requests timed out. Independent
   factory checks and the single small real sequence are pending.
+
+## 2026-12-31 - separate mock factories and bounds at `0fa85842d04c`
+
+`bin/spack -m python share/spack/qa/clingo_incremental.py --expect 5.5.0`,
+first `--factory clingo`, then `--factory clingo-incremental --reference`
+with the first JSON. Both serial, `nice -n 19`, no cache or installed-spec
+reuse. The driver restores the first request after the last edit:
+
+```bash
+'quantum-espresso@=1.0+veritas+invino' 'fftw@1.0+mpi' \
+  --edit 'fftw@1.0~mpi' 'quantum-espresso@=1.0~invino+veritas' \
+  --edit 'quantum-espresso@=1.0~veritas+invino' 'fftw@1.0~mpi' \
+  --edit 'quantum-espresso@=1.0~veritas~invino' 'fftw@1.0~mpi'
+```
+
+* Four distinct ASP inputs. All five complete outcomes were strictly
+  equal across processes, including 37 costs and the 462-byte conflict
+  diagnostic (error cost 1000). Verified ordered roots, both QE values,
+  FFTW MPI and the libelf 0.8.12/0.8.13 choice. SAT graphs had 10/9/9/10
+  nodes and 18/16/16/18 variant entries. Stock calls were all 0; selected
+  calls 0/1/2/3/4, one ground, all five assigned, no fallback or retry.
+* A separate small mock check combined three two-flag roots and two
+  single-flag roots (QE, zlib, mpileaks, FFTW and HDF5). Exactly 80
+  guards allowed a real mpileaks edit, calls 0/1. Adding `mpich+debug`
+  exceeded the budget: `fresh`, call 0, no assignment or retained control.
+  Compared all three results to stock. Opposing `zlib@1.2.11+shared+pic`
+  and `zlib@1.2.11~shared~pic` also matched stock in two ordinary
+  `when_possible` rounds without a retained control.
