@@ -4621,9 +4621,6 @@ def test_concretization_cache_roundtrip_result(use_concretization_cache):
     assert result1 == result2
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="An unrestricted retry reuses the timed-out answer"
-)
 def test_concretization_cache_skips_timeout(use_concretization_cache, mutable_config, monkeypatch):
     """A best-effort timeout must not change the result of a later unrestricted solve."""
     ctx = spack.context.default()
@@ -4667,9 +4664,6 @@ def test_concretization_cache_skips_timeout(use_concretization_cache, mutable_co
     assert not entries_after_timeout
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="Older incomplete answers suppress a full search"
-)
 @pytest.mark.parametrize(
     "summary",
     [

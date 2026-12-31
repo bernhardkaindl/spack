@@ -277,7 +277,9 @@ The cache is configured under the ``concretizer:concretization_cache`` attribute
 When set to ``true``, Spack will utilize a cache of solver outputs from successful concretization runs.
 When enabled, Spack will check the concretization cache prior to running the solver.
 If a previous request to solve a given problem is present in the cache, Spack will load the solver's answer from the cache rather than running the solver, and build the concrete specs from it.
-Specs not previously concretized will be added to the cache on a successful solve.
+Spack only caches answers from completed searches.
+When ``concretizer:error_on_timeout`` is ``false``, Spack can return the best configuration found before a timeout without caching the incomplete result.
+Spack also ignores incomplete answers cached by older versions, so a later solve without a time limit can finish optimizing the same request.
 The cache additionally holds solver statistics, so commands like ``spack solve`` will still return information about the run that produced a given solver result.
 
 This cache is a subcache of the :ref:`Misc Cache` and as such will be cleaned when the Misc Cache is cleaned.
