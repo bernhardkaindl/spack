@@ -1,12 +1,34 @@
 # Spack solver improvements: decision and measurements
 
-**2026-12-31 | Keep `clingo` as the default.** With the shipped settings
-MaxSAT saved 19.6 seconds on the first HPC100 solve but **lost 7.2 seconds
-on repeat**. Both graphs matched. It beat stock on both M4 requests.
-Early contradiction proofs help, but paying for both solvers on a late
-failure hurts. No measured builtin edit reused an incremental control
-under the current tie guard. Neither alternative passes the default-switch
-gates.
+## Can a different solver replace clingo as the default?
+
+**No. Keep stock `clingo` as the default.** The two [selectable
+alternatives](lib/spack/docs/design/pubgrub-solver.md#selecting-a-solver)
+are useful experiments, but neither consistently reduces user wait while
+preserving Spack's answers. A changed variant anywhere in the graph is
+a regression, even at equal cost.
+
+* **MaxSAT** is the strongest candidate for a new, expensive solve. It
+  won on the first 100-root HPC solve and both small M4 requests below.
+  But it lost on the large stock cache hit. It still [needs clingo](lib/spack/docs/solver/maxsat-settings.md)
+  for ambiguous variant choices, installed compilers, unsupported recipes
+  and other policies. A late refusal can make users pay for both solvers.
+  Its fast contradiction proofs apply to specific mandatory constraints,
+  not arbitrary failed searches.
+* **`clingo-incremental`** still uses clingo. It can reuse a grounded
+  program across certain Boolean edits on **one live solver instance**,
+  not across CLI processes. In the [current edit tests](#incremental-clingo-550-vs-stock)
+  **0 of 9** M4 and HPC100 requests reused grounding. Removing the
+  `one_of` check risks [changing tied variants](dev-log-p336-incremental-ties.md).
+  An answer-cache hit is not incremental solving.
+* **Other approaches:** [PubGrub](lib/spack/docs/solver/maxsat.rst#why-this-approach)
+  can find feasible plans and explain conflicts, but the first feasible
+  plan need not minimize rebuilds, duplicates and variant penalties.
+  Explicit cost bounds and decomposition [struggled on densely shared
+  graphs](lib/spack/docs/design/pubgrub-solver.md#p1-incremental-maxsat).
+  None is a third selectable alternative. The lowest-risk path today is to
+  [reduce setup and diagnosis work](#shared-clingo-setup-and-driver-memory)
+  in stock clingo, while testing MaxSAT against both cache misses and hits.
 
 This is the rolling summary. Replace comparisons when their code, inputs
 or eligibility change; retain individual samples and failed checks in the
@@ -14,6 +36,48 @@ linked development logs. **Ratio = stock seconds / selected seconds**;
 above 1 is faster. Wait change is `(selected / stock - 1) * 100`.
 Times include fallback when it happened. Do not compare rows from different
 timing boundaries or add speedups across workloads.
+
+### When does the MaxSAT repeat penalty matter?
+
+**How often in real use is unknown.** The benchmarks deliberately ask
+twice. In [P3.43](dev-log-p343-default-perf.md), [P3.49](dev-log-p349-repeat-control.md),
+[P3.60](dev-log-p360-shipped.md) and [P3.66](dev-log-p366-shipped.md),
+MaxSAT lost **all four HPC100 repeats** and won **all four M4 repeats**.
+These are the same two workloads at different revisions, not a sample
+of user commands. MaxSAT itself got faster on the second HPC100 request;
+stock got faster by much more.
+
+* **A solve with a cached answer.** Stock still generates the problem
+  and reconstructs the graph, but skips grounding and search. The
+  [key](lib/spack/spack/solver/asp.py) covers the ordered ASP and rule
+  text, not just the command line. A repeated `spack solve`, a forced
+  reconcretization or [restoring an earlier edit](dev-log-p341-cache-qa.md)
+  can hit a surviving entry, even in another process. Native MaxSAT
+  starts a new worker and rediscovers the candidates. `reuse: true`
+  offers installed artifacts; it does **not** cache the answer.
+* **No solve.** An unchanged locked environment normally [skips
+  concretization](dev-log-p345-cli-edits.md) unless forced. Neither
+  solver searches. Do not count this as a hit or a MaxSAT loss.
+* **A new search.** Changes to roots, recipes, policy, compilers or
+  inventory that change the generated problem cause a miss. So does a
+  missing or evicted entry. The [repeated MPI conflict](#shipped-settings-repeating-a-failed-request)
+  stored no answer. Warm recipe indexes alone are not a solver hit.
+
+**Scale of the trade-off:** in P3.66 the first HPC100 request saved
+19.588 s and the repeat cost 7.163 s extra. One cold plus
+one repeat took 41.751 s with MaxSAT vs 54.176 s stock. If those times
+held, stock would lead at **three repeats after one cold solve**
+(`19.588 / 7.163 = 2.73` repeats, about 73% hits at break-even).
+This is an illustration, not a measured hit rate, a prediction for warm
+misses or permission to offset a regression with other wins.
+
+To measure local exposure, [trace](#investigating-a-slow-or-stuck-solve)
+representative **stock** commands without `--dump-inputs`. For comparable
+large solves with caching enabled, count `clingo.cache-hit` divided by
+hits plus `clingo.cache-miss`. Separate successful and failed requests,
+count rounds separately, and report `environment.no-new-specs` outside
+that denominator. Record elapsed times too: a hit on M4 is not a hit on
+HPC100.
 
 ## Shipped settings: time to the answer
 
@@ -250,6 +314,13 @@ failure. It used fresh clingo; CLI processes do not share a control.
 
 ## Incremental clingo 5.5.0 vs stock
 
+The [opt-in implementation](lib/spack/docs/solver/clingo-incremental.md)
+requires legacy 5.5.0 and unified calls. Eligible roots can change one
+or two Boolean values, not the flag names, versions, fixed program or
+rules. It still rebuilds the input and result each time. `when_possible`
+uses ordinary clingo. Look for `incremental.reuse` and a rising native
+call count, not a `cache` or `fresh` result.
+
 This workflow retains one solver, edits a Boolean and restores the
 original request. [P3.42](dev-log-p342-inc-perf.md), `4b06b02c8c30`,
 summed API seconds including the initial grounding, no answer cache.
@@ -262,8 +333,10 @@ restore matched the original, including a 1,861-byte conflict diagnostic.
 | HPC100, flip HDF5 MPI into conflict | 1 | 112.190 | 124.389 | 0.90x | +10.9% | 0/0/0 |
 
 Both workloads reached the multi-member `one_of` tie guard. The factory
-correctly used fresh clingo for **every** request. The historical 52.47 to
-29.83 s result does not apply. No current builtin edit win is established.
+used fresh clingo for **every** request. The [historical 52.47 to
+29.83 s conflict](lib/spack/docs/solver/clingo-incremental.md#historical-qa-experiment-p328)
+used a precomputed edit domain and an already grounded control. It is not
+a current factory speedup. No current builtin edit win is established.
 
 - [Earlier small builtin zlib](dev-log-p335-incremental-multi.md):
   one A/B/A sequence took 17.280 s vs 35.580 s summed API wall
