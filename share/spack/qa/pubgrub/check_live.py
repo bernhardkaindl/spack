@@ -34,6 +34,7 @@ import spack.spec_filter
 import spack.store
 import spack.traverse
 import spack.variant
+from spack.enums import Deprecation, DeprecationReason, DeprecationSeverity
 from spack.environment.environment import DEFAULT_USER_SPEC_GROUP, ReusableSpecsFactory
 from spack.main import SpackCommand
 from spack.solver import trace
@@ -2070,17 +2071,17 @@ class BuiltinRecipes(unittest.TestCase):
             for roots in (
                 ["fftw+mpi precision:=quad"],
                 ["fftw+mpi precision=quad"],
+                ["fftw@=3.3.10+mpi precision:=quad"],
                 ["m4", "fftw+mpi precision:=double,quad"],
             ):
-                with self.subTest(roots=roots), self.assertRaises(
-                    asp.UnsatisfiableSpecError
-                ) as raised:
-                    solver.solve(list(map(Spec, roots)))
-                message = str(raised.exception)
-                self.assertIn("fftw: Quad precision is not supported in MPI", message)
-                self.assertIn(f"'{roots[-1]}' was requested explicitly", message)
-                self.assertIn("'fftw' conflicts with 'precision=quad' when '+mpi'", message)
-                self.assertNotIn("m4", message)
+                with self.subTest(roots=roots):
+                    with self.assertRaises(asp.UnsatisfiableSpecError) as raised:
+                        solver.solve(list(map(Spec, roots)))
+                    message = str(raised.exception)
+                    self.assertIn("fftw: Quad precision is not supported in MPI", message)
+                    self.assertIn(f"'{roots[-1]}' was requested explicitly", message)
+                    self.assertIn("'fftw' conflicts with 'precision=quad' when '+mpi'", message)
+                    self.assertNotIn("m4", message)
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_split_recipe_conflict(self):
@@ -2091,12 +2092,17 @@ class BuiltinRecipes(unittest.TestCase):
             asp.Solver, "solve_with_stats", side_effect=AssertionError("fallback")
         ), patch.object(encoding, "maxsat_worker", side_effect=AssertionError("search")):
             solver = spack.solver.create_solver(context=spack.context.default())
-            for imposed in ("fftw+mpi", "pfft"):
-                pair = ["fftw precision:=quad", imposed]
+            for quad, imposed, extra in (
+                ("fftw precision:=quad", "fftw+mpi", ["m4"]),
+                ("fftw precision:=quad", "pfft", ["m4"]),
+                ("fftw precision:=quad", "fftw@=3.3.10+mpi", []),
+                ("fftw@=3.3.10 precision:=quad", "pfft", []),
+            ):
+                pair = [quad, imposed]
                 for roots in (pair, pair[::-1]):
                     with self.subTest(roots=roots):
                         with self.assertRaises(asp.UnsatisfiableSpecError) as raised:
-                            solver.solve([Spec("m4"), *map(Spec, roots)])
+                            solver.solve(list(map(Spec, extra + roots)))
                         message = str(raised.exception)
                         self.assertIn("fftw: Quad precision is not supported in MPI", message)
                         self.assertIn(
@@ -2108,6 +2114,92 @@ class BuiltinRecipes(unittest.TestCase):
                             self.assertIn("'pfft' requires 'fftw+mpi+pfft_patches'", message)
                             self.assertNotIn("'fftw+mpi+pfft_patches' was requested", message)
                         self.assertNotIn("m4", message)
+
+    def test_exact_release_proof_boundaries(self):
+        root = "fftw@=3.3.10+mpi precision:=quad"
+        split = ["fftw@=3.3.10 precision:=quad", "pfft"]
+        config = spack.config.CONFIG
+        with config.override("concretizer:reuse", False):
+            for roots in (
+                ["fftw@3.3.10+mpi precision:=quad"],
+                ["fftw@3.3.9:3.3.10+mpi precision:=quad"],
+                ["fftw@=3.3.9,=3.3.10+mpi precision:=quad"],
+                ["fftw@=99+mpi precision:=quad"],
+                ["fftw@=3-3-10+mpi precision:=quad"],
+                ["fftw@=2.1.5+mpi precision:=quad"],
+                ["fftw@=2.1.5 precision:=quad", "pfft"],
+                ["fftw@=3.3.10+mpi precision:=double,float"],
+                ["fftw@=3.3.10+mpi precision=quad,invalid"],
+                [root + " target=x86_64"],
+                [root + " %gcc"],
+                [root, "m4@999:"],
+                [root, "mpi"],
+                [split[0], "pfft target=x86_64"],
+                [split[0], "fftw@=3.3.10+mpi"],
+            ):
+                with self.subTest(roots=roots):
+                    self.assertIsNone(live.Metadata(roots, None, None).proven_root_conflict([]))
+
+            partial = live.Metadata(split, None, None, partial=True)
+            self.assertIsNone(partial.proven_root_conflict([]))
+            for name in ("fftw", "pfft"):
+                metadata = live.Metadata(split, None, None)
+                old = spack.externals.external_spec(
+                    {"spec": f"{name}@1", "prefix": "/opt/old"}, repo=spack.repo.PATH
+                )
+                parent = Spec("m4")
+                parent.add_dependency_edge(old, depflag=dt.LINK, virtuals=())
+                self.assertIsNone(metadata.proven_root_conflict([parent]))
+                metadata.cache.nonbuildable.add(name)
+                self.assertIsNone(metadata.proven_root_conflict([]))
+
+            for key, value in (
+                ("concretizer:reuse", True),
+                ("concretizer:unify", "when_possible"),
+                ("packages:fftw:require", ["@3.3.11"]),
+                ("packages:fftw:version", ["99"]),
+            ):
+                with self.subTest(key=key), config.override(key, value):
+                    cache = live.RecipeCache()
+                    cache.read_package_rules()
+                    metadata = live.Metadata([root], None, None, cache)
+                    self.assertIsNone(metadata.proven_root_conflict([]))
+
+            pkg = spack.repo.PATH.get_pkg_class("fftw")
+            metadata = live.Metadata([root], None, None)
+            version = Spec(root).versions.concrete
+            with patch.dict(pkg.versions, {version: {"branch": "main"}}):
+                self.assertIsNone(metadata.proven_root_conflict([]))
+            retired = Deprecation(DeprecationReason.RETIRED, DeprecationSeverity.HIGH)
+            with patch.dict(pkg.deprecations, {Spec("@3:+mpi"): [retired]}):
+                self.assertIsNone(metadata.proven_root_conflict([]))
+            rule = {Spec("@3:+mpi"): [(Spec("precision=quad"), "release-specific")]}
+            with patch.object(pkg, "conflicts", rule):
+                self.assertIsNone(metadata.proven_root_conflict([]))
+            definitions = pkg.variant_definitions
+
+            def conditional(name):
+                if name == "mpi":
+                    return [(Spec("@3:"), definitions(name)[0][1])]
+                return definitions(name)
+
+            with patch.object(pkg, "variant_definitions", side_effect=conditional):
+                self.assertIsNone(metadata.proven_root_conflict([]))
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_exact_release_preserves_validation(self):
+        config = spack.config.CONFIG
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(asp.Solver, "solve_with_stats") as retry, patch.object(
+            encoding, "maxsat_worker", side_effect=AssertionError("search")
+        ):
+            solver = spack.solver.create_solver(context=spack.context.default())
+            for bad in ("m4+unknown", "hdf5 mpi=neither"):
+                inputs = [Spec("fftw@=3.3.10+mpi precision:=quad"), Spec(bad)]
+                self.assertIs(solver.solve_with_stats(inputs), retry.return_value)
+                self.assertIn("root variant validation", solver.fallback_reason)
+                self.assertIs(retry.call_args.args[0], inputs)
 
     def test_split_recipe_proof_boundaries(self):
         quad = "fftw precision:=quad"
@@ -2246,7 +2338,7 @@ class BuiltinRecipes(unittest.TestCase):
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_conflict_uses_clingo_diagnostic(self):
-        # Version-pinned requests are outside the local recipe proof.
+        # The prefix @3.3.10 is a range, not the declared release pin @=3.3.10.
         inputs = [Spec("fftw@3.3.10+mpi"), Spec("fftw precision:=quad")]
         with spack.config.CONFIG.override(
             "concretizer:solver", "maxsat"

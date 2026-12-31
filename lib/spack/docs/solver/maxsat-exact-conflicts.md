@@ -51,9 +51,10 @@ Report the recipe's message, the explicit root and the two predicates.
 
 Like clingo's `conflict_internal` rule, this proof requires a **build**:
 an installed or external FFTW need not obey today's directive. Apply
-the scope and input checks above. Require a buildable, unversioned,
-untargeted package, plain literals, a message and two variant predicates
-without dependency edges. Never infer `+mpi` from a default.
+the scope and input checks above. Require a buildable, untargeted package,
+plain literals, a message and two variant predicates without dependency
+edges. Keep the requests unversioned except for the [single release
+case](#one-exact-release). Never infer `+mpi` from a default.
 
 ### Two sources for the same build
 
@@ -71,10 +72,41 @@ or historical parent's current recipe.
   build/link dependency `fftw+mpi+pfft_patches` forces `+mpi`. Show
   that edge and both user requests.
 * With `fftw precision:=double,float` and `pfft`, search still runs.
-  A version pin such as `fftw@3.3.10+mpi` also remains outside this
-  proof; a restricted search failure must still retry stock.
+  A version **prefix** such as `fftw@3.3.10+mpi` also remains outside
+  this proof; a restricted search failure must still retry stock.
 
 See the [factory controls](../../../../dev-log-maxsat.md#p350---two-sources-for-a-recipe-conflict).
+
+### One exact release
+
+`fftw@=3.3.10+mpi precision:=quad` forces the same two predicates.
+The `@=` pin is an **eligibility check**, not evidence for either
+predicate. Require one matching variant-only directive. Do not extend
+the proof to version-dependent predicates or hide another local conflict
+activated by the pin, as with `fftw@=2.1.5 precision:=quad` and `pfft`.
+
+* Accept one explicit `StandardVersion` matching the spelling of a
+  declared, checksummed builtin release. Exclude prefixes, ranges,
+  alternative spellings, prereleases, development versions, Git provenance
+  and any potentially applicable deprecation, even if policy allows it.
+  Do not infer availability from a restricted candidate list.
+* Cover **all** inputs: one root, two explicit constraints on that root,
+  or one exact root plus a bare second root with a direct unconditional
+  link/run edge. For example, `fftw@=3.3.10 precision:=quad` and `pfft`
+  need the edge `fftw+mpi+pfft_patches`. The edge cannot supply the pin.
+  Do not mask a separate input's version-availability check.
+* Require unified, fresh, single-slot resolution with `reuse: false`,
+  no test dependencies or package rules, and no variant, version or
+  target preferences. The selector can still supply externals; keep
+  the historical-closure and buildability checks for both endpoints.
+  The existing input validation and compiler, target, partial-round,
+  virtual and retained-root guards still apply.
+
+In the [P3.64 factory checks](../../../../dev-log-p364-version-build.md)
+the direct and PFFT proofs avoided both worker startup and the clingo
+retry. Switching the PFFT case to `:=double,float` still required search
+and matched the complete stock graph. These are small fresh-build cases,
+not evidence for a more general version or UNSAT proof.
 
 ## Large factory checks
 

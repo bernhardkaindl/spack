@@ -2729,7 +2729,7 @@ class Metadata:
                     elif fresh and not previous and other.variants and parent.variants:
                         # Breadth-first order puts explicit requests before mandatory edges.
                         pkg = self.repo.get_pkg_class(parent.fullname)
-                        conflict = self._explicit_variant_conflict(pkg, other, parent)
+                        conflict = self._explicit_variant_conflict(pkg, other, parent, path)
                         if not conflict:
                             continue
                         lines = [conflict]
@@ -2762,14 +2762,67 @@ class Metadata:
                         pending.append((required, (*path, (parent, when, required))))
         return None
 
-    def _explicit_variant_conflict(self, pkg, root, peer=None):
+    def _plain_release_build(self, pkg, pin, path):
+        """Accept an exact declared archive release, not an inferred candidate or range."""
+        from spack.solver.asp import _is_checksummed_version
+
+        cache = self.cache
+        config = cache.context.config
+        version = pin.versions.concrete
+        if (
+            not isinstance(version, spack.version.StandardVersion)
+            or version.isdevelop()
+            or version.is_prerelease()
+            or pkg.namespace != "builtin"
+            or version not in pkg.versions
+            or pkg.needs_commit(version)
+            or pkg.requirements
+            or pkg.splice_specs
+            or self.max_dupes(pkg.name) != 1
+            or config.get("concretizer:unify") is not True
+            or config.get("concretizer:reuse") is not False
+            or cache.tests
+            or cache.package_rules
+            or cache.default_rules
+            or cache.virtual_providers
+            or cache.virtual_preferences
+            or cache.version_preferences
+            or cache.variant_preferences
+            or any(entry.get("target") for entry in config.get("packages", {}).values())
+            or any(version.satisfies(when.versions) for when in pkg.deprecations)
+        ):
+            return False
+        if path:
+            # Only a second, bare root with a direct unconditional edge. The pin must
+            # come from the user, not from a recipe or another node on the path.
+            source, guard, edge = path[0]
+            parent = self.repo.get_pkg_class(source.fullname)
+            if (
+                len(path) != 1
+                or source.name == pkg.name
+                or source.external
+                or source != Spec(source.name)
+                or guard != spack.spec.EMPTY_SPEC
+                or edge.versions != spack.version.any_version
+                or parent.deprecations
+                or not any(map(_is_checksummed_version, parent.versions.items()))
+            ):
+                return False
+        # StandardVersion equality also accepts alternate separators and leading zeroes.
+        return any(
+            str(v) == str(version)
+            and not info.get("deprecated")
+            and _is_checksummed_version((v, info))
+            for v, info in pkg.versions.items()
+        )
+
+    def _explicit_variant_conflict(self, pkg, root, peer=None, path=()):
         """Check one root, optionally with a second constraint on the same fresh build."""
         requests = (root,) if peer is None else (root, peer)
         if peer is not None and root.variants.keys() & peer.variants.keys():
             return None
         if root.name in self.cache.nonbuildable or any(
             spec.fullname != root.fullname
-            or spec.versions != spack.version.any_version
             or spec.architecture
             or spec.concrete
             or spec.external
@@ -2780,8 +2833,27 @@ class Metadata:
             for spec in requests
         ):
             return None
-        for when, constraint, message in RecipeDomains.local_conflicts(pkg, root, peer):
+        pins = [s for s in requests if s.versions != spack.version.any_version]
+        if pins and (
+            len(pins) != 1
+            or len(self.roots) != len(requests)
+            or any(s.namespace for s in requests)
+            or not self._plain_release_build(pkg, pins[0], path)
+        ):
+            return None
+        conflicts = RecipeDomains.local_conflicts(pkg, root, peer)
+        # A pin can also activate a separate release-specific conflict on its own.
+        if pins and (
+            len(conflicts) != 1
+            or (peer is not None and RecipeDomains.local_conflicts(pkg, pins[0]))
+        ):
+            return None
+        for when, constraint, message in conflicts:
             if not message or not when.variants or not constraint.variants:
+                continue
+            if pins and any(
+                s.name or s.versions != spack.version.any_version for s in (when, constraint)
+            ):
                 continue
             if all(
                 self._plain_variant(pkg, value)
