@@ -932,3 +932,22 @@ Merged [P345](dev-log-p345-incremental-sat-edit.md) as `79e664db5165`.
 The QA witness matched the stock graph and all 762 model symbols, but
 one callback instead of four changed `Result.nmodels` and CLI output.
 First request only, no edit amortization. No change to production routing.
+
+## P3.48 - Implicit GNU Fortran with Clang
+
+2026-12-31. The factory was treating an unqualified direct `%llvm@18`
+as a requirement for LLVM to provide Fortran, even on a client that
+could satisfy the pin with Clang on C or C++. Use the [active language
+edges and matching compiler inventory](lib/spack/docs/solver/maxsat-compiler-preferences.md#a-direct-clang-request-with-implicit-fortran)
+instead. A different installed LLVM release with Flang does not satisfy
+the version pin. This is a routing change, not a new default.
+
+With clingo 5.5.0 LEGACY and builtin `9bf2c8fb3753`, fresh OpenBLAS
+with Fortran and an unpinned `zlib-ng` matched stock's ordered roots,
+variants and typed compiler edges with no fallback. They shared Clang
+18; the Fortran edge selected GCC and its matching runtime. The factory
+also matched stock on a mixed HDF5 check. Four focused live tests passed
+in 78.699 s, including explicit Fortran, Fortran-only, Flang-eligible
+and partial retry controls. Ruff, scoped formatting, Python 3.8 grammar,
+compilation, targeted mypy and whitespace passed. Pylance timed out.
+These are solve checks, not build, ABI or timing results.

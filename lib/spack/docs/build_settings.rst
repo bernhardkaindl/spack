@@ -139,6 +139,9 @@ can share a requested compiler to avoid extra language providers or
 separate build environments. Two C/C++ clients can also require
 different releases of one family, for example ``m4 %gcc@12`` and
 ``zlib-ng %gcc@14``, if each pin identifies a single installation.
+For ``openblas+fortran %llvm@18``, a matching Clang can supply C and C++
+while GCC supplies Fortran when no matching LLVM provides it. Explicit
+``%fortran=llvm`` or a possible Flang choice still requires clingo.
 Ambiguous equal-cost compiler installations use clingo.
 Spack-installed compilers can be candidates even with ``--fresh``.
 MaxSAT retries with clingo if a non-external compiler is available

@@ -136,6 +136,24 @@ roles for LLVM go to clingo in these modes. Partial rounds with restricted
 mixing also use clingo. No failure of this bounded search establishes
 unsatisfiability.
 
+### A direct Clang request with implicit Fortran
+
+`openblas+fortran %llvm@18` requests a direct LLVM dependency, not a
+provider for every language. A fresh unified candidate with an active C
+or C++ build edge can satisfy the pin on that edge. If at least one
+eligible Clang external matches and **none** of the matches provides
+Fortran, use the configured Fortran default (currently only GCC is
+modeled). Resolve the GCC runtime and its `fortran-rt` and `libgfortran`
+virtuals exactly as for an explicit GNU Fortran request. Use the same
+active rules during expansion and reconstruction.
+
+This inference requires one unqualified compiler edge on the client,
+no retained roots and no additional reuse inventory. A Fortran-only
+client, an explicit `%fortran=llvm`, a possible Flang provider or a
+partial round still needs clingo. A different installed LLVM version
+outside the request does not make Flang eligible. Compare the
+[mixed-language factory checks](../../../../dev-log-maxsat.md#p348---implicit-gnu-fortran-with-clang).
+
 These Linux checks compare typed compiler, wrapper, runtime and libc edges
 and variant values throughout aligned DAGs, with clingo fallback forbidden
 on the native parity cases:
@@ -144,6 +162,7 @@ on the native parity cases:
 bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat \
   BuiltinRecipes.test_native_compiler_unmixing \
   BuiltinRecipes.test_native_unified_mixed_compilers \
+  BuiltinRecipes.test_native_clang_with_implicit_fortran \
   BuiltinRecipes.test_native_shared_compiler_families \
   BuiltinRecipes.test_distinct_llvm_compiler_and_library \
   BuiltinRecipes.test_native_partial_compilers \

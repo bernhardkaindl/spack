@@ -1088,6 +1088,46 @@ class BuiltinRecipes(unittest.TestCase):
                         self.assertEqual(m4["libsigsegv"]["c"].dag_hash(), m4["c"].dag_hash())
 
     @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
+    def test_native_clang_with_implicit_fortran(self):
+        externals = live.host_toolchain(spack.context.default())
+        clang = externals.get(live.CLANG, ())
+        versions = {s.version for s in clang if s.satisfies("cxx")}
+        versions.difference_update(s.version for s in clang if s.satisfies("fortran"))
+        if not versions or not any(
+            s.satisfies("fortran") for s in externals.get("builtin.gcc", ())
+        ):
+            self.skipTest("requires Clang without Flang and GNU Fortran")
+        pin = f"llvm@={min(versions)}"
+        config = spack.config.CONFIG
+        with config.override("concretizer:duplicates:strategy", "minimal"), config.override(
+            "concretizer:compiler_mixing", True
+        ):
+            blas, zlib = self.assert_compiler_parity([f"openblas+fortran %{pin}", "zlib-ng"])
+            self.assertTrue(blas["c"].satisfies(pin))
+            self.assertIs(blas["c"], zlib["c"])
+            self.assertEqual(blas["fortran"].name, "gcc")
+            self.assertEqual(blas["gcc-runtime"].version, blas["fortran"].version)
+
+        with config.override("concretizer:solver", "maxsat"), config.override(
+            "concretizer:reuse", False
+        ), patch.object(asp.Solver, "solve_with_stats") as fallback:
+            solver = spack.solver.create_solver(context=spack.context.default())
+            requests = [f"openblas+fortran %fortran={pin}", f"json-fortran %{pin}"]
+            if any(s.satisfies("fortran") for s in clang):
+                requests.append("openblas+fortran %llvm")
+            for request in requests:
+                with self.subTest(request=request):
+                    inputs = [Spec(request)]
+                    solver.solve_with_stats(inputs)
+                    self.assertIn("unsupported fortran provider llvm", solver.fallback_reason)
+                    self.assertEqual(fallback.call_args.args[0], inputs)
+            with patch.object(asp.Solver, "solve_in_rounds", return_value=()) as partial:
+                inputs = [Spec(f"openblas+fortran %{pin}")]
+                list(solver.solve_in_rounds(inputs))
+                self.assertIn("unsupported fortran provider llvm", solver.fallback_reason)
+                self.assertEqual(partial.call_args.args[0], inputs)
+
+    @unittest.skipUnless("--maxsat" in sys.argv, "requires the MaxSAT worker")
     def test_native_shared_compiler_families(self):
         externals = live.host_toolchain(spack.context.default())
         clang = [s.version for s in externals.get(live.CLANG, ()) if s.satisfies("cxx")]

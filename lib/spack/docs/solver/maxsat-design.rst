@@ -179,6 +179,11 @@ family determines the language edges and runtime dependencies. Reused
 artifacts keep their historical compilers. A family common to all clients
 is preferred for unpinned dependencies.
 
+On a fresh unified build a direct ``%llvm`` pin can be satisfied by an
+active C or C++ edge. If no matching Clang provides Fortran, leave that
+language to the configured GCC and include its runtime. Never reinterpret
+an explicit ``%fortran=llvm`` request this way.
+
 Conditional root preferences
 ----------------------------
 

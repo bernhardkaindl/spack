@@ -1726,19 +1726,39 @@ class Metadata:
             return self.domain_keys[self.providers[0]]
         return key
 
-    def compiler_for(self, key, language, index):
+    def compiler_for(self, key, language, index, *, rules=None):
         # C and C++ are provided together. Fortran may use a separate family.
         family = self.recipes.families.get((self.slots.get(key, key), index))
         if language in LANGUAGES and family:
             return family
         group = LANGUAGES if language in LANGUAGES else ("fortran",)
-        families = compiler_families(self.compiler_requests.get(key, ()), group)
+        requests = self.compiler_requests.get(key, ())
+        families = compiler_families(requests, group)
         if len(families) > 1:
             raise Unsupported(f"{key}: conflicting compiler families for {group}")
         default = self.virtuals.get(language)
         if language in LANGUAGES and self.recipes.unmixed_family:
             default = self.recipes.unmixed_family
         family = next(iter(families), default)
+        if (
+            language == "fortran"
+            and family == "llvm"
+            and len(requests) == 1
+            and not requests[0].virtuals
+            and not self.partial
+            and not self.root_pins
+            and not self.inventory
+        ):
+            # A direct %llvm request need not supply every language. Only leave
+            # Fortran to the site default if C/C++ can carry the entire pin.
+            active = self.rules[key, index] if rules is None else rules
+            matches = [s for s in self.externals.get(CLANG, ()) if s.satisfies(requests[0].spec)]
+            if (
+                matches
+                and not any(s.satisfies("fortran") for s in matches)
+                and any(r.spec.name in LANGUAGES for r in active)
+            ):
+                family = default
         if family not in ("gcc", "llvm") or (language == "fortran" and family != "gcc"):
             raise Unsupported(f"{key}: unsupported {language} provider {family}")
         return family
@@ -2154,7 +2174,8 @@ class Metadata:
             if self.recipes.compiler_slots and any(r.spec.name == "fortran" for r in languages):
                 raise Unsupported("multiple compiler releases with Fortran")
             compilers = {
-                r.spec.name: self.compiler_for(key, r.spec.name, index) for r in languages
+                r.spec.name: self.compiler_for(key, r.spec.name, index, rules=languages)
+                for r in languages
             }
             if "c" in compilers and "cxx" in compilers and compilers["c"] != compilers["cxx"]:
                 raise Unsupported(f"{key}: C and C++ must use the same compiler")
