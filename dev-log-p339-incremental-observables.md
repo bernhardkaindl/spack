@@ -76,3 +76,48 @@ Private empty store, cache and config, bootstrap disabled, GCC 13.3.0,
 `mpi` as virtual and `mpich`, `zmpi`, `mpileaks` as real. The decoder
 returns `NodeId(id='0', pkg='mpi')`. Serial nice 19, 6 GiB address-space
 cap, per-process timeouts. No builtin solve yet.
+
+## 2026-12-31 - replaying **all** optima at `e914a21cde42`
+
+Stock `opt`, then plain unprojected `optN` on the same control, cap 64
+and 12 s. All six small mock enumerations exhausted. Replayed all 63
+proved models, **without dropping any attributes**, as stock `Answer`s
+through `_result_from_answer` and `post_process_concretization_result`.
+Used p338's isolated stock settings. Conditional policy = mpileaks
+conflict `+static+shared` when `+debug`. The fortran case uses p336's
+unconditional `one_of: ["+shared+static", "@:"]` instead.
+
+| Inputs in order | Distinct full answers | Concrete results | Differed from stock |
+| --- | ---: | ---: | ---: |
+| `mpileaks~debug` | 8 | 1 | 0 |
+| `mpileaks+debug` | 16 | 2 | 8 |
+| `mpileaks~fortran` | 16 | 2 | 8 |
+| `mpi` | 8 | 1 | 0 |
+| `mpi@2:`, `mpileaks~debug`, `mpich` | 7 | 1 | 0 |
+| `mpileaks~debug cflags="-g -O1"` | 8 | 1 | 0 |
+
+* `Answer.to_dict()` produced as many different JSON values as there
+  were full symbol sets. For the first two per case, actually stored
+  and fetched them successively at the same full program key in a
+  disposable private `ConcretizationCache`, checking exact answer and
+  statistics round trips. Used JSON encode/decode for the others. Kept
+  the **same stock search metadata** (`nmodels` 1 or 2) when varying
+  the model: this isolates the choice, not a comparison of search counts.
+* All costs and priorities agreed. Compared `Result` equality,
+  `specs_by_input`, every node's dictionary, DAG hash, compiler flags
+  and provided virtuals, root JSON/YAML, DOT, and captured
+  `solve._process_result` opt + solutions output. Virtual-only cases
+  matched throughout. In the mixed input the first and third roots
+  both selected mpich `fb3izut`, providing `mpi@:3`, with mpileaks
+  `pzzfypp` between them. No chosen virtual MPI version leaked into
+  the frozen provider range.
+* In the two negative cases, real `variant_value` and
+  `variant_selected` changed alongside the MPI version attributes.
+  Competing root hashes were `2tbhjkz`/`ilajl3f` and
+  `d3qnwd7`/`5dt3ymd`. The DAG, root exports, DOT and printed solution
+  changed. Never relax the version test to all attributes of virtuals,
+  or to all versions or all ignored attributes.
+
+This justifies a **separate** success-only QA block, not a change to
+the full-answer oracle. Check that the signed block reproduces these
+decisions without enumerating every MPI version.
