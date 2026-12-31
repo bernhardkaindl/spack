@@ -71,12 +71,15 @@ Why this approach
 Evidence and limits
 -------------------
 
-On a Linux/GCC host with local reuse, two alternating pairs of 100-root
-HPC trials gave median process times of 14.87 seconds for MaxSAT versus
-35.36 for clingo jointly, and 18.14 versus 343.08 independently with
-eight workers. Both comparisons checked ordered hashes, typed dependency
-edges and reuse decisions. These measurements are not predictions for
-other machines, inventories or configurations.
+In two alternating 100-root HPC comparisons through the solver factory,
+fresh unified solves took 18.38 and 19.19 seconds for MaxSAT versus
+34.66 and 33.80 for clingo 5.5.0. With a frozen inventory they took
+20.72 and 21.63 versus 37.93 and 39.11 seconds. The ordered roots,
+complete graphs and reuse choices matched, including 64 reused hashes
+in the latter case. These process times on a shared Linux host used
+minimal duplicates and disabled the answer cache. They are not estimates
+for other machines, inventories or shipped defaults. Fast diagnoses of
+mandatory HDF5 conflicts did not run a MaxSAT search.
 
 On the 101-root JupyterLab partial solve, native MaxSAT returned
 ``chai~mpi`` where clingo returned ``chai+mpi``. This is a regression
@@ -90,6 +93,7 @@ See :ref:`concretizer-options` to build and enable the worker in
 ``lib/spack/spack/solver/maxsat/worker``. The QA drivers remain separate.
 From the Spack root, run
 ``bin/spack python share/spack/qa/pubgrub/check_live.py --maxsat``.
-See ``lib/spack/docs/design/pubgrub-solver.md`` for reproduction commands,
-the configuration matrix and remaining gaps, including compiler mixing,
-cross-OS reuse, splicing, caching and best-effort timeouts.
+See ``lib/spack/docs/design/pubgrub-solver.md`` for reproduction commands
+and ``lib/spack/docs/solver/maxsat-settings.md`` for the configuration
+matrix and remaining gaps, including compiler mixing, cross-OS reuse,
+splicing, caching and best-effort timeouts.

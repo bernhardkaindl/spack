@@ -1,14 +1,24 @@
 # Evaluating PubGrub as a Spack concretizer
 
-**Status: [P3.25](#p325-transitive-proofs-and-partial-unification)
-adds transitive diagnostics and native partial rounds to the opt-in MaxSAT solver.
-Clingo remains the default and fallback.** The historical stages below
-describe the configurations and measured limits at each step.
-The live experiment targets one unified environment with a shared toolchain.
-The [default-switch performance plan](#performance-plan-for-the-default-solver)
-covers all three unification modes.
-Use Python for Spack semantics and a small Rust process for PubGrub or MaxSAT. Keep
-clingo as the production solver and comparison baseline.
+**Status: clingo is the default and reference.** The
+[solver factory](../../spack/solver/__init__.py) also offers `maxsat`
+and `clingo-incremental` as experiments. PubGrub remains a QA engine, not
+a configuration value. Python evaluates package metadata on demand; the
+[Rust MaxSAT worker](../solver/maxsat-design.rst) optimizes finite domains,
+not the full Spack search space. See [solver selection](#selecting-a-solver),
+the [current settings matrix](../solver/maxsat-settings.md) and the
+[large factory replay](#p340-large-factory-replay). Earlier stages record
+the behavior at the time, not the current support boundary.
+
+**Release gate:** any variant difference from stock clingo is a regression,
+including an extra, missing or changed value on a transitive, build-only
+or reused node. This applies in both directions even at equal cost. Check
+the complete graph, ordered inputs, round coverage and actual reuse. A
+clingo retry can preserve behavior but cannot demonstrate native parity
+or a native speedup. The [performance plan](#performance-plan-for-the-default-solver)
+applies to all three unification modes.
+
+## Original PubGrub hypothesis
 
 The experiment is feasible because, for a bounded set of configurations, a PubGrub
 “version” can stand for a complete choice of package version, variants and build origin.
@@ -25,7 +35,7 @@ Test three claims independently:
 3. A user can trace both a selected edge and an unsatisfiable request back to the rules
    that caused them. This is worth testing even if the solver is slower.
 
-## Where the work happens today
+## Original clingo baseline
 
 In Spack `91a4d9431495`, [concretize.py](../../spack/concretize.py) constructs the ASP
 solver. For a joint solve, [Solver.solve_with_stats](../../spack/solver/asp.py) gathers
@@ -34,7 +44,7 @@ setup timer starts. `SpackSolverSetup` uses the [possible dependency graph](../.
 to limit the packages considered, registers relevant hashes and emits facts for possible
 choices. It does not emit the entire repository. The driver orders the input, checks the
 answer cache and, on a miss, loads, grounds and solves the program. It reconstructs and
-post-processes specs even on a cache hit. This is a property of the current integration,
+post-processes specs even on a cache hit. This is a property of that integration,
 not a claim that clingo cannot solve incrementally.
 
 Two costs must be separated:
@@ -756,7 +766,8 @@ describe this bounded profile, not a speedup for the full 100-root solve.
 
 **Decision: keep clingo as the default.** The
 [PubGrub driver](../../../../share/spack/qa/pubgrub/live.py) remains a QA
-program. Only MaxSAT has a solver factory bridge. P2 removed the root-name profiles
+program. Of the two Rust engines only MaxSAT has a solver factory bridge.
+P2 removed the root-name profiles
 used at Spack `3fc29705cdd4`, but still fixes providers, explores a subset of
 variants and refuses more than 4,096 assignments per key. The
 [Rust provider](../../spack/solver/maxsat/worker/src/main.rs) prioritizes by
@@ -777,64 +788,61 @@ the dependency on that solver to bootstrap clingo. Reuse the idea of selection,
 not the old normalization code or bootstrap cycle. Today `concretizer` is an
 object containing policy. Replacing it with a scalar would discard that policy.
 
-**Proposed configuration, not accepted yet:** add `solver` alongside `unify`
-in [the defaults](../../../../etc/spack/defaults/base/concretizer.yaml):
+The [defaults](../../../../etc/spack/defaults/base/concretizer.yaml) and
+the factory's missing-key path both select `clingo`:
 
 ```yaml
 concretizer:
   solver: clingo
 ```
 
-An opt-in environment would use:
+For example, to opt in without changing the reuse policy:
 
 ```yaml
 spack:
   concretizer:
-    solver: pubgrub
+    solver: maxsat
   specs: [m4]
 ```
 
-Add a string enum `clingo | pubgrub` to the [concretizer schema](../../spack/schema/concretizer.py).
-It rejects unknown keys today. The [merged schema](../../spack/schema/merged.py)
-already supplies this section to [environments and group overrides](../../spack/schema/env.py).
-Read `context.config.get("concretizer:solver", "clingo")` **inside** the
-active scope, including each group override; preserve site, user, environment
-and command-line precedence. Test omission, both values, invalid values,
-`spack -c concretizer:solver:pubgrub spec m4`, and switching back. Do not
-resurrect `original` or introduce a second selector in `config.yaml`.
+The [schema](../../spack/schema/concretizer.py) accepts `clingo`, `maxsat`
+and `clingo-incremental`. The factory reads the active context, including
+environment and group overrides. [Build and usage instructions](../build_settings.rst)
+cover the optional worker. Keep clingo available: on unsupported requests,
+worker failures or a negative restricted search the MaxSAT factory retries
+the original inputs and records `fallback_reason`. A late refusal discards
+**all** buffered partial rounds. A hard timeout interrupts the solve; it is
+neither a retry nor a proof of impossibility.
 
-Ship the key with a working opt-in path, not as an ignored setting. Selecting
-PubGrub must not change other defaults. Initially reject unsupported effective
-settings with the offending path, value, reason and an explicit clingo retry
-command. List any required opt-in overrides in the release documentation.
-Never silently disable reuse, narrow a domain, switch engines or write a partial
-lockfile. Changing engines alone must not invalidate existing concrete roots.
+[Incremental clingo](../solver/clingo-incremental.md) reuses a grounded
+control for eligible Boolean edits across unified calls on **one** solver
+instance with clingo 5.5.0 LEGACY. It does not share sessions between CLI
+processes. The multi-member `one_of` exclusion forces fresh grounding on
+the historical HPC100 workload. The guarded optimum checks are QA only;
+they do not make that workload eligible again.
 
 ### What the configuration requires
 
-This inventory predates the `solver` key and covers the other options, including
-ones absent from the defaults file. **Partial** means the QA model can express
-some behavior; it does not mean the YAML setting is honored. **Shared** means
-Spack already owns much of the behavior outside search. **Missing** means the
-backend still needs the capability. All rows are required for full user-facing
-parity unless explicitly identified as implementation-specific.
+The [factory settings matrix](../solver/maxsat-settings.md) distinguishes
+native behavior, deliberate retries and remaining gaps for each setting.
+Use it instead of inferring support from a standalone adapter run.
 
-| Setting and shipped behavior | Today | Implementation and parity check |
-| --- | --- | --- |
-| `force` (normally off) | Shared | Keep [environment preparation](../../spack/environment/environment.py) in charge of clearing or retaining concrete roots. Test incremental additions, included environments, group `needs`, forced re-solves and unchanged lockfiles on failure. This is not `reuse: false`. |
-| `unify: true` or `false` | Partial | [P3.3](#p33-independent-roots) compares joint and separate QA solves. The factory now supports joint solves with retained concrete roots. |
-| `unify: when_possible` | Partial | [P3.4](#p34-maximum-coverage-rounds) maximizes coverage, offers solved closures for reuse and requires progress. [P3.5](#p35-conditional-root-prices) prices active slots and tests an environment edit. Still need full conditional inputs, general tie-breaking and production environment integration. |
-| `reuse: true`, `false`, `dependencies` or mapping | Partial | [P3.23](#p323-reuse-and-incremental-environments) uses [ReusableSpecsSelector](../../spack/solver/reuse.py) for local, buildcache, external and environment sources. The adapter still restricts which selected artifacts it can model. |
-| `duplicates.strategy: minimal`, `none`, `full`; `max_dupes` | Partial | P2 supports `none` and a subset of `minimal` for build-only edges, with configured default and per-name limits. Share the [counter policy](../../spack/solver/input_analysis.py) before ASP emission. Complete virtual, compiler and nested unification handling. Experimental `full` derives bounds from link/run and build reachability, not simply the same limits. Test all three on the same graph. |
-| `targets.granularity: microarchitectures` or `generic`; `host_compatible: true` or `false` | Partial | One host architecture. Share `candidate_targets`, apply target ranges, compiler support, package preferences and edge compatibility. Test generic-only, ancestor downgrade and a non-host target in the same family. |
-| `os_compatible: {}` | Missing | Model directional target-to-source OS compatibility for compiler and artifact reuse. Check the reverse direction fails unless configured; apply [libc rules](../../spack/solver/libc_compatibility.lp) separately. |
-| `compiler_mixing: true`, `false` or allow-list | Partial | One external GCC is not a mixing policy. Represent language-specific compiler edges, link/run restrictions and allowed exceptions across fresh and reused nodes. Test mixed C/C++/Fortran, runtime ABI and wrapper selection. |
-| `externals.completion: default_variants` or `architecture_only` | Partial | Share [external parsing and completion](../../spack/externals_config.py), including implicit externals, modules, prefixes, IDs, declared dependencies and compiler attributes. Check both modes with missing variants and non-buildable packages. |
-| `splice.explicit: []` | Missing | Share post-solve target matching, replacement hash resolution and `transitive` handling. Check virtual replacements, invalid hashes, build provenance and the existing warning when only the build spec satisfies the input. |
-| `splice.automatic: false` | Missing | Opt-in ABI substitution changes the search space. Encode [eligibility and costs](../../spack/solver/splices.lp), then share [splice reconstruction](../../spack/solver/splicing.py). Test nested replacements and preserve original build graphs. Explicit splicing alone cannot implement it. |
-| `timeout: 0`; `error_on_timeout: true` | Missing | Zero means unlimited. Define the solve interval for interleaved callbacks, use a monotonic deadline and interruptible child protocol. On expiry raise if requested or if no valid incumbent exists; otherwise warn and return the best validated incumbent, never a proof of optimality or unsatisfiability. The QA process watchdog is not this feature. |
-| `static_analysis: false` | Missing | Reuse sound reachability and impossibility checks where useful. Test on/off for identical feasible choices and scores. Matching ASP fact counts or grounding behavior has no value; document any redundant optimization rather than silently accepting an unimplemented switch. |
-| `concretization_cache.enable: true`, `url`, `entry_limit` | Missing | Share storage, location and pruning semantics (`0` disables pruning), not clingo's serialized answer. Namespace by backend, model and protocol version. Test cold/warm equivalence, invalidation, concurrent writers and safe misses on incompatible entries. |
+- Unified, [independent](../solver/maxsat-independent-bootstrap.md) and
+  partial solves can run natively on supported Linux builtin inputs.
+  Keep explicit splice deployment separate from build provenance. Automatic
+  splicing, `duplicates: full`, best-effort timeouts, `develop` and ASP output
+  still require clingo. Native solves do not use the ASP answer cache.
+- [Compiler selection](../solver/maxsat-compiler-preferences.md) covers
+  external GCC and Clang in bounded build sets. Do not omit installed
+  compilers even for `--fresh`: a non-external compiler in the store,
+  selected inventory, concrete inputs or a previous deployment triggers a
+  retry. Neither a matching release nor a matching root name proves that
+  the compiler, its variants or its runtime closure match.
+- Check the separate restrictions for [package policy](../solver/maxsat-package-preferences.md),
+  [virtual roots](../solver/maxsat-virtual-roots.md) and
+  [named dependency constraints](../solver/maxsat-dependency-constraints.md).
+  A preference is not a hard requirement. Never narrow the inventory or
+  publish a partial lockfile merely to stay on the native path.
 
 **Reuse is not just an ordering hint.** Even `reuse: false` can include
 configured externals, installed compilers and dependencies supplied by required
@@ -911,17 +919,20 @@ IDs or finalized mutable specs; rerun current post-processing on hits.
    error categories and exit behavior. A restricted domain, missing binary,
    interrupted search or transport error is never an unsatisfiability proof.
 
-**Parity worth requiring:** the same legal choices and policy optimum, stable
-results on replay, exact hashes for pinned/reused or uniquely selected DAGs,
-and compatible lockfiles, installs, views and diagnostics. Different equally
-optimal DAGs require an explained tie and downstream checks, not automatic
-acceptance. Do not reproduce ASP text, clingo's internal model count, search
-order, raw statistics or exact diagnostic wording. Keep `spack solve --show=asp`
-and raw clingo output clingo-only with an actionable error on PubGrub. Provide
+**Parity worth requiring:** compare ordered root hashes, round membership,
+all reachable nodes, typed edges and variant values, external status and
+reuse decisions. Require the same policy optimum and compatible lockfiles,
+installs, views and diagnostics. An explained tie does **not** excuse a
+different variant. Do not reproduce clingo's internal model count, search
+order, raw statistics or exact diagnostic wording. Route ASP program
+requests to clingo. Provide
 solutions, named costs, timers, native statistics and rule traces without
 fabricating ASP data.
 
 ### Delivery order and default-switch gates
+
+These are acceptance criteria, not a list of completed stages. Experimental
+selection landed before P3 policy parity. It does not imply P4 or P5 passed.
 
 | Milestone | Deliverable and stop condition |
 | --- | --- |
@@ -3238,3 +3249,31 @@ replacement to partial rounds: reuse the post-splice graph only after
 validation, retaining the original build graph for provenance. Check
 both graphs, since an intransitive replacement may splice a second
 root even if its build already selected the replacement library.
+
+### P3.40: Large factory replay
+
+At `b33a33da41f5`, two alternating fresh-process pairs per unified case
+used clingo 5.5.0 LEGACY, builtin `9bf2c8fb3753`, minimal duplicates, a
+120-second search limit and no answer cache on a shared Linux/Zen 2 host.
+The [integration log](../../../../dev-log-maxsat.md#p340---large-factory-replay)
+records individual process wall times, inventory identity and controls.
+
+| Workload | Clingo (s) | MaxSAT factory (s) | Checked outcome |
+| --- | --- | --- | --- |
+| Fresh HPC100 | 34.656, 33.795 | 18.377, 19.193 | Identical 395-node graph |
+| Fresh JupyterLab control 101 | 34.937, 33.948 | 21.321, 19.390 | Identical 395-node graph |
+| Frozen reuse HPC100 | 37.933, 39.107 | 20.722, 21.634 | Identical 403-node graph and 64 reused hashes |
+| Fresh shared HDF5 conflict 100 | 36.777, 36.192 | 1.517, 1.524 | Two mandatory paths to incompatible HDF5 requirements |
+
+No unified comparison accepted fallback. The serial HDF5 and JupyterLab
+conflicts also matched their causes. All these conflicts were proved
+**before** worker search. They do not establish performance on a general
+UNSAT search. `fftw+mpi precision:=quad` still retried clingo. These are
+not shipped-default timings or evidence that the 2x SAT target was met.
+
+With `unify: when_possible`, the 101-root JupyterLab conflict instead
+took 67.975 s stock and 69.172 s **including fallback** in one pair.
+Both covered 100 then one input and matched full graphs, including 117
+reused hashes in the second round. The [Axom/Umpire/Chai tie](../solver/maxsat-verification.md)
+still blocks native handling. A cheaper verification of the objective
+alone would not tell us which tied variant clingo selects.
