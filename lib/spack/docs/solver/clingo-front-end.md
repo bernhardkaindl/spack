@@ -146,6 +146,21 @@ the existing cache key proves which tied model a new search will select.
 In particular, do not bypass incremental eligibility or the state changes
 that a guarded shot would make. No failure cache was added.
 
+## Preserving order in live diagnosis
+
+Do not infer report equivalence from an equal set of diagnostic atoms.
+On the [P370 HPC100 conflict](../../../../dev-log-p370-clingo-diagnosis.md),
+factoring the dependency join preserved every atom but moved 54,730
+cause edges. That changed a traversal, stderr and the printed exception.
+Some variant and version rewrites also reordered error arguments even
+when the final text matched.
+
+`link_run_reaches/2` is used only to name the closest source of a
+propagated compiler bound. Suppressing it for this MPI error removed
+7,703 atoms but saved grounding CPU in only three of six pairs. Keep the
+rules and the full ordered model; the measurable opportunity here is
+decoding the two flat condition predicates in Python.
+
 ## Memory at the model callback
 
 `PyclingoDriver._run_clingo` needs the first minimum of **both** cost and
