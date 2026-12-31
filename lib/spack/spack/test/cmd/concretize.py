@@ -4,6 +4,7 @@
 
 import json
 import os
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +14,7 @@ import spack.error
 import spack.solver
 from spack import spack_version
 from spack.main import SpackCommand
+from spack.solver import asp, compat, trace
 from spack.solver.error import UnsatisfiableSpecError
 
 pytestmark = pytest.mark.usefixtures("mutable_config", "mutable_mock_repo")
@@ -129,11 +131,88 @@ def test_trace_failure_keeps_lock(locked_env, tmp_path, monkeypatch, error, outc
     assert outcome in (path / "events.jsonl").read_text()
 
 
+@pytest.fixture
+def split_env(locked_env, mutable_config):
+    with mutable_config.override("concretizer:unify", "when_possible"):
+        add("zlib@1.2.11")
+        yield locked_env
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private capture requires POSIX permissions")
+def test_trace_serial_rounds(split_env, tmp_path, monkeypatch):
+    previous = split_env.matching_spec("zlib@1.2.8").dag_hash()
+    controls = []
+
+    def observe():
+        control = Mock(wraps=compat.default_clingo_control())
+        controls.append(control)
+        return control
+
+    monkeypatch.setattr(asp, "default_clingo_control", observe)
+    path = tmp_path / "trace"
+    concretize("--quiet", "--trace-dir", str(path), "--dump-inputs")
+    events = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
+    assert [e["roots"] for e in events if e["phase"] == "clingo.setup"] == [2, 1]
+    assert [e["session"] for e in events if e["phase"] == "clingo.start"] == [1, 2]
+    assert events[-1]["phase"] == "complete"
+    assert len(controls) == 2
+    for session, control in enumerate(controls, 1):
+        native = path / f"clingo-{session:04d}"
+        assert (native / "problem.lp").read_text() == control.add.call_args[0][2]
+        rules = [Path(call[0][0]) for call in control.load.call_args_list]
+        assert "when_possible.lp" in [r.name for r in rules]
+        assert [p.read_bytes() for p in sorted(native.glob("rule-*.lp"))] == [
+            r.read_bytes() for r in rules
+        ]
+    assert previous in (path / "clingo-0001" / "problem.lp").read_text()
+    assert all(not p.stat().st_mode & 0o077 for p in [path, *path.rglob("*")])
+    assert split_env.matching_spec("zlib@1.2.8").dag_hash() == previous
+    assert split_env.matching_spec("zlib@1.2.11")
+
+
+def test_trace_interrupted_second_round(split_env, tmp_path, monkeypatch, mutable_config):
+    lock = tmp_path / ev.lockfile_name
+    previous = lock.read_bytes()
+    path = tmp_path / "trace"
+    controls = [compat.default_clingo_control(), KeyboardInterrupt("private diagnostic")]
+    monkeypatch.setattr(asp, "default_clingo_control", Mock(side_effect=controls))
+    # MaxSAT retries the entire mock-repository request with clingo.
+    with mutable_config.override("concretizer:solver", "maxsat"):
+        with pytest.raises(KeyboardInterrupt):
+            concretize("--trace-dir", str(path))
+    assert lock.read_bytes() == previous
+    assert len(split_env.concretized_roots) == 1
+    assert trace.active.get() is None
+    assert list(path.iterdir()) == [path / "events.jsonl"]
+    log = (path / "events.jsonl").read_text()
+    assert all(private not in log for private in ("zlib", str(tmp_path), "private diagnostic"))
+    phases = [json.loads(line)["phase"] for line in log.splitlines()]
+    assert phases.index("maxsat.retry-clingo") < phases.index("clingo.setup")
+    assert phases.count("clingo.search-end") == 1
+    assert phases[-2:] == ["clingo.setup", "interrupted"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private capture requires POSIX permissions")
+def test_trace_limits_do_not_restart_between_rounds(split_env, tmp_path, monkeypatch):
+    monkeypatch.setattr(trace, "MAX_INPUT_BYTES", 1)
+    monkeypatch.setattr(trace, "MAX_EVENTS", 3)
+    path = tmp_path / "trace"
+    concretize("--quiet", "--trace-dir", str(path), "--dump-inputs")
+    assert len(split_env.concretized_roots) == 2
+    assert list(path.iterdir()) == [path / "events.jsonl"]
+    log = (path / "events.jsonl").read_text()
+    phases = [json.loads(line)["phase"] for line in log.splitlines()]
+    assert phases == ["start", "trace.input-limit", "trace.event-limit"]
+    with pytest.raises(spack.error.SpackError, match="Cannot create new solver trace"):
+        concretize("--trace-dir", str(path))
+    assert (path / "events.jsonl").read_text() == log
+
+
 @pytest.mark.parametrize(
     "unify, specs",
     [
         (False, "pkg-a, pkg-b"),
-        ("when_possible", "pkg-a"),
+        ("when_possible", "{group: tools, specs: [pkg-a]}"),
         (True, "{group: tools, specs: [pkg-a]}"),
     ],
 )
@@ -149,7 +228,7 @@ def test_reject_unsafe_trace_modes(tmp_path, mutable_config, monkeypatch, unify,
         monkeypatch.setattr(e, "concretize", forbidden)
         monkeypatch.setattr(e, "write", forbidden)
         output = concretize("--trace-dir", str(path), fail_on_error=False)
-        assert "--trace-dir requires concretizer:unify:true and no spec groups" in output
+        assert "--trace-dir requires no spec groups and concretizer:unify" in output
         forbidden.assert_not_called()
     assert not path.exists()
 

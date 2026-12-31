@@ -789,8 +789,8 @@ To trace an actual environment edit with its locked roots, use ``concretize`` ra
    $ spack -e myenv concretize --trace-dir trace-env
 
 This is **not a dry run**: the usual ``--test`` and ``--force`` options apply and Spack writes the environment on success.
-Tracing ``concretize`` requires ``concretizer:unify`` set to ``true`` and no additional spec groups.
-Spack rejects independent solves, ``when_possible`` and groups before starting a trace, solving or writing the environment.
+Tracing ``concretize`` requires ``concretizer:unify`` set to ``true`` or ``when_possible`` and no additional spec groups.
+Spack rejects independent solves (even with ``-j1``) and groups before starting a trace, solving or writing the environment.
 When nothing is new, ``environment.no-new-specs`` reports that no solve ran.
 ``complete`` marks the end of concretization, not the subsequent display or lockfile write.
 ``--quiet`` suppresses the usual spec display, not the requested progress.
@@ -800,6 +800,11 @@ Check the last phase and elapsed time even if the command does not finish.
 For example, ``clingo.ground`` precedes grounding, ``clingo.wait`` reports the model count every five unsuccessful one-second search waits, and ``clingo.diagnostic-ground`` starts grounding the separate explanation.
 The log includes settings, versions and counters but not spec text, raw models or free-form errors.
 Ordinary output and debug messages can still contain private data.
+
+With ``unify: when_possible``, look for ``clingo.setup`` or ``maxsat.setup`` and the number of roots in each serial attempt.
+MaxSAT holds its partial results until it can cover every root.
+If ``maxsat.retry-clingo`` appears, clingo retries the **entire** request, even if earlier rounds reached ``maxsat.validate``.
+Neither a worker reply nor validation means that a round was accepted.
 
 For MaxSAT, distinguish waiting on Python from waiting on a worker:
 
@@ -833,7 +838,9 @@ Spack refuses an existing destination.
 Use the captured Spack revision and matching solver builds; the clingo replay above was tested with legacy 5.5.0.
 Use an external timeout when reproducing a stall: replay does not enforce Spack's deadline.
 Pick the numbered directory for the control or worker of interest.
+The ``session`` number in ``clingo.start`` and ``maxsat.start`` increases across rounds and retries, not on cache hits.
 Replay the entire sequence of incremental guards or MaxSAT deltas in order, not just the last edit.
+Start a separate replay for each session: frame and frontier numbers restart at one for each worker.
 For an expansion delay, match the ``frontier`` number in ``maxsat.expand`` to ``frontier-NNNNNN.json`` in that worker's directory.
 This private file lists the initial package or slot keys and candidate IDs, not the later additions or the exact point of interruption.
 The ``frames`` counter says how many worker inputs preceded the batch.
@@ -842,7 +849,7 @@ The diagnosis file and its sibling rules exist only when clingo analyzes an erro
 Cache hits and early conflict proofs have no native search to capture.
 If needed, repeat with ``-c concretizer:concretization_cache:enable:false`` before ``solve`` to exercise an uncached path.
 
-The input limit is 128 MiB per command; ``trace.input-limit`` means only earlier complete files are available.
+The input limit is 128 MiB per command across all rounds and retries; ``trace.input-limit`` means only earlier complete files are available.
 At 10,000 events ``trace.event-limit`` ends both recording and input capture, not solving.
 A hard kill can also leave an incomplete sequence.
 Replay runs native programs, not Spack's recipe evaluation, result validation or error formatting.

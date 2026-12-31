@@ -40,9 +40,13 @@ def _solver_trace(env, args):
     if args.trace_dir is None:
         return nullcontext()
 
-    # A group can override unification and dispatch solves to separate processes.
-    if env.has_groups() or spack.config.CONFIG.get("concretizer:unify") is not True:
-        args.subparser.error("--trace-dir requires concretizer:unify:true and no spec groups")
+    # Serial rounds share one trace. A group could instead dispatch solves to a process pool.
+    unify = spack.config.CONFIG.get("concretizer:unify")
+    if env.has_groups() or (unify is not True and unify != "when_possible"):
+        args.subparser.error(
+            "--trace-dir requires no spec groups and concretizer:unify set to "
+            "true or when_possible"
+        )
 
     return trace.capture(
         args.trace_dir,

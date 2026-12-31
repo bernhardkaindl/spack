@@ -1817,6 +1817,43 @@ class BuiltinRecipes(unittest.TestCase):
             )
 
     @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
+    def test_native_round_trace_retry(self):
+        settings = {
+            "unify": "when_possible",
+            "solver": "maxsat",
+            "reuse": False,
+            "concretization_cache": {"enable": False},
+        }
+        with tempfile.TemporaryDirectory() as tmp, spack.config.CONFIG.override(
+            "concretizer", settings
+        ):
+            env = ev.create_in_dir(tmp, with_view=False)
+            env.add("m4~sigsegv")
+            env.concretize()
+            # MaxSAT can cover the locked root, but must retry both roots on the next failure.
+            env.add("fftw+mpi precision:=quad")
+            env.write()
+            lock = pathlib.Path(env.lock_path)
+            previous = lock.read_bytes()
+            path = pathlib.Path(tmp) / "trace"
+            with ev.Environment(tmp), self.assertRaises(asp.UnsatisfiableSpecError):
+                SpackCommand("concretize")("--quiet", "--trace-dir", str(path))
+            self.assertEqual(lock.read_bytes(), previous)
+            log = (path / "events.jsonl").read_text()
+            self.assertNotIn("fftw", log)
+            events = [json.loads(line) for line in log.splitlines()]
+            phases = [e["phase"] for e in events]
+            self.assertLess(phases.index("maxsat.validate"), phases.index("maxsat.retry-clingo"))
+            self.assertLess(phases.index("maxsat.retry-clingo"), phases.index("clingo.setup"))
+            for phase, key in (("maxsat.expand", "frontier"), ("maxsat.request", "frame")):
+                first = [e["session"] for e in events if e["phase"] == phase and e[key] == 1]
+                self.assertEqual(first, [1, 2])
+            self.assertEqual([e["roots"] for e in events if e["phase"] == "clingo.setup"], [2, 1])
+            controls = [e["session"] for e in events if e["phase"] == "clingo.start"]
+            self.assertEqual(controls, [3, 4])
+            self.assertEqual(phases[-1], "aborted")
+
+    @unittest.skipUnless(USE_MAXSAT, "requires the MaxSAT worker")
     def test_native_interrupt_during_expansion(self):
         config = spack.config.CONFIG
         inputs = [Spec("m4+sigsegv")]

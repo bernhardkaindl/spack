@@ -119,7 +119,7 @@ class Trace:
     def maxsat_input(self, frame: bytes) -> None:
         self.frame += 1
         self.save(f"{self.frame:06d}.jsonl", frame)
-        self.event("maxsat.request", frame=self.frame, bytes=len(frame))
+        self.event("maxsat.request", session=self.session, frame=self.frame, bytes=len(frame))
 
     def maxsat_frontier(self, pending: Sequence[Tuple[str, int]]) -> None:
         """Record the initial work list before expansion can append cached rules or restart."""
@@ -128,7 +128,11 @@ class Trace:
         if self.dump_inputs:
             self.save(f"frontier-{self.frontier:06d}.json", json.dumps(pending).encode())
         self.event(
-            "maxsat.expand", frontier=self.frontier, frames=self.frame, pending=len(pending)
+            "maxsat.expand",
+            session=self.session,
+            frontier=self.frontier,
+            frames=self.frame,
+            pending=len(pending),
         )
 
 
