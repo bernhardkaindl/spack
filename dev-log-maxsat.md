@@ -1024,3 +1024,14 @@ FFTW precision and unknown M4 variant. No worker in any of the five.
 Ten focused live tests passed in 124.608 s including retained roots,
 reuse, partial retry, propagation and virtual guards. Ruff, scoped
 formatting, Python 3.8 grammar, compilation, mypy and whitespace passed.
+
+## P3.49 - Shipped-setting repeat control
+
+2026-12-31. Integrated [the independent report](dev-log-p349-repeat-control.md)
+at `63d6f55607bc` and refreshed the [rolling comparison](solver-improvements-status.md).
+All 12 ordinary results and the HPC100 replay matched their reference
+graphs and actual inventory decisions. The HPC100 MaxSAT repeat took
+25.220 s vs stock's 12.149 s. An oracle supplying all worker replies
+on exact ordered matches still took 16.338 s. Do not ship a replay-only
+cache or assume the entire repeat gap is in search. Neither incremental
+request pair reused a control. Timings predate the MPI proxy optimization.

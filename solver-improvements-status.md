@@ -1,7 +1,7 @@
 # Spack solver improvements: decision and measurements
 
 **2026-12-31 | Keep `clingo` as the default.** With the shipped settings
-MaxSAT saved 13.7 seconds on the first HPC100 solve but **lost 13.1 seconds
+MaxSAT saved 16.4 seconds on the first HPC100 solve but **lost 13.1 seconds
 on repeat**. It matched the graph both times. Early contradiction proofs
 help, but paying for both solvers on a late failure hurts. The current
 incremental factory grounded every measured builtin edit afresh. Neither
@@ -16,7 +16,8 @@ timing boundaries or add speedups across workloads.
 
 ## Shipped settings: time to the answer
 
-[P3.43 observations](dev-log-p343-default-perf.md), `d2161101c13a`.
+[P3.49 observations](dev-log-p349-repeat-control.md), `ce88a6cea211`,
+after recipe-default reuse but before the epoch-local MPI change.
 One cold request and one identical repeat per factory, separate processes,
 empty install store, configured compilers, `reuse: true`, answer cache
 enabled. Wall starts before Python and ends at the concrete specs. It
@@ -25,18 +26,25 @@ backend warmed only its own caches. These are not CLI or install times.
 
 | Workload | Stock (s) | MaxSAT (s) | Ratio | Incremental (s) | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| M4 cold | 20.071 | 8.597 | 2.33x | 22.859 | 0.88x |
-| M4 repeat | 5.703 | 2.311 | 2.47x | 6.270 | 0.91x |
-| HPC100 cold | 42.864 | 29.180 | 1.47x | 41.671 | 1.03x |
-| HPC100 repeat | 11.643 | 24.762 | **0.47x** | 11.782 | 0.99x |
+| M4 cold | 20.684 | 8.778 | 2.36x | 19.403 | 1.07x |
+| M4 repeat | 5.458 | 2.131 | 2.56x | 5.196 | 1.05x |
+| HPC100 cold | 46.240 | 29.802 | 1.55x | 44.589 | 1.04x |
+| HPC100 repeat | 12.149 | 25.220 | **0.48x** | 11.189 | 1.09x |
 
 All six answers per workload matched, including ordered hashes, typed
 variants, edges and full node dictionaries. Stock and incremental both
 missed then hit **separate** answer caches. Both incremental misses used
 ordinary clingo because of `one_of`. Neither hit reused a grounded control.
 MaxSAT ran a new worker every time: 5 rounds on M4, 53 rounds and 13
-restarts on HPC100. The HPC100 repeat regression (+112.7%) is a blocker,
-not cancelled by a cold win. See the [cache decision](lib/spack/docs/solver/maxsat-cache.md).
+restarts on HPC100. The HPC100 repeat regression (+107.6%) is a blocker,
+not cancelled by a cold win. The small differences between clingo
+backends do not measure a gain from incremental grounding.
+
+A private control replayed all 53 recorded replies only after matching
+the exact ordered worker requests and restart boundaries. Even with no
+worker process it took **16.338 s**, 4.190 s longer than the stock hit.
+This is a diagnostic experiment, not a cache implementation or a lower
+bound. See the [cache decision](lib/spack/docs/solver/maxsat-cache.md).
 
 ## Fresh MaxSAT vs stock, answer cache off
 
@@ -205,5 +213,7 @@ included in timings.
    [Clang with implicit GNU Fortran](dev-log-maxsat.md#p348---implicit-gnu-fortran-with-clang)
    matched the tested fresh graphs. Flang, installed compilers and
    ambiguous choices still need clingo.
+   [Malformed root variants](dev-log-maxsat.md#p351---validate-original-requests-before-expansion)
+   now get stock validation before worker startup.
    Prioritize faster, actionable contradictions and reproducible slow
    solves. Do not widen an eligibility guard just to improve a timing.

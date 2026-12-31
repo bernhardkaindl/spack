@@ -1,6 +1,6 @@
 # MaxSAT repeat solves and cache correctness
 
-## Decision after P3.43
+## Decision after P3.49
 
 Do not serve a native answer from a hash of root strings, from a previous
 deployment, or from the ASP cache. Keep native answers request-local until
@@ -15,6 +15,16 @@ encoding and optimization accounted for only 6.513 s of the 13.120 s gap.
 Even a free worker would leave Python-side work to remove. A repeated M4
 request still beat a stock hit, so do not add unconditional full ASP
 generation to the small native path.
+
+The [P3.49 repeat](../../../../dev-log-p349-repeat-control.md) reproduced
+the gap: 25.220 s vs 12.149 s. A private control replaced only the
+worker process. At each exchange it required the same epoch and the
+exact next request bytes before returning the corresponding recorded
+reply. All 53 frames, 13 restarts, choices, costs and graph records
+matched. With no search it still took 16.338 s, including 7.921 s of
+metadata expansion. The control knows the future replies and says
+nothing about safe cache keys. **Do not ship a worker-only replay cache.**
+Investigate repeated expansion and pricing as well as worker cost.
 
 ## What must be identified
 
@@ -33,11 +43,9 @@ graph alone cannot establish that an alternative is still unavailable.
   A checkout revision alone misses modified recipes. A package digest of
   the selected roots alone misses transitive metadata. Key the worker
   protocol, policy and algorithm revisions separately from ASP.
-* A conservative first experiment is replaying decisions only while the
-  full ordered worker input prefix matches, including restarts. This
-  retains fresh Python expansion and is a **control**, not a solution to
-  the measured repeat gap. Never continue a divergent suffix on a worker
-  that did not receive its prerequisites. Restart cleanly.
+* Never continue a divergent suffix on a worker that did not receive its
+  prerequisites. Restart cleanly. Check epoch boundaries too: four of
+  the 14 epochs in P3.49 sent no frames.
 
 ## Publication and rejection
 
