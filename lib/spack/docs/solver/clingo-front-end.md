@@ -48,6 +48,27 @@ programs under `none` (no reuse or tests), `minimal` (reuse, HDF5 tests) and
 `full` (no reuse, all tests) duplicate strategies. Package data and local
 configuration affect the problem size.
 
+## Memory at the model callback
+
+`PyclingoDriver._run_clingo` needs the first minimum of **both** cost and
+ordered symbols, not just the last callback or the first cheapest model.
+True diagnostic atoms appended for error models participate in the same
+comparison. The callback count is separately observable in progress events,
+`Answer.nmodels`, `Result.nmodels` and `spack solve --show opt`. Native
+optimal-model count is not a substitute.
+
+In a private comparison against `09480b68368a` (5.5.0 LEGACY, empty store,
+cache and reuse off), the first ten `ROOTS` in `share/spack/qa/pubgrub/baseline.py`
+with `hdf5~mpi` in place of `hdf5+mpi` produced eight error models. Keeping
+only the running minimum reduced retained symbol-list storage at search end
+from 33.36 to 4.29 MiB. Process peak RSS through diagnosis fell by 21.14
+and 19.39 MiB in two opposite-order pairs, about 1% of the total. The
+unmodified SAT input also produced eight models but saved only 0.21 MiB
+of lists. Both cases matched the ordered winning symbols, costs and search
+counts; both diagnostic passes and the successful DAG matched stock.
+These small samples show a retention benefit, **not** faster search.
+See the [P346 measurements](../../../../dev-log-p346-clingo-models.md).
+
 ## Reproduce
 
 At `6fc58bc69873`, save this as `compare.py` at the repository root. The
